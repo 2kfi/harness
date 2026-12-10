@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import os from "node:os";
 
 export interface HarnessConfig {
   model: {
@@ -35,13 +36,19 @@ export interface MCPServerConfig {
 const bool = (value: string | undefined, fallback: boolean) => value === undefined ? fallback : value.toLowerCase() === "true";
 const number = (value: string | undefined, fallback: number) => value === undefined ? fallback : Number.isFinite(Number(value)) ? Number(value) : fallback;
 
-export function defaultConfig(root = process.cwd()): HarnessConfig {
+/** The single default home for configuration, data, sessions, logs, and skills. */
+export function getHarnessHome(): string {
+  const configured = process.env["HARNESS_HOME"]?.trim();
+  return path.resolve(configured || path.join(os.homedir(), ".harness"));
+}
+
+export function defaultConfig(root = getHarnessHome()): HarnessConfig {
   return {
     model: {
       baseUrl: process.env["HARNESS_BASE_URL"] ?? "http://127.0.0.1:11434/v1",
       name: process.env["HARNESS_MODEL"] ?? "qwen3.5:0.8b",
       apiKey: process.env["HARNESS_API_KEY"] ?? "",
-      temperature: 0.2,
+      temperature: number(process.env["HARNESS_TEMPERATURE"], 0.2),
       maxOutputTokens: number(process.env["HARNESS_MAX_OUTPUT_TOKENS"], 1024),
     },
     embeddings: {
@@ -66,19 +73,26 @@ export function defaultConfig(root = process.cwd()): HarnessConfig {
       raw: path.join(root, "RAW"),
       wiki: path.join(root, "wiki"),
       aiOut: path.join(root, "AI_out"),
-      state: path.join(root, ".harness"),
+      state: path.join(root, "state"),
       workspace: root,
     },
     mcp: { servers: {} },
   };
 }
 
-export function loadConfig(root = process.cwd()): HarnessConfig {
+export function loadConfig(root = getHarnessHome()): HarnessConfig {
   loadDotEnv(root);
   const base = defaultConfig(root);
-  const configPath = path.join(root, "harness.config.json");
+  const modernPath = path.join(root, "config.json");
+  const legacyPath = path.join(root, "harness.config.json");
+  const configPath = fs.existsSync(modernPath) ? modernPath : legacyPath;
   if (!fs.existsSync(configPath)) return base;
+
   const user = JSON.parse(fs.readFileSync(configPath, "utf8")) as Partial<HarnessConfig>;
+  const relativeOrAbsolute = (value: string | undefined, fallback: string) => {
+    if (!value) return fallback;
+    return path.isAbsolute(value) ? value : path.resolve(root, value);
+  };
   return {
     ...base,
     ...user,
@@ -86,9 +100,36 @@ export function loadConfig(root = process.cwd()): HarnessConfig {
     embeddings: { ...base.embeddings, ...user.embeddings },
     context: { ...base.context, ...user.context },
     agent: { ...base.agent, ...user.agent },
-    paths: { ...base.paths, ...user.paths },
-    mcp: { ...base.mcp, ...user.mcp },
+    paths: {
+      raw: relativeOrAbsolute(user.paths?.raw, base.paths.raw),
+      wiki: relativeOrAbsolute(user.paths?.wiki, base.paths.wiki),
+      aiOut: relativeOrAbsolute(user.paths?.aiOut, base.paths.aiOut),
+      state: relativeOrAbsolute(user.paths?.state, base.paths.state),
+      workspace: relativeOrAbsolute(user.paths?.workspace, base.paths.workspace),
+    },
+    mcp: { ...base.mcp, ...user.mcp, servers: { ...base.mcp.servers, ...user.mcp?.servers } },
   };
+}
+
+/** Save paths relative to the Harness home to keep config portable. */
+export function writeConfig(root: string, config: HarnessConfig): void {
+  const relative = (value: string) => path.relative(root, value) || ".";
+  const serializable = {
+    ...config,
+    paths: {
+      raw: relative(config.paths.raw),
+      wiki: relative(config.paths.wiki),
+      aiOut: relative(config.paths.aiOut),
+      state: relative(config.paths.state),
+      workspace: relative(config.paths.workspace),
+    },
+  };
+  fs.mkdirSync(root, { recursive: true });
+  const target = path.join(root, "config.json");
+  const temporary = `${target}.tmp`;
+  fs.writeFileSync(temporary, `${JSON.stringify(serializable, null, 2)}\n`, { mode: 0o600 });
+  fs.renameSync(temporary, target);
+  try { fs.chmodSync(target, 0o600); } catch { /* ACLs may replace POSIX mode bits. */ }
 }
 
 function loadDotEnv(root: string): void {
@@ -102,7 +143,7 @@ function loadDotEnv(root: string): void {
     const key = match[1]!;
     if (process.env[key] !== undefined) continue;
     let value = match[2]!.trim();
-    if (value.startsWith("\"") && value.endsWith("\"")) {
+    if (value.startsWith('"') && value.endsWith('"')) {
       try { value = JSON.parse(value) as string; } catch { value = value.slice(1, -1); }
     } else if (value.startsWith("'") && value.endsWith("'")) {
       value = value.slice(1, -1);

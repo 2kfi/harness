@@ -105,3 +105,61 @@ test("indexer imports wiki references and prunes deleted files", async () => {
     assert.equal(db.raw.prepare("SELECT COUNT(*) AS n FROM documents WHERE path='wiki/loops.md'").get()?.["n"], 0);
   } finally { db.close(); await fs.rm(dir, { recursive: true, force: true }); }
 });
+
+
+test("default Harness home is ~/.harness and respects HARNESS_HOME", async () => {
+  const original = process.env["HARNESS_HOME"];
+  const expected = path.join(os.homedir(), ".harness");
+  try {
+    delete process.env["HARNESS_HOME"];
+    const { getHarnessHome, defaultConfig } = await import("../src/config.js");
+    assert.equal(getHarnessHome(), expected);
+    const defaults = defaultConfig();
+    assert.equal(defaults.paths.workspace, expected);
+    assert.equal(defaults.paths.state, path.join(expected, "state"));
+    process.env["HARNESS_HOME"] = path.join(os.tmpdir(), "harness-custom-home");
+    assert.equal(getHarnessHome(), path.resolve(process.env["HARNESS_HOME"]!));
+  } finally {
+    if (original === undefined) delete process.env["HARNESS_HOME"];
+    else process.env["HARNESS_HOME"] = original;
+  }
+});
+
+test("config.json is stored under Harness home with relative data paths", async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "harness-home-config-"));
+  try {
+    const { defaultConfig, loadConfig, writeConfig } = await import("../src/config.js");
+    const config = defaultConfig(dir);
+    writeConfig(dir, config);
+    assert.ok(await fs.stat(path.join(dir, "config.json")));
+    const reloaded = loadConfig(dir);
+    assert.equal(reloaded.paths.workspace, dir);
+    assert.equal(reloaded.paths.raw, path.join(dir, "RAW"));
+    assert.equal(reloaded.paths.wiki, path.join(dir, "wiki"));
+    assert.equal(reloaded.paths.aiOut, path.join(dir, "AI_out"));
+    assert.equal(reloaded.paths.state, path.join(dir, "state"));
+    if (process.platform !== "win32") {
+      const mode = (await fs.stat(path.join(dir, "config.json"))).mode & 0o777;
+      assert.equal(mode, 0o600);
+    }
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("legacy harness.config.json is still read during migration", async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "harness-legacy-config-"));
+  try {
+    await fs.writeFile(path.join(dir, "harness.config.json"), JSON.stringify({
+      model: { name: "legacy-model" },
+      paths: { raw: "old-raw", wiki: "old-wiki", aiOut: "old-ai", state: ".harness", workspace: "." },
+    }), "utf8");
+    const { loadConfig } = await import("../src/config.js");
+    const config = loadConfig(dir);
+    assert.equal(config.model.name, "legacy-model");
+    assert.equal(config.paths.raw, path.join(dir, "old-raw"));
+    assert.equal(config.paths.state, path.join(dir, ".harness"));
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});

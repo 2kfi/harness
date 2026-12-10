@@ -6,10 +6,11 @@ import { searchKnowledge } from "../knowledge/search.js";
 import type { HarnessConfig } from "../config.js";
 import { createProposal } from "../knowledge/proposals.js";
 import type { EmbeddingsProvider } from "../providers/embeddings.js";
+import type { KnowledgeFilters } from "../types.js";
 
 export async function startMCPServer(config: HarnessConfig, db: HarnessDB, embeddings?: EmbeddingsProvider): Promise<void> {
   const createServer = () => {
-    const server = new McpServer({ name: "2kfi-harness-knowledge", version: "0.1.0" });
+    const server = new McpServer({ name: "2kfi-harness-knowledge", version: "0.2.0" });
 
     server.registerTool("knowledge_search", {
       description: "Search the persistent RAW/wiki knowledge base. AI_out is excluded unless explicitly requested.",
@@ -24,7 +25,12 @@ export async function startMCPServer(config: HarnessConfig, db: HarnessDB, embed
       if (embeddings?.enabled) {
         try { vector = (await embeddings.embed([query]))?.[0]; } catch { /* FTS5 remains available. */ }
       }
-      const results = searchKnowledge(db, query, limit ?? 6, Boolean(include_unverified), vector, filters ?? {});
+      const selectedFilters: KnowledgeFilters = {};
+      if (filters?.language) selectedFilters.language = filters.language;
+      if (filters?.version) selectedFilters.version = filters.version;
+      if (filters?.topic) selectedFilters.topic = filters.topic;
+      if (filters?.type) selectedFilters.type = filters.type;
+      const results = searchKnowledge(db, query, limit ?? 6, Boolean(include_unverified), vector, selectedFilters);
       return { content: [{ type: "text", text: JSON.stringify(results, null, 2) }] };
     });
 
@@ -33,7 +39,7 @@ export async function startMCPServer(config: HarnessConfig, db: HarnessDB, embed
       inputSchema: z.object({ title: z.string().min(1), content: z.string().min(1), tags: z.array(z.string()).optional() }),
     }, async ({ title, content, tags }) => {
       const proposal = await createProposal(config, db, title, content, tags ?? []);
-      return { content: [{ type: "text", text: `Saved pending proposal ${proposal.id}: ${proposal.path}` }] };
+      return { content: [{ type: "text", text: "Saved pending proposal " + proposal.id + ": " + proposal.path }] };
     });
 
     server.registerTool("memory_recall", {
@@ -49,7 +55,7 @@ export async function startMCPServer(config: HarnessConfig, db: HarnessDB, embed
       inputSchema: z.object({ content: z.string().min(1), tags: z.string().optional(), importance: z.number().int().min(1).max(5).optional() }),
     }, async ({ content, tags, importance }) => {
       const id = db.addMemory(content, tags ?? "", importance ?? 3);
-      return { content: [{ type: "text", text: `Stored memory #${id}.` }] };
+      return { content: [{ type: "text", text: "Stored memory #" + id + "." }] };
     });
 
     return server;

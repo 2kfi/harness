@@ -1,16 +1,20 @@
 # Architecture
 
-Harness is a local-first runtime around a model endpoint. It is intentionally a compact CLI/runtime first; the TUI and multi-agent orchestration are not part of the initial release.
+Harness is a local-first runtime around an OpenAI-compatible model endpoint. The CLI defaults to a small terminal UI; the runtime, storage, retrieval, and MCP layers remain independent of the interface.
+
+## Home layout
+
+By default, `getHarnessHome()` resolves to `~/.harness`. Set `HARNESS_HOME` to relocate the whole installation. `config.json`, optional `.env`, knowledge folders, skills, and `state/harness.sqlite` live below this root. Relative paths in config are resolved against the home. The legacy `harness.config.json` filename remains readable as a migration fallback.
 
 ## Runtime path
 
 ```text
-User task
+TUI / CLI
    |
    v
-Agent runtime ---- skills (selected by task)
+Agent runtime ---- task-selected skills
    |
-   +---- context manager ---- durable transcript + summary + persistent memories
+   +---- context manager ---- SQLite transcript + durable summary + persistent memories
    |                        + retrieval (wiki / RAW; AI_out opt-in)
    |
    +---- model provider (OpenAI-compatible Chat Completions)
@@ -20,7 +24,11 @@ Agent runtime ---- skills (selected by task)
    +---- bounded tool outputs -> context manager -> next model turn
 ```
 
-The provider adapter does not own session history. The SQLite database is the source of truth for conversation messages, summaries, memory notes, indexed documents, tool events, and review candidates. Every agent request is assembled from durable state and then trimmed to the configured budget.
+The provider adapter does not own session history. SQLite is the source of truth for messages, summaries, memory notes, indexed documents, tool events, and review candidates. Each model request is assembled from durable state and trimmed to the configured input budget.
+
+## Terminal interface
+
+The TUI uses Node terminal APIs, raw keyboard input, ANSI screen controls, and a compact renderer. It supports persistent sessions, prompt history, multiline input, transcript scrolling, and slash commands. No large UI framework is required. `harness run "task"` remains available for scripts and non-interactive execution.
 
 ## Knowledge layers
 
@@ -30,33 +38,35 @@ The provider adapter does not own session history. The SQLite database is the so
 | `wiki/` | Small, curated, versioned Markdown references | Curated | Yes; ranked above RAW |
 | `AI_out/` | Agent-generated notes and discoveries | Unverified | No, unless explicitly requested |
 
-Indexing keeps source provenance, path, title, frontmatter metadata, text chunks, optional embeddings, and a content hash. Changed documents are re-indexed. A successfully completed scan prunes documents that were removed; an incomplete scan does not delete possibly inaccessible records.
-
-SQLite FTS5/BM25 handles exact identifiers and syntax. Optional embeddings add cosine-similarity retrieval and reciprocal-rank fusion. Embeddings are optional and stored in SQLite; no separate vector service is required.
+Indexing records source provenance, path, title, metadata, content hash, text chunks, and optional embeddings. SQLite FTS5/BM25 handles exact identifiers and syntax. Optional embeddings add cosine-similarity retrieval and reciprocal-rank fusion. Embeddings are stored in SQLite; no separate vector database is required.
 
 ## Context lifecycle
 
 1. Persist the new user message.
-2. If pending history crosses the compaction threshold, summarize only complete older turns and store a checkpoint. The full transcript remains in SQLite.
+2. When active history crosses its threshold, summarize older complete turns and store a checkpoint; the full transcript remains in SQLite.
 3. Retrieve task-relevant memories, knowledge chunks, and a small number of `SKILL.md` procedures.
-4. Assemble a system prompt with bounded reference and skill budgets.
-5. Fit recent messages into the remaining input budget. Trim old turns before clipping the current request; clip oversized tool results and preserve the current user turn.
-6. Execute at most the configured number of tool rounds. Persist every assistant/tool message and re-budget before the next model call.
+4. Assemble a bounded system prompt with reference and skill budgets.
+5. Fit recent messages into the remaining input budget. Trim old turns before clipping the current request; clip oversized tool results and preserve the newest user turn.
+6. Execute at most the configured tool rounds. Persist assistant/tool messages and re-budget before the next model call.
 
-The built-in token estimator is intentionally approximate. Configure the context window and output reserve for the selected model. Exact tokenizer adapters are planned; no generic character heuristic can guarantee a provider's exact token count.
+The built-in token estimator is approximate. Configure the model's actual context window and reserve enough output capacity.
 
 ## Small-model tool use
 
-- `native`: use provider-native function calling only.
-- `json`: omit native tool schemas and ask the model to emit one strict Harness action envelope at a time.
+- `native`: provider-native function calling only.
+- `json`: no native tool schemas; use a strict Harness action envelope.
 - `auto`: provide native tools and the compact JSON fallback catalogue.
 
-The JSON fallback recognizes only explicit `harness_action` envelopes. Arbitrary JSON in a normal answer is not treated as a tool call. Tool names and arguments are checked against the runtime registry before execution.
+The JSON fallback recognizes only explicit `harness_action` envelopes. Arbitrary JSON in normal responses is not treated as a tool call. Tool names and arguments are validated against the runtime registry before execution.
 
 ## MCP
 
-Harness can connect to configured MCP servers over stdio or Streamable HTTP. Remote tools receive namespaced function names to avoid collisions. `harness mcp server` exposes selected knowledge and memory operations over stdio. The initial MCP server is a knowledge/memory bridge, not an MCP proxy for every local tool.
+Harness connects to configured MCP servers over stdio or Streamable HTTP. Remote tools are namespaced to avoid collisions. `harness mcp server` exposes selected knowledge and memory operations over stdio.
 
 ## Evidence-based evolution
 
-The Harness²-inspired loop creates a candidate instruction, runs a baseline and candidate prompt against the same probe task, records both outputs and a model-judged comparison, and composes a reviewable lesson. It never changes active instructions automatically. The A/B probe is cheap and suggestive; it is not a deterministic benchmark or a sandboxed code-quality evaluation.
+The Harness²-inspired loop creates a candidate instruction, runs baseline and candidate prompts against the same probe task, records both outputs and a model-judged comparison, and composes a reviewable lesson. It never changes active instructions automatically. This low-cost A/B probe is suggestive evidence, not a deterministic benchmark or a sandboxed coding evaluation.
+
+## Distribution
+
+The npm package is compiled from TypeScript. The tag-triggered release workflow uses `@yao-pkg/pkg` to build standalone Node 24 executables for Linux x64/ARM64, macOS x64/ARM64, and Windows x64, then uploads them as GitHub Release assets. Installer scripts detect the platform and download the corresponding asset.

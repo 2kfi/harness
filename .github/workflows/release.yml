@@ -1,0 +1,66 @@
+name: Release binaries
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: node24-linux-x64
+            asset: harness-linux-x64
+          - target: node24-linux-arm64
+            asset: harness-linux-arm64
+          - target: node24-macos-x64
+            asset: harness-macos-x64
+          - target: node24-macos-arm64
+            asset: harness-macos-arm64
+          - target: node24-win-x64
+            asset: harness-windows-x64.exe
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm install --no-audit --no-fund
+      - run: npm run check
+      - name: Build standalone executable
+        run: |
+          mkdir -p release
+          npx pkg . --targets ${{ matrix.target }} --output release/${{ matrix.asset }} --no-bytecode --compress GZip
+      - name: Smoke-test Linux x64 executable
+        if: matrix.target == 'node24-linux-x64'
+        run: |
+          chmod +x release/${{ matrix.asset }}
+          HARNESS_HOME="$(mktemp -d)" release/${{ matrix.asset }} --version
+          HARNESS_HOME="$(mktemp -d)" release/${{ matrix.asset }} status
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: release/${{ matrix.asset }}
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release
+          merge-multiple: true
+      - name: Generate checksums
+        run: |
+          cd release
+          sha256sum harness-* > SHA256SUMS
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: release/*
+          generate_release_notes: true

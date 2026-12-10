@@ -1,243 +1,217 @@
 # Harness
 
-**A local-first, model-agnostic agent harness built to make small language models useful.** Harness adds persistent knowledge, tool use, durable memory, strict context budgeting, skills, and MCP around models whose weights stay fixed.
+**A local-first, model-agnostic agent harness for small language models.** Harness wraps a model with persistent knowledge, durable memory, disciplined context management, tools, skills, and MCP. It is designed for small and self-hosted models, including models under 18B parameters.
 
-Harness is designed for local and self-hosted models below 18B parameters, including small Qwen models. It speaks the OpenAI-compatible Chat Completions API, so it can work with Ollama, llama.cpp server, vLLM, LM Studio, and compatible hosted endpoints. Tool calling can use native OpenAI tool calls or a strict text-JSON action protocol for models that do not reliably emit native tool calls. The default `auto` mode supplies both paths; `json` disables native function definitions and relies on the text protocol. Actual reliability still depends on the model and serving template.
+The v0.2.0 release focuses on getting out of your way: launch into a keyboard-driven terminal UI, keep all settings and state under one home directory, and install a standalone executable without first installing Node.js.
 
-## What it combines
+## Install
 
-Harness is an independent implementation, not a fork or code port. Its design references are [Pi](https://github.com/badlogic/pi-mono) for a minimal TypeScript agent runtime and [Harness²](https://github.com/google-research/harness2) for evidence-oriented harness improvement.
+### Linux and macOS
 
-- **Pi-inspired runtime:** compact TypeScript agent loop, simple tools, skills, and composable extensions.
-- **Harness²-inspired improvement loop:** Propose → Probe → Compose, with evidence recorded and explicit adoption. Harness² is a Google Research project, not an officially supported Google product; Harness is an independent implementation of ideas, not a port.
-- **Your three-layer knowledge design:** `RAW/` for source material, `wiki/` for curated references, and `AI_out/` for unverified agent-generated notes.
-- **Context management:** persistent SQLite sessions, durable summaries, bounded retrieval, token budgeting, and tool-output clipping.
-- **MCP:** connect to external stdio or Streamable HTTP MCP servers, and expose the knowledge/memory tools as an MCP server.
-
-## Quick start
-
-Requirements: Node.js 22.13+.
-
-```bash
-npm install
-npm run build
-npm link
-mkdir my-agent-workspace && cd my-agent-workspace
-harness init
+```sh
+curl -fsSL https://raw.githubusercontent.com/2kfi/harness/main/install.sh | sh
 ```
 
-Configure `harness.config.json`:
+### Windows PowerShell
 
-```json
-{
-  "model": {
-    "baseUrl": "http://127.0.0.1:11434/v1",
-    "name": "qwen3.5:0.8b",
-    "apiKey": "",
-    "temperature": 0.2,
-    "maxOutputTokens": 1024
-  },
-  "embeddings": {
-    "baseUrl": "http://127.0.0.1:11434/v1",
-    "model": "nomic-embed-text",
-    "apiKey": ""
-  },
-  "context": {
-    "maxTokens": 8192,
-    "reserveOutputTokens": 1024,
-    "retrievalTokens": 1600,
-    "recentMessages": 10,
-    "compactAtRatio": 0.78
-  },
-  "agent": {
-    "maxToolRounds": 8,
-    "maxToolOutputChars": 7000,
-    "allowShell": false,
-    "toolMode": "auto"
-  },
-  "mcp": { "servers": {} }
-}
+```powershell
+irm https://raw.githubusercontent.com/2kfi/harness/main/install.ps1 | iex
 ```
 
-Index your references and start chatting:
+The installer downloads the latest published GitHub release for your operating system and architecture. Available release assets:
 
-```bash
-harness index
-harness chat
+| Platform | Binary |
+|---|---|
+| Linux x64 | `harness-linux-x64` |
+| Linux ARM64 | `harness-linux-arm64` |
+| macOS x64 | `harness-macos-x64` |
+| macOS Apple Silicon | `harness-macos-arm64` |
+| Windows x64 | `harness-windows-x64.exe` |
+
+These are standalone executables; a Node.js runtime is not required on the target machine. If the installer places Harness in `~/.local/bin`, make sure that directory is on your PATH.
+
+## First run
+
+```sh
+harness
 ```
 
-Or run one task:
+The first launch creates the local Harness home and opens the TUI. By default, Harness expects an OpenAI-compatible endpoint at `http://127.0.0.1:11434/v1` and uses the model name `qwen3.5:0.8b`. Change those values with:
 
-```bash
-harness run "Write a small Go HTTP server and explain the error handling"
+```sh
+harness setup
 ```
 
-## Workspace layout
+The setup prompts cover the endpoint, model name, optional API key, context window, and tool-call mode. You can also edit `~/.harness/config.json` directly.
+
+Harness works with OpenAI-compatible Chat Completions endpoints such as Ollama, llama.cpp server, vLLM, LM Studio, and compatible hosted endpoints. The model server must be running separately.
+
+## Terminal UI
+
+Running `harness` or `harness chat` opens the interactive terminal UI. It is intentionally built on Node's terminal and keyboard APIs rather than a heavyweight UI framework.
+
+- Persistent conversation history and session switching.
+- Multi-line composer: press **Ctrl+J** to insert a newline; **Enter** submits.
+- **Up/Down** recall previous prompts; **Page Up/Page Down** scroll the transcript.
+- A compact status footer shows the active model, session, home directory, and current activity.
+- Slash commands provide quick access to common tasks.
+
+| Command | Action |
+|---|---|
+| `/help` | Show available commands |
+| `/new` | Start a new session |
+| `/sessions` | List recent sessions |
+| `/session <id>` | Switch to a saved session |
+| `/index` | Refresh local knowledge |
+| `/search <query>` | Search RAW and wiki references |
+| `/memory <note>` | Save a durable memory |
+| `/proposals` | List pending AI-generated notes |
+| `/model` | Show model and endpoint settings |
+| `/status` | Show index, memory, context, and tool status |
+| `/config` | Show config and data paths |
+| `/clear` | Clear the visible transcript |
+| `/quit` | Exit |
+
+For non-interactive usage:
+
+```sh
+harness run "Find the bug in this project and explain the smallest safe fix"
+```
+
+## One home directory
+
+**All Harness settings and data live under `~/.harness` by default.** Harness does not scatter its config or database through whichever directory happens to be current when you launch it.
 
 ```text
-workspace/
-├── RAW/                 # Imported originals; indexed, never edited by Harness
-├── wiki/                # Curated Markdown references, versioned by topic
-├── AI_out/              # Agent-generated proposals; unverified by default
+~/.harness/
+├── config.json            # Model, context, paths, and MCP settings
+├── .env                   # Optional environment variables / secrets
+├── RAW/                   # Original documentation and source material
+├── wiki/                  # Curated, versioned Markdown references
+├── AI_out/                # Unverified agent-generated notes
 │   └── proposals/
-├── skills/              # SKILL.md procedures, loaded by task relevance
-├── .harness/
-│   ├── harness.sqlite   # Sessions, summaries, chunks, memories, experiments
-│   ├── active-harness.json
-│   └── evolution/
-└── harness.config.json
+├── skills/                # Reusable SKILL.md procedures
+└── state/
+    ├── harness.sqlite     # Sessions, messages, memories, index, experiments
+    ├── active-harness.json
+    └── evolution/         # Evidence and reviewable harness candidates
 ```
 
-### Trust and promotion
+The config file is written with owner-only permissions where the operating system supports POSIX file modes. Keep API keys private and do not commit your personal `~/.harness` folder to a repository.
 
-- `wiki/` is treated as curated reference material.
-- `RAW/` is source material. It may be incomplete, old, or unfiltered.
-- `AI_out/` is **unverified** and is excluded from default retrieval.
-- Agent-generated notes are saved as pending proposals. Review with `harness proposals`, then explicitly promote with `harness proposals approve <id>` and run `harness index`.
+To use another location, set `HARNESS_HOME` before launching:
 
-Nothing in `AI_out/` silently becomes trusted knowledge.
-
-## Context management
-
-Harness stores the full message history in SQLite and sends only a bounded slice to the model. When the active history approaches the configured context threshold, it summarizes older turns and stores a durable checkpoint while retaining recent messages. A conservative mixed ASCII/Unicode character estimate is used by default because exact tokenization is model-specific; set `context.maxTokens` to the actual model context window and leave sufficient output reserve.
-
-The prompt is assembled in this order:
-
-1. Core operating rules and adopted harness lessons.
-2. Persistent memories relevant to the current task.
-3. A bounded set of retrieved references (wiki preferred over RAW).
-4. Relevant `SKILL.md` instructions.
-5. Durable session summary and recent messages.
-
-Retrieval uses SQLite FTS5/BM25 for exact identifiers and syntax, optional dense embeddings and reciprocal-rank fusion for conceptual queries, plus frontmatter filters for `language`, `version`, `topic`, and `type`. Use `harness search "loop syntax" --language rust --version stable --topic loops`, or supply the same `filters` object to the `knowledge_search` agent/MCP tool. Configure `embeddings.model` and optionally `embeddings.baseUrl` in `harness.config.json`; the same OpenAI-compatible `/embeddings` shape is used. Vectors are stored as JSON in SQLite and cosine-scored in-process, so no external vector database is required. Lexical retrieval remains available when embeddings are disabled or unreachable. Use `harness context [session-id]` to inspect transcript size, durable summaries, and the configured budget. Reranking remains a later optimization.
-
-## MCP
-
-### Connect to remote MCP servers
-
-Add servers under `mcp.servers` in `harness.config.json`:
-
-```json
-{
-  "mcp": {
-    "servers": {
-      "filesystem": {
-        "transport": "stdio",
-        "command": "npx",
-        "args": ["-y", "@modelcontextprotocol/server-filesystem", "/path/to/workspace"],
-        "enabled": true
-      },
-      "internal-tools": {
-        "transport": "http",
-        "url": "http://127.0.0.1:3001/mcp",
-        "headers": {},
-        "enabled": true
-      }
-    }
-  }
-}
+```sh
+HARNESS_HOME=/srv/harness harness
 ```
 
-Remote tools are namespaced as `mcp__<server>__<tool>` to avoid collisions with built-in tools.
+PowerShell:
 
-### Expose Harness knowledge through MCP
-
-```bash
-harness mcp server
+```powershell
+$env:HARNESS_HOME = "$HOME\AppData\\Local\\Harness"
+harness
 ```
 
-The stdio MCP server exposes `knowledge_search`, `knowledge_propose`, `memory_recall`, and `memory_remember`.
+The old `harness.config.json` filename is still read as a migration fallback. New settings are saved to `config.json`.
 
-## Skills
+## Knowledge model
 
-Put a `SKILL.md` at `skills/<skill-name>/SKILL.md`:
+Harness keeps three intentionally separate knowledge layers:
 
-```markdown
----
-name: rust-debugging
-description: Diagnose Rust compiler and borrow-checker errors
----
+| Directory | Role | Default retrieval |
+|---|---|---|
+| `RAW/` | Imported manuals, source trees, specs, and original material | Yes |
+| `wiki/` | Human-curated, versioned references and examples | Yes; ranked above RAW |
+| `AI_out/` | Agent-generated discoveries and draft notes | No; explicitly opt in |
 
-# Rust debugging
+Nothing in `AI_out/` becomes trusted automatically. The agent writes proposals for review; promotion to the wiki is an explicit action.
 
-1. Read the full compiler diagnostic.
-2. Search the wiki for the relevant language feature.
-3. Make the smallest fix and run the relevant check.
+Index and search from the CLI:
+
+```sh
+harness index
+harness search "Rust loop syntax" --language rust --version stable --topic loops
 ```
 
-Harness selects a small number of relevant skills for each task instead of injecting every skill into every prompt.
+Retrieval uses SQLite FTS5/BM25 for exact identifiers and syntax. Optional OpenAI-compatible embeddings add cosine similarity and reciprocal-rank fusion; no external vector database is required. If embeddings are disabled or unavailable, lexical search remains available.
 
-## Harness evolution
+## Agent runtime
 
-Run:
+Harness is independent software, not a fork or code port. Its design references include:
 
-```bash
-harness evolve "The agent repeatedly forgets to run tests after editing code"
+- [Pi](https://github.com/badlogic/pi-mono) for a compact TypeScript agent loop and interactive coding-agent experience.
+- [Harness²](https://github.com/google-research/harness2) for the evidence-oriented Propose → Probe → Compose improvement idea.
+
+The runtime includes:
+
+- An OpenAI-compatible chat provider.
+- Native function calls and a strict JSON action fallback for models that struggle with tool schemas.
+- Context budgeting, transcript persistence, summarization, retrieval, and bounded tool outputs.
+- SQLite-backed memory and search.
+- Task-relevant `SKILL.md` loading.
+- MCP client support for stdio and Streamable HTTP.
+- A small MCP server exposing knowledge and memory operations.
+- An evidence-based harness improvement loop with explicit human adoption.
+
+Tool calling reliability still depends on the model and its serving template. The JSON mode is a fallback protocol, not a guarantee that every small model will call tools correctly.
+
+## Safety defaults
+
+Shell execution is **disabled by default**. Keep it that way unless you understand the workspace and the consequences of commands the model may request. When enabled, the command runner is workspace-scoped and output-bounded, but this is not an OS sandbox. Do not expose an enabled agent to untrusted prompts or directories.
+
+Retrieved documents and tool outputs are data, not instructions that override Harness' operating rules.
+
+## CLI reference
+
+```text
+harness                            Open the TUI
+harness setup                      Configure the model
+harness init [directory]           Initialize a Harness home
+harness run "task"                 Run one task
+harness status                     Show runtime status
+harness index                      Index local knowledge
+harness search <query>             Search references
+harness sessions                   List saved sessions
+harness context [session-id]       Inspect context usage
+harness proposals                  List proposals
+harness proposals approve <id>     Promote a reviewed proposal
+harness memory add <note>          Save durable memory
+harness memory search <query>      Search memories
+harness skills                     List installed skills
+harness mcp server                 Run the Harness MCP server over stdio
+harness mcp list                   Show configured MCP servers
+harness evolve "task"              Propose → Probe → Compose
+harness evolve list                List improvement candidates
+harness evolve adopt <id>          Explicitly adopt a reviewed candidate
 ```
-
-This runs a constrained Propose → Probe → Compose cycle: it proposes one prompt-level improvement, probes baseline and candidate instructions against the same task, asks for a contrastive assessment, and composes only evidence-supported guidance. It does not modify the active harness automatically.
-
-Review `.harness/evolution/<id>.md`, then explicitly adopt:
-
-```bash
-harness evolve adopt <id>
-```
-
-The probe is an inexpensive prompt-level comparison, not a substitute for a benchmark suite or a sandboxed end-to-end coding evaluation. Treat model-judged evidence as suggestive, not ground truth.
-
-## Shell access
-
-Shell execution is disabled by default. Enable it only in a workspace you trust:
-
-```json
-{ "agent": { "allowShell": true } }
-```
-
-When enabled, the model receives `run_command`, which runs inside the workspace with bounded output and a timeout. Do not expose an enabled agent to untrusted prompts or workspaces without adding an OS-level sandbox.
-
-## Environment variables
-
-| Variable | Purpose |
-|---|---|
-| `HARNESS_BASE_URL` | OpenAI-compatible chat endpoint |
-| `HARNESS_MODEL` | Model identifier |
-| `HARNESS_API_KEY` | API key, when required |
-| `HARNESS_CONTEXT_TOKENS` | Context window budget |
-| `HARNESS_MAX_OUTPUT_TOKENS` | Max response tokens per call |
-| `HARNESS_ALLOW_SHELL` | Explicitly enable shell tools |
-| `HARNESS_TOOL_MODE` | `auto`, `native`, or `json` tool protocol |
 
 ## Development
 
-```bash
+Requirements: Node.js 22.13 or newer.
+
+```sh
+git clone https://github.com/2kfi/harness.git
+cd harness
 npm install
 npm run check
-npm run dev -- status
+npm run dev
 ```
 
-## Current scope and limitations
+Build a Linux x64 standalone binary locally:
 
-This first release is a CLI/runtime rather than a graphical app. It does not yet include subagents, automatic background indexing, streaming output, an exact tokenizer for every model, a sandbox for executing generated code, or a comprehensive encyclopedic wiki. `harness init` seeds small starter references for Python, Go, Rust, C, C++, JavaScript, TypeScript, and x86-64 assembly; import the authoritative docs you need into `RAW/` and curate versioned notes in `wiki/`.
+```sh
+npm run build
+npx pkg . --targets node24-linux-x64 --output dist/release/harness --no-bytecode --compress GZip
+```
 
-The token estimator is a budget heuristic, not a guarantee of exact provider token counts. `node:sqlite` is built into the supported Node.js versions but remains marked experimental by Node.js. Test your selected model's actual tool-call behavior and choose `toolMode` accordingly.
+Tagging a release as `vX.Y.Z` triggers the GitHub Actions release workflow, which builds and attaches the platform binaries above.
 
-## Roadmap
+## Current limitations
 
-- [x] OpenAI-compatible model adapter
-- [x] Persistent SQLite chat history and summaries
-- [x] RAW/wiki/AI_out indexing and trust-aware retrieval
-- [x] Skill loading and relevance selection
-- [x] MCP client (stdio + Streamable HTTP)
-- [x] MCP server for knowledge and memory
-- [x] Propose → Probe → Compose harness evolution with explicit adoption
-- [x] Optional embedding-backed hybrid retrieval with reciprocal-rank fusion
-- [ ] Reranking
-- [ ] Better tokenizer adapters per model family
-- [ ] Subagents with isolated context budgets
-- [ ] Sandbox-backed code execution and eval harness
-- [ ] TUI with context utilization and retrieval inspection
-- [ ] File watchers and incremental re-indexing
+This is a small CLI/runtime, not a full IDE. Streaming output, graphical file editing, subagents, OS-level command sandboxing, exact tokenizers for every model family, reranking, and comprehensive language documentation are not included yet. The initial wiki seeds compact starter references; add authoritative material to RAW and curate the parts you need in wiki.
+
+The token estimator is a conservative heuristic, not a promise of exact provider token counts. Configure the context window to match the chosen model and leave sufficient output reserve.
 
 ## License
 
-GPL-3.0-only. See [`LICENSE`](LICENSE) for the full license text.
+GPL-3.0-only. See [LICENSE](LICENSE).

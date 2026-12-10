@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 import fs from "node:fs/promises";
 import path from "node:path";
-import { randomUUID } from "node:crypto";
+import os from "node:os";
 import readline from "node:readline/promises";
 import { stdin, stdout } from "node:process";
-import { loadConfig } from "../config.js";
+import { getHarnessHome, loadConfig, defaultConfig, writeConfig } from "../config.js";
 import { openDatabase } from "../db.js";
 import { OpenAICompatibleProvider } from "../providers/openai-compatible.js";
 import { EmbeddingsProvider } from "../providers/embeddings.js";
@@ -18,53 +18,82 @@ import { approveProposal, listProposals } from "../knowledge/proposals.js";
 import { loadSkills } from "../skills/loader.js";
 import { HarnessEvolution } from "../evolution/engine.js";
 import { ensureDir } from "../utils/fs.js";
+import { startTUI } from "../tui.js";
 
-const VERSION = "0.1.0";
+const VERSION = "0.2.0";
 
 async function main(): Promise<void> {
-  const [command = "help", ...args] = process.argv.slice(2);
-  const cwd = process.cwd();
-  if (["help", "--help", "-h"].includes(command)) return help();
-  if (["--version", "-v"].includes(command)) { console.log(VERSION); return; }
-  if (command === "init") return initWorkspace(cwd);
+  const argv = process.argv.slice(2);
+  const command = argv[0] ?? "tui";
+  const args = argv.slice(1);
+  const home = getHarnessHome();
 
-  const config = loadConfig(cwd);
+  if (["help", "--help", "-h"].includes(command)) return help();
+  if (["--version", "-v", "version"].includes(command)) { console.log(VERSION); return; }
+  if (command === "init") {
+    const target = args[0] ? path.resolve(args[0]) : home;
+    await initWorkspace(target);
+    if (target !== home) console.log("Set HARNESS_HOME to " + target + " before running Harness from that location.");
+    return;
+  }
+  if (command === "setup") {
+    await initWorkspace(home, true);
+    const config = loadConfig(home);
+    await setupWizard(home, config);
+    return;
+  }
+
+  await initWorkspace(home, true);
+  const config = loadConfig(home);
   const db = await openDatabase(config.paths.state);
   const provider = new OpenAICompatibleProvider(config.model.baseUrl, config.model.apiKey, config.model.name, config.model.temperature, config.model.maxOutputTokens);
   const mcp = new MCPClientHub();
   const embeddings = new EmbeddingsProvider(config);
+
   try {
     switch (command) {
+      case "tui":
+      case "chat":
+        await mcp.connectConfigured(config.mcp.servers);
+        const selectedSession = argValue(args, "--session");
+        await startTUI(config, db, provider, mcp, selectedSession ? { sessionId: selectedSession } : {});
+        return;
       case "status": {
         const sessions = db.listSessions(5);
         const pending = (await listProposals(db)).filter(item => item.status === "pending").length;
-        const skills = await loadSkills(path.join(cwd, "skills"));
+        const skills = await loadSkills(path.join(config.paths.workspace, "skills"));
         const docs = db.raw.prepare("SELECT source,COUNT(*) AS count FROM documents WHERE status='active' GROUP BY source").all() as Array<{ source: string; count: number }>;
-        console.log(`Harness ${VERSION}\nModel: ${config.model.name} (${config.model.baseUrl})\nEmbeddings: ${embeddings.enabled ? config.embeddings.model : "disabled (FTS5 only)"}\nContext budget: ${config.context.maxTokens}\nTool mode: ${config.agent.toolMode}\nShell: ${config.agent.allowShell ? "enabled" : "disabled"}\nSkills: ${skills.length}\nPending proposals: ${pending}\nIndexed documents: ${docs.map(d => `${d.source}=${d.count}`).join(", ") || "none"}\nRecent sessions: ${sessions.length}`);
+        console.log(
+          "Harness " + VERSION +
+          "\nHome: " + home +
+          "\nModel: " + config.model.name + " (" + config.model.baseUrl + ")" +
+          "\nEmbeddings: " + (embeddings.enabled ? config.embeddings.model : "disabled (FTS5 only)") +
+          "\nContext budget: " + config.context.maxTokens +
+          "\nTool mode: " + config.agent.toolMode +
+          "\nShell: " + (config.agent.allowShell ? "enabled" : "disabled") +
+          "\nSkills: " + skills.length +
+          "\nPending proposals: " + pending +
+          "\nIndexed documents: " + (docs.map(d => d.source + "=" + d.count).join(", ") || "none") +
+          "\nRecent sessions: " + sessions.length,
+        );
         return;
       }
       case "index": {
         const result = await indexKnowledge(config, db, embeddings);
-        console.log(`Indexed ${result.files} files into ${result.chunks} chunks. Embedded ${result.embeddedChunks}. Skipped ${result.skipped}.`);
+        console.log("Indexed " + result.files + " files into " + result.chunks + " chunks. Embedded " + result.embeddedChunks + ". Skipped " + result.skipped + ".");
         return;
       }
       case "search": {
         const filterFlags = ["--language", "--version", "--topic", "--type"];
-        const query = args.filter((arg, index) => arg !== "--include-unverified" && !filterFlags.includes(arg) && !filterFlags.includes(args[index - 1] ?? ""))
-          .join(" ").trim();
-        if (!query) throw new Error("Usage: harness search <query> [--language rust] [--version stable] [--topic loops] [--type syntax_reference]");
+        const query = args.filter((arg, index) => arg !== "--include-unverified" && !filterFlags.includes(arg) && !filterFlags.includes(args[index - 1] ?? "")).join(" ").trim();
+        if (!query) throw new Error("Usage: harness search <query> [--language rust] [--version stable] [--topic loops]");
         const filters = Object.fromEntries(filterFlags.map(flag => [flag.slice(2), argValue(args, flag)]).filter((entry): entry is [string, string] => Boolean(entry[1]))) as import("../types.js").KnowledgeFilters;
         let vector: number[] | undefined;
         if (embeddings.enabled) {
           try { vector = (await embeddings.embed([query]))?.[0]; }
-          catch (error) { console.error(`[search] Semantic search unavailable; using FTS5: ${error instanceof Error ? error.message : String(error)}`); }
+          catch (error) { console.error("[search] Semantic search unavailable; using FTS5: " + (error instanceof Error ? error.message : String(error))); }
         }
         console.log(JSON.stringify(searchKnowledge(db, query, 10, args.includes("--include-unverified"), vector, filters), null, 2));
-        return;
-      }
-      case "chat": {
-        await mcp.connectConfigured(config.mcp.servers);
-        await interactiveChat(config, db, provider, mcp, argValue(args, "--session") ?? randomUUID().slice(0, 12));
         return;
       }
       case "run": {
@@ -73,7 +102,7 @@ async function main(): Promise<void> {
         await mcp.connectConfigured(config.mcp.servers);
         const result = await new AgentRuntime(config, db, provider, mcp).run(task, argValue(args, "--session"));
         console.log(result.text);
-        console.log(`\n[session ${result.sessionId} · ${result.toolCalls} tool calls${result.promptTokens ? ` · ${result.promptTokens} prompt tokens` : ""}]`);
+        console.log("\n[session " + result.sessionId + " · " + result.toolCalls + " tool calls" + (result.promptTokens ? " · " + result.promptTokens + " prompt tokens" : "") + "]");
         return;
       }
       case "sessions": console.table(db.listSessions(30)); return;
@@ -84,14 +113,23 @@ async function main(): Promise<void> {
         const summary = db.latestSummary(sessionId);
         const promptTokens = messageTokens(history.map(row => row.message));
         const lastUser = [...history].reverse().find(row => row.message.role === "user");
-        console.log(`Session: ${sessionId}\nMessages stored: ${history.length}\nTranscript estimate: ${promptTokens} tokens\nContext budget: ${config.context.maxTokens}\nOutput reserve: ${config.context.reserveOutputTokens}\nEffective input budget: ${config.context.maxTokens - config.context.reserveOutputTokens}\nLatest durable summary: ${summary ? `${summary.content.length} chars through message #${summary.through_message_id}` : "none"}\nLatest user message: ${lastUser ? `#${lastUser.id}, ${estimateTokens(lastUser.message.content ?? "")} estimated tokens` : "none"}`);
+        console.log(
+          "Session: " + sessionId +
+          "\nMessages stored: " + history.length +
+          "\nTranscript estimate: " + promptTokens + " tokens" +
+          "\nContext budget: " + config.context.maxTokens +
+          "\nOutput reserve: " + config.context.reserveOutputTokens +
+          "\nEffective input budget: " + (config.context.maxTokens - config.context.reserveOutputTokens) +
+          "\nLatest durable summary: " + (summary ? summary.content.length + " chars through message #" + summary.through_message_id : "none") +
+          "\nLatest user message: " + (lastUser ? "#" + lastUser.id + ", " + estimateTokens(lastUser.message.content ?? "") + " estimated tokens" : "none"),
+        );
         return;
       }
       case "proposals": {
         if (args[0] === "approve") {
           if (!args[1]) throw new Error("Usage: harness proposals approve <id>");
-          console.log(`Promoted to wiki: ${await approveProposal(config, db, args[1])}`);
-          console.log("Run `harness index` to refresh retrieval.");
+          console.log("Promoted to wiki: " + await approveProposal(config, db, args[1]));
+          console.log("Run harness index to refresh retrieval.");
         } else console.table(await listProposals(db));
         return;
       }
@@ -99,14 +137,14 @@ async function main(): Promise<void> {
         if (args[0] === "add") {
           const content = args.slice(1).join(" ").trim();
           if (!content) throw new Error("Usage: harness memory add <note>");
-          console.log(`Saved memory #${db.addMemory(content, "manual", 4)}.`);
+          console.log("Saved memory #" + db.addMemory(content, "manual", 4) + ".");
         } else if (args[0] === "search") console.table(db.searchMemories(args.slice(1).join(" "), 15));
         else throw new Error("Usage: harness memory <add|search> ...");
         return;
       }
       case "skills": {
-        const skills = await loadSkills(path.join(cwd, "skills"));
-        console.table(skills.map(skill => ({ name: skill.name, description: skill.description, path: path.relative(cwd, skill.path) })));
+        const skills = await loadSkills(path.join(config.paths.workspace, "skills"));
+        console.table(skills.map(skill => ({ name: skill.name, description: skill.description, path: path.relative(config.paths.workspace, skill.path) })));
         return;
       }
       case "mcp": {
@@ -123,20 +161,21 @@ async function main(): Promise<void> {
         if (args[0] === "adopt") {
           if (!args[1]) throw new Error("Usage: harness evolve adopt <id>");
           await engine.adopt(args[1]);
-          console.log(`Adopted ${args[1]}; it will affect future sessions.`);
+          console.log("Adopted " + args[1] + "; it will affect future sessions.");
           return;
         }
         const task = args.join(" ").trim();
         if (!task) throw new Error('Usage: harness evolve "task to improve"');
         const id = await engine.propose(task);
-        console.log(`1/3 PROPOSE: candidate ${id}`);
+        console.log("1/3 PROPOSE: candidate " + id);
         await engine.probe(id, task);
         console.log("2/3 PROBE: baseline and candidate prompts compared on the same task.");
         const composition = await engine.compose(id);
-        console.log(`3/3 COMPOSE: review-ready, not adopted automatically.\n\n${composition}\n\nReview .harness/evolution/${id}.md, then run: harness evolve adopt ${id}`);
+        console.log("3/3 COMPOSE: review-ready, not adopted automatically.\n\n" + composition + "\n\nReview ~/.harness/state/evolution/" + id + ".md, then run: harness evolve adopt " + id);
         return;
       }
-      default: help();
+      default:
+        help();
     }
   } finally {
     await mcp.close();
@@ -144,190 +183,78 @@ async function main(): Promise<void> {
   }
 }
 
-async function interactiveChat(config: ReturnType<typeof loadConfig>, db: Awaited<ReturnType<typeof openDatabase>>, provider: OpenAICompatibleProvider, mcp: MCPClientHub, sessionId: string): Promise<void> {
-  db.createSession(sessionId, "Interactive session");
-  const rl = readline.createInterface({ input: stdin, output: stdout, terminal: true });
-  const runtime = new AgentRuntime(config, db, provider, mcp);
-  console.log(`Harness chat · ${config.model.name} · session ${sessionId}\n/exit quits · /index refreshes knowledge`);
-  try {
-    while (true) {
-      const input = (await rl.question("\nYou > ")).trim();
-      if (!input) continue;
-      if (input === "/exit" || input === "/quit") break;
-      if (input === "/index") { console.log(await indexKnowledge(config, db)); continue; }
-      try {
-        const result = await runtime.run(input, sessionId);
-        console.log(`\nAgent > ${result.text}\n[${result.toolCalls} tool calls]`);
-      } catch (error) { console.error(`[agent error] ${error instanceof Error ? error.message : String(error)}`); }
-    }
-  } finally { rl.close(); }
-}
-
-async function initWorkspace(root: string): Promise<void> {
-  for (const dir of ["RAW", "wiki", "AI_out", ".harness", "skills"]) await ensureDir(path.join(root, dir));
-  const configFile = path.join(root, "harness.config.json");
-  try { await fs.access(configFile); console.log("harness.config.json exists; unchanged."); }
-  catch {
-    const config = {
-      model: { baseUrl: "http://127.0.0.1:11434/v1", name: "qwen3.5:0.8b", apiKey: "", temperature: 0.2, maxOutputTokens: 1024 },
-      embeddings: { baseUrl: "", model: "", apiKey: "" },
-      context: { maxTokens: 8192, reserveOutputTokens: 1024, retrievalTokens: 1600, recentMessages: 10, compactAtRatio: 0.78 },
-      agent: { maxToolRounds: 8, maxToolOutputChars: 7000, allowShell: false, toolMode: "auto" },
-      paths: { raw: "RAW", wiki: "wiki", aiOut: "AI_out", state: ".harness", workspace: "." },
-      mcp: { servers: {} },
-    };
-    await fs.writeFile(configFile, JSON.stringify(config, null, 2) + "\n", "utf8");
-  }
-  const starterDocs: Record<string, string> = {
-    "wiki/programming/python/loops.md": `---\nlanguage: python\nversion: "3.x"\ntopic: loops\ntype: syntax_reference\n---\n\n# Python loops\n\n\`\`\`python\nfor item in items:\n    print(item)\n\nwhile condition:\n    do_work()\n\`\`\`\n\nPython uses indentation to delimit suites. Loops support break, continue, and an optional else clause.\n`,
-    "wiki/programming/go/loops.md": `---\nlanguage: go\nversion: "1.x"\ntopic: loops\ntype: syntax_reference\n---\n\n# Go loops\n\n\`\`\`go\nfor i := 0; i < 5; i++ {\n    fmt.Println(i)\n}\n\nfor condition { work() }\n\nfor index, value := range values {\n    fmt.Println(index, value)\n}\n\`\`\`\n`,
-    "wiki/programming/rust/loops.md": `---\nlanguage: rust\nversion: stable\ntopic: loops\ntype: syntax_reference\n---\n\n# Rust loops\n\n\`\`\`rust\nfor value in values.iter() {\n    println!(\"{value}\");\n}\nwhile condition { work(); }\nlet result = loop { break 42; };\n\`\`\`\n`,
+async function setupWizard(root: string, initial: ReturnType<typeof loadConfig>): Promise<void> {
+  if (!stdin.isTTY || !stdout.isTTY) throw new Error("Run harness setup from an interactive terminal.");
+  const rl = readline.createInterface({ input: stdin, output: stdout });
+  const ask = async (label: string, current: string): Promise<string> => {
+    const answer = (await rl.question(label + " [" + current + "]: ")).trim();
+    return answer || current;
   };
-  Object.assign(starterDocs, {
-    "wiki/programming/c/loops.md": `---
-language: c
-version: c11+
-topic: loops
-type: syntax_reference
----
-
-# C loops
-
-\`\`\`c
-for (size_t i = 0; i < count; i++) {
-    process(items[i]);
-}
-while (condition) {
-    work();
-}
-do {
-    work();
-} while (condition);
-\`\`\`
-
-Include the appropriate standard headers and use a type suitable for the collection size.
-`,
-    "wiki/programming/cpp/loops.md": `---
-language: cpp
-version: c++20
-topic: loops
-type: syntax_reference
----
-
-# C++ loops
-
-\`\`\`cpp
-for (int i = 0; i < count; ++i) {
-    process(items[i]);
-}
-for (const auto& item : items) {
-    process(item);
-}
-while (condition) { work(); }
-\`\`\`
-
-Prefer range-based for loops when an index is not needed.
-`,
-    "wiki/programming/javascript/loops.md": `---
-language: javascript
-version: es2022+
-topic: loops
-type: syntax_reference
----
-
-# JavaScript loops
-
-\`\`\`javascript
-for (let i = 0; i < items.length; i++) {
-  process(items[i]);
-}
-for (const item of items) {
-  process(item);
-}
-for (const key in record) {
-  if (Object.hasOwn(record, key)) process(record[key]);
-}
-while (condition) { work(); }
-\`\`\`
-
-Use \`for...of\` for iterable values. \`for...in\` enumerates property keys and should be guarded when used with ordinary objects.
-`,
-    "wiki/programming/typescript/loops.md": `---
-language: typescript
-version: typescript-5+
-topic: loops
-type: syntax_reference
----
-
-# TypeScript loops
-
-\`\`\`typescript
-for (const user of users) {
-  console.log(user.id);
-}
-for (let index = 0; index < values.length; index++) {
-  consume(values[index]);
-}
-\`\`\`
-
-TypeScript uses JavaScript loop semantics and adds static types to loop variables and collection values.
-`,
-    "wiki/programming/assembly/x86-64-control-flow.md": `---
-language: x86-64-assembly
-version: x86-64
-topic: loops
-type: syntax_reference
-syntax: intel
----
-
-# x86-64 assembly: conditional branches and loops
-
-\`\`\`asm
-; Intel syntax, illustrative System V-style fragment
-    xor     ecx, ecx          ; i = 0
-.loop:
-    cmp     ecx, edi          ; compare i with count
-    jae     .done             ; unsigned i >= count
-    ; loop body
-    inc     ecx
-    jmp     .loop
-.done:
-\`\`\`
-
-A loop is built from labels, comparisons or flag-setting instructions, and conditional/unconditional jumps. This fragment illustrates control flow only; calling conventions and register ownership depend on the ABI.
-`,
-  });
-  for (const [relative, content] of Object.entries(starterDocs)) {
-    const target = path.join(root, relative);
-    try { await fs.access(target); } catch { await ensureDir(path.dirname(target)); await fs.writeFile(target, content, "utf8"); }
+  try {
+    console.log("\nHarness setup\nYour settings and local data stay under " + root + ".\n");
+    const baseUrl = await ask("OpenAI-compatible endpoint", initial.model.baseUrl);
+    const model = await ask("Model name", initial.model.name);
+    const apiKey = await ask("API key (leave empty for local endpoints)", initial.model.apiKey);
+    const contextText = await ask("Context window in tokens", String(initial.context.maxTokens));
+    const toolMode = await ask("Tool mode (auto/native/json)", initial.agent.toolMode);
+    const selectedToolMode: typeof initial.agent.toolMode = toolMode === "native" ? "native" : toolMode === "json" ? "json" : "auto";
+    const config = {
+      ...initial,
+      model: { ...initial.model, baseUrl, name: model, apiKey },
+      context: { ...initial.context, maxTokens: Math.max(1024, Number(contextText) || initial.context.maxTokens) },
+      agent: { ...initial.agent, toolMode: selectedToolMode },
+    };
+    writeConfig(root, config);
+    console.log("\nSaved " + path.join(root, "config.json"));
+    console.log("Next: start your model server, then run harness.");
+  } finally {
+    rl.close();
   }
-  const skills = [
-    { file: "research-and-verify", text: `---\nname: research-and-verify\ndescription: Retrieve exact references and verify technical claims\n---\n\n1. Search wiki for a curated version-matched reference.\n2. Check RAW when details are missing or conflicting.\n3. Treat AI_out as unverified.\n4. Prefer exact identifiers and minimal examples.\n5. State sources and uncertainty.\n` },
-    { file: "coding-task", text: `---\nname: coding-task\ndescription: Make focused code changes with inspection and validation\n---\n\n1. Inspect project files and conventions.\n2. Search the knowledge base when syntax is uncertain.\n3. Make the smallest coherent change.\n4. Run relevant tests or compiler checks.\n5. Report changed paths and exact validation results.\n` },
-  ];
-  for (const skill of skills) {
-    const dir = path.join(root, "skills", skill.file);
-    await ensureDir(dir);
-    const target = path.join(dir, "SKILL.md");
-    try { await fs.access(target); } catch { await fs.writeFile(target, skill.text, "utf8"); }
+}
+
+async function initWorkspace(root: string, seed = true): Promise<void> {
+  for (const dir of ["RAW", "wiki", "AI_out", "state", "skills"]) await ensureDir(path.join(root, dir));
+  const configPath = path.join(root, "config.json");
+  try { await fs.access(configPath); }
+  catch {
+    try { await fs.access(path.join(root, "harness.config.json")); }
+    catch { writeConfig(root, defaultConfig(root)); }
   }
-  console.log("Initialized Harness: RAW/, wiki/, AI_out/, .harness/, skills/, and harness.config.json.");
-  console.log("Next: configure the model endpoint, then run `harness index` and `harness chat`.");
+
+  if (seed) {
+    const starterDocs: Record<string, string> = {
+      "wiki/programming/python/loops.md": "---\nlanguage: python\nversion: 3.x\ntopic: loops\ntype: syntax_reference\n---\n\n# Python loops\n\n\`\`\`python\nfor item in items:\n    print(item)\n\nwhile condition:\n    do_work()\n\`\`\`\n\nPython uses indentation to delimit suites. Loops support break, continue, and an optional else clause.\n",
+      "wiki/programming/go/loops.md": "---\nlanguage: go\nversion: 1.x\ntopic: loops\ntype: syntax_reference\n---\n\n# Go loops\n\n\`\`\`go\nfor i := 0; i < 5; i++ {\n    fmt.Println(i)\n}\n\nfor condition { work() }\n\nfor index, value := range values {\n    fmt.Println(index, value)\n}\n\`\`\`\n",
+      "wiki/programming/rust/loops.md": "---\nlanguage: rust\nversion: stable\ntopic: loops\ntype: syntax_reference\n---\n\n# Rust loops\n\n\`\`\`rust\nfor value in values.iter() {\n    println!(\\"{value}\\");\n}\nwhile condition { work(); }\nlet result = loop { break 42; };\n\`\`\`\n",
+      "wiki/programming/c/loops.md": "---\nlanguage: c\nversion: c11+\ntopic: loops\ntype: syntax_reference\n---\n\n# C loops\n\n\`\`\`c\nfor (size_t i = 0; i < count; i++) { process(items[i]); }\nwhile (condition) { work(); }\ndo { work(); } while (condition);\n\`\`\`\n",
+      "wiki/programming/cpp/loops.md": "---\nlanguage: cpp\nversion: c++20\ntopic: loops\ntype: syntax_reference\n---\n\n# C++ loops\n\n\`\`\`cpp\nfor (const auto& item : items) { process(item); }\nwhile (condition) { work(); }\n\`\`\`\n",
+      "wiki/programming/javascript/loops.md": "---\nlanguage: javascript\nversion: es2022+\ntopic: loops\ntype: syntax_reference\n---\n\n# JavaScript loops\n\n\`\`\`javascript\nfor (const item of items) { process(item); }\nwhile (condition) { work(); }\n\`\`\`\n",
+      "wiki/programming/typescript/loops.md": "---\nlanguage: typescript\nversion: typescript-5+\ntopic: loops\ntype: syntax_reference\n---\n\n# TypeScript loops\n\n\`\`\`typescript\nfor (const user of users) { console.log(user.id); }\n\`\`\`\n",
+    };
+    for (const [relative, content] of Object.entries(starterDocs)) {
+      const target = path.join(root, relative);
+      try { await fs.access(target); } catch {
+        await ensureDir(path.dirname(target));
+        await fs.writeFile(target, content, "utf8");
+      }
+    }
+    const skills = [
+      { name: "research-and-verify", text: "---\nname: research-and-verify\ndescription: Retrieve exact references and verify technical claims\n---\n\n1. Search wiki for a curated version-matched reference.\n2. Check RAW when details are missing or conflicting.\n3. Treat AI_out as unverified.\n4. Prefer exact identifiers and minimal examples.\n5. State sources and uncertainty.\n" },
+      { name: "coding-task", text: "---\nname: coding-task\ndescription: Make focused code changes with inspection and validation\n---\n\n1. Inspect project files and conventions.\n2. Search the knowledge base when syntax is uncertain.\n3. Make the smallest coherent change.\n4. Run relevant tests or compiler checks.\n5. Report changed paths and exact validation results.\n" },
+    ];
+    for (const skill of skills) {
+      const dir = path.join(root, "skills", skill.name);
+      await ensureDir(dir);
+      const target = path.join(dir, "SKILL.md");
+      try { await fs.access(target); } catch { await fs.writeFile(target, skill.text, "utf8"); }
+    }
+  }
 }
 
 function argValue(args: string[], flag: string): string | undefined {
   const index = args.indexOf(flag);
   return index >= 0 ? args[index + 1] : undefined;
 }
-
-function help(): void {
-  console.log(`Harness ${VERSION} — a context-managed agent runtime for small models\n\nUsage:\n  harness init                         Initialize a workspace\n  harness status                       Show runtime/index/memory status\n  harness index                        Index RAW/, wiki/, and AI_out/\n  harness search <query>               Search references\n  harness chat [--session ID]          Interactive session\n  harness run "task" [--session ID]    Run one task\n  harness sessions                     List sessions\n  harness proposals [approve ID]       Review/promote AI_out proposals\n  harness memory add|search ...        Persistent notes\n  harness skills                       List SKILL.md files\n  harness mcp server|list              MCP server or configured clients\n  harness evolve "task"                Propose → Probe → Compose improvement\n  harness evolve list|adopt ID         Inspect/adopt a candidate\n\nEnvironment: HARNESS_BASE_URL, HARNESS_MODEL, HARNESS_API_KEY, HARNESS_CONTEXT_TOKENS, HARNESS_TOOL_MODE=auto|native|json, HARNESS_ALLOW_SHELL=true. Embeddings: set embeddings.model/baseUrl in harness.config.json.`);
-}
-
-main().catch(error => {
-  console.error(`[harness] ${error instanceof Error ? error.message : String(error)}`);
-  process.exitCode = 1;
-});
 
 function positionalArgs(args: string[], valueFlags: string[]): string[] {
   const result: string[] = [];
@@ -339,3 +266,31 @@ function positionalArgs(args: string[], valueFlags: string[]): string[] {
   }
   return result;
 }
+
+function help(): void {
+  console.log(
+    "Harness " + VERSION + " — a local-first agent runtime for small models\n\n" +
+    "Usage:\n" +
+    "  harness                            Open the interactive TUI\n" +
+    "  harness setup                      Configure model and context\n" +
+    "  harness init [directory]           Initialize a Harness home\n" +
+    "  harness run <task>                 Run one task without the TUI\n" +
+    "  harness status                     Show runtime status\n" +
+    "  harness index                      Index local knowledge\n" +
+    "  harness search <query>             Search references\n" +
+    "  harness sessions                   List recent sessions\n" +
+    "  harness context [session-id]       Inspect context use\n" +
+    "  harness proposals [approve ID]     Review/promote AI_out proposals\n" +
+    "  harness memory add|search ...      Persistent notes\n" +
+    "  harness skills                     List SKILL.md files\n" +
+    "  harness mcp server|list            MCP server or configured clients\n" +
+    "  harness evolve <task>              Propose → Probe → Compose improvement\n\n" +
+    "Home: " + getHarnessHome() + "\n" +
+    "Override with HARNESS_HOME. Config: ~/.harness/config.json"
+  );
+}
+
+main().catch(error => {
+  console.error("[harness] " + (error instanceof Error ? error.message : String(error)));
+  process.exitCode = 1;
+});

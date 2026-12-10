@@ -18,3 +18,7 @@ jobs:
           node-version: ${{ matrix.node }}
       - run: npm install --no-audit --no-fund
       - run: npm run check
+      - run: node dist/cli/index.js --version
+      - run: sh -n install.sh
+      - run: HARNESS_HOME=$(mktemp -d) node dist/cli/index.js status
+      - run: npm pack --dry-run --ignore-scripts

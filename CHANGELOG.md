@@ -1,0 +1,21 @@
+# Changelog
+
+## 0.2.0 — Quality-of-life release
+
+- Launch directly into a keyboard-driven terminal UI with `harness` or `harness chat`.
+- Added persistent TUI sessions, prompt history, multiline input, transcript scrolling, slash commands, and a compact status footer.
+- Moved default configuration, knowledge folders, skills, and SQLite state to `~/.harness`.
+- Added `HARNESS_HOME` for relocating the complete Harness home.
+- Added `harness setup` and owner-only config file permissions where supported.
+- Preserved reading of legacy `harness.config.json` files.
+- Added Unix and PowerShell one-line installation scripts.
+- Added GitHub Actions release builds for Linux x64/ARM64, macOS x64/Apple Silicon, and Windows x64.
+- Fixed the strict TypeScript optional-filter error in the MCP server.
+- Updated docs and CI smoke checks.
+
+## 0.1.0 — Initial runtime
+
+- Model-agnostic OpenAI-compatible agent runtime.
+- Persistent SQLite sessions, summaries, memory, and FTS5 knowledge retrieval.
+- RAW/wiki/AI_out knowledge separation, skills, and MCP support.
+- Evidence-oriented Propose → Probe → Compose harness improvement loop.
