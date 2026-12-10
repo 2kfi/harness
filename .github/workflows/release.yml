@@ -39,7 +39,7 @@ jobs:
       - name: Build standalone executable
         run: |
           mkdir -p release
-          npx pkg . --targets ${{ matrix.target }} --output release/${{ matrix.asset }} --no-bytecode --compress GZip
+          npx pkg . --targets ${{ matrix.target }} --output release/${{ matrix.asset }} --compress GZip
       - name: Smoke-test Linux x64 executable
         if: matrix.target == 'node24-linux-x64'
         run: |

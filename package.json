@@ -16,7 +16,7 @@
     "start": "node dist/cli/index.js",
     "test": "tsx --test test/*.test.ts",
     "check": "npm run build && npm test",
-    "build:binary": "npm run build && pkg . --targets node24-linux-x64 --output dist/release/harness-linux-x64 --no-bytecode --compress GZip",
+    "build:binary": "npm run build && pkg . --targets node24-linux-x64 --output dist/release/harness-linux-x64 --compress GZip",
     "prepublishOnly": "npm run check"
   },
   "keywords": [
@@ -54,5 +54,11 @@
     "@yao-pkg/pkg": "^6.26.3",
     "tsx": "^4.20.3",
     "typescript": "^5.8.3"
+  },
+  "pkg": {
+    "scripts": [
+      "node_modules/@modelcontextprotocol/client/dist/stdio.mjs",
+      "node_modules/@modelcontextprotocol/server/dist/stdio.mjs"
+    ]
   }
 }

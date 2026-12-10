@@ -201,7 +201,7 @@ Build a Linux x64 standalone binary locally:
 
 ```sh
 npm run build
-npx pkg . --targets node24-linux-x64 --output dist/release/harness --no-bytecode --compress GZip
+npx pkg . --targets node24-linux-x64 --output dist/release/harness --compress GZip
 ```
 
 Tagging a release as `vX.Y.Z` triggers the GitHub Actions release workflow, which builds and attaches the platform binaries above.
