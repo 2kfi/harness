@@ -1,6 +1,7 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { createServer as createHttpsServer } from "node:https";
 import { isIP } from "node:net";
 import { randomUUID, createHash } from "node:crypto";
 import type { HarnessConfig } from "../config.js";
@@ -54,7 +55,10 @@ export async function startWorkerService(
   const host = workerConfig.httpHost;
   const isLoopback = host === "localhost" || host === "::1" || host === "127.0.0.1" || (isIP(host) === 4 && host.startsWith("127."));
   if (!isLoopback && !workerConfig.allowRemote) {
-    throw new Error("Refusing non-loopback Worker HTTP binding: set worker.allowRemote=true and provision bearer credentials explicitly.");
+    throw new Error("Refusing non-loopback Worker binding: set worker.allowRemote=true explicitly.");
+  }
+  if (!isLoopback && (!workerConfig.tlsCertFile || !workerConfig.tlsKeyFile)) {
+    throw new Error("Remote Worker exposure requires TLS certificate and key files; refusing plaintext HTTP.");
   }
 
   const socketPath = path.resolve(workerConfig.socketPath);
@@ -431,7 +435,13 @@ export async function startWorkerService(
   };
 
   const unixServer = createServer((req, res) => { void handle(req, res, "unix"); });
-  const httpServer = createServer((req, res) => { void handle(req, res, "http"); });
+  const httpHandler = (req: IncomingMessage, res: ServerResponse) => { void handle(req, res, "http"); };
+  const httpServer: Server = isLoopback
+    ? createServer(httpHandler)
+    : createHttpsServer({
+        cert: await fs.readFile(workerConfig.tlsCertFile),
+        key: await fs.readFile(workerConfig.tlsKeyFile),
+      }, httpHandler);
   await listen(unixServer, socketPath);
   let boundHttpAddress = "http://" + host + ":" + workerConfig.httpPort;
   try {
@@ -448,7 +458,7 @@ export async function startWorkerService(
   let closed = false;
   return {
     socketPath,
-    httpAddress: boundHttpAddress,
+    httpAddress: (isLoopback ? "http://" : "https://") + host + ":" + (httpServer.address() && typeof httpServer.address() === "object" ? httpServer.address()!.port : workerConfig.httpPort),
     async close() {
       if (closed) return;
       closed = true;
