@@ -23,9 +23,10 @@ case "$ARCH" in
   *) fail "Unsupported CPU architecture: $ARCH" ;;
 esac
 
-ASSET="harness-$PLATFORM-$CPU"
+CLIENT_ASSET="harness-$PLATFORM-$CPU"
+WORKER_ASSET="harness-worker-$PLATFORM-$CPU"
+SERVER_ASSET="harness-server-$PLATFORM-$CPU"
 INSTALL_DIR="${HARNESS_INSTALL_DIR:-$HOME/.local/bin}"
-COMMAND_NAME="harness"
 
 command -v curl >/dev/null 2>&1 || fail "curl is required."
 command -v install >/dev/null 2>&1 || fail "install is required."
@@ -38,30 +39,39 @@ TAG="$(curl -fsSL --retry 3 -H 'Accept: application/vnd.github+json' "$API_URL" 
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT HUP INT TERM
 
-say "Downloading Harness $TAG ($PLATFORM/$CPU)..."
-curl -fL --retry 3 "$BASE_URL/$TAG/$ASSET" -o "$TMP_DIR/$ASSET" ||
-  fail "Release asset $ASSET was not found. Check https://github.com/$REPO/releases/$TAG."
 curl -fsSL --retry 3 "$BASE_URL/$TAG/SHA256SUMS" -o "$TMP_DIR/SHA256SUMS" ||
   fail "The release checksum file is missing."
 
-EXPECTED="$(awk -v name="$ASSET" '$2 == name || $2 == "*"name {print $1}' "$TMP_DIR/SHA256SUMS")"
-[ -n "$EXPECTED" ] || fail "No checksum entry for $ASSET."
-if command -v sha256sum >/dev/null 2>&1; then
-  ACTUAL="$(sha256sum "$TMP_DIR/$ASSET" | awk '{print $1}')"
-elif command -v shasum >/dev/null 2>&1; then
-  ACTUAL="$(shasum -a 256 "$TMP_DIR/$ASSET" | awk '{print $1}')"
-else
-  fail "sha256sum or shasum is required to verify the download."
-fi
-[ "$EXPECTED" = "$ACTUAL" ] || fail "Checksum verification failed."
+for ASSET in "$CLIENT_ASSET" "$WORKER_ASSET" "$SERVER_ASSET"; do
+  say "Downloading Harness $TAG artifact $ASSET..."
+  curl -fL --retry 3 "$BASE_URL/$TAG/$ASSET" -o "$TMP_DIR/$ASSET" ||
+    fail "Release asset $ASSET was not found. Check https://github.com/$REPO/releases/$TAG."
 
-mkdir -p "$INSTALL_DIR"
-install -m 0755 "$TMP_DIR/$ASSET" "$INSTALL_DIR/$COMMAND_NAME"
+  EXPECTED="$(awk -v name="$ASSET" '$2 == name || $2 == "*"name {print $1}' "$TMP_DIR/SHA256SUMS")"
+  [ -n "$EXPECTED" ] || fail "No checksum entry for $ASSET."
+  if command -v sha256sum >/dev/null 2>&1; then
+    ACTUAL="$(sha256sum "$TMP_DIR/$ASSET" | awk '{print $1}')"
+  elif command -v shasum >/dev/null 2>&1; then
+    ACTUAL="$(shasum -a 256 "$TMP_DIR/$ASSET" | awk '{print $1}')"
+  else
+    fail "sha256sum or shasum is required to verify the download."
+  fi
+  [ "$EXPECTED" = "$ACTUAL" ] || fail "Checksum verification failed for $ASSET."
 
-say "Installed to $INSTALL_DIR/$COMMAND_NAME"
+  case "$ASSET" in
+    "$CLIENT_ASSET") COMMAND_NAME="harness" ;;
+    "$WORKER_ASSET") COMMAND_NAME="harness-worker" ;;
+    "$SERVER_ASSET") COMMAND_NAME="harness-server" ;;
+  esac
+  mkdir -p "$INSTALL_DIR"
+  install -m 0755 "$TMP_DIR/$ASSET" "$INSTALL_DIR/$COMMAND_NAME"
+  say "Installed $COMMAND_NAME to $INSTALL_DIR/$COMMAND_NAME"
+done
+
 case ":$PATH:" in
   *":$INSTALL_DIR:"*) say "Run: harness" ;;
   *) say "Add this directory to PATH, then run: harness"
      say "  export PATH=\"$INSTALL_DIR:\$PATH\"" ;;
 esac
-say "Settings and data live in ~/.harness"
+say "Client: harness · Worker: harness-worker · Control plane: harness-server"
+say "Settings and Worker state live in ~/.harness; Server data lives in ~/.harness-server"
