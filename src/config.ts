@@ -26,6 +26,8 @@ export interface HarnessConfig {
     httpPort: number;
     socketPath: string;
     allowRemote: boolean;
+    tlsCertFile: string;
+    tlsKeyFile: string;
   };
 }
 
@@ -88,6 +90,8 @@ export function defaultConfig(root = getHarnessHome()): HarnessConfig {
       httpPort: number(process.env["HARNESS_WORKER_PORT"], 4070),
       socketPath: path.join(root, "state", "worker.sock"),
       allowRemote: bool(process.env["HARNESS_WORKER_ALLOW_REMOTE"], false),
+      tlsCertFile: process.env["HARNESS_WORKER_TLS_CERT"] ? path.resolve(root, process.env["HARNESS_WORKER_TLS_CERT"]) : "",
+      tlsKeyFile: process.env["HARNESS_WORKER_TLS_KEY"] ? path.resolve(root, process.env["HARNESS_WORKER_TLS_KEY"]) : "",
     },
   };
 }
@@ -124,6 +128,8 @@ export function loadConfig(root = getHarnessHome()): HarnessConfig {
       ...base.worker,
       ...user.worker,
       socketPath: relativeOrAbsolute(user.worker?.socketPath, base.worker.socketPath),
+      tlsCertFile: relativeOrAbsolute(user.worker?.tlsCertFile, base.worker.tlsCertFile),
+      tlsKeyFile: relativeOrAbsolute(user.worker?.tlsKeyFile, base.worker.tlsKeyFile),
     },
   };
 }
@@ -140,7 +146,12 @@ export function writeConfig(root: string, config: HarnessConfig): void {
       state: relative(config.paths.state),
       workspace: relative(config.paths.workspace),
     },
-    worker: { ...config.worker, socketPath: relative(config.worker.socketPath) },
+    worker: {
+      ...config.worker,
+      socketPath: relative(config.worker.socketPath),
+      tlsCertFile: config.worker.tlsCertFile ? relative(config.worker.tlsCertFile) : "",
+      tlsKeyFile: config.worker.tlsKeyFile ? relative(config.worker.tlsKeyFile) : "",
+    },
   };
   fs.mkdirSync(root, { recursive: true });
   const target = path.join(root, "config.json");
