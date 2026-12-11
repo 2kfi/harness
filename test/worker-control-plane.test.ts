@@ -116,7 +116,11 @@ test("Worker control-plane synchronizer preserves the Server desired-state v1 co
   };
 
   try {
-    const synchronizer = new WorkerControlPlaneSynchronizer(transport, identityPath);
+    assert.throws(
+      () => new WorkerControlPlaneSynchronizer(transport, path.join(stateDir, "control-plane-identity.json"), stateDir),
+      /outside the agent workspace/,
+    );
+    const synchronizer = new WorkerControlPlaneSynchronizer(transport, identityPath, stateDir);
     const identity = await synchronizer.enroll("one-time-enrollment-token", "worker-node-1", inventory);
     assert.equal(identity.credential_expires_at, null);
 
