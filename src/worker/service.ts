@@ -8,6 +8,7 @@ import type { HarnessDB } from "../db.js";
 import type { OpenAICompatibleProvider } from "../providers/openai-compatible.js";
 import type { AgentRunOptions, AgentRunResult, AgentRuntime } from "../agent/runtime.js";
 import type { MCPClientHub } from "../mcp/client.js";
+import { loadSkills } from "../skills/loader.js";
 import { authenticateRequest, hasScope } from "./auth.js";
 import { WORKER_API_VERSION, type RunState, type WorkerCapabilities, type WorkerEvent, type WorkerPrincipal, type WorkerRun, type WorkerScope, type WorkerSession } from "./types.js";
 
@@ -248,11 +249,33 @@ export async function startWorkerService(
           worker_version: options.workerVersion ?? "0.2.0",
           transports: ["unix", "http"],
           streaming: { protocol: "sse", durable: true, resumable: true, provider_chunks: false },
-          features: ["sessions", "runs", "run_cancellation", "run_timeouts", "idempotency", "sse_resume", "sqlite_event_history", "mcp_tools", "local_skills", "context_compaction"],
+          features: ["sessions", "runs", "run_cancellation", "run_timeouts", "idempotency", "sse_resume", "sqlite_event_history", "mcp_tools", "mcp_inventory", "local_skills", "skill_inventory", "context_compaction"],
           permissions: [...principal.scopes],
           limits: { max_input_chars: MAX_INPUT_CHARS, max_client_instructions_chars: MAX_CLIENT_INSTRUCTIONS_CHARS, max_timeout_ms: MAX_TIMEOUT_MS },
         };
         sendJson(res, 200, capabilities);
+        return;
+      }
+
+      if (method === "GET" && pathname === "/v1/mcp/servers") {
+        requireScope(principal, "mcp:read");
+        sendJson(res, 200, { servers: mcp.listServerStatus() });
+        return;
+      }
+
+      if (method === "GET" && pathname === "/v1/skills") {
+        requireScope(principal, "skills:read");
+        const skills = await loadSkills(path.join(config.paths.workspace, "skills"));
+        const inventory = await Promise.all(skills.map(async skill => {
+          const raw = await fs.readFile(skill.path);
+          return {
+            name: skill.name, description: skill.description,
+            path: path.relative(config.paths.workspace, skill.path).split(path.sep).join("/"),
+            source: "worker-local", trust: "local",
+            sha256: createHash("sha256").update(raw).digest("hex"),
+          };
+        }));
+        sendJson(res, 200, { skills: inventory });
         return;
       }
 
