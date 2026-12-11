@@ -93,6 +93,11 @@ export interface WorkerControlPlaneTransport {
   reportActualState(identity: WorkerIdentity, actual: WorkerActualState): Promise<void>;
 }
 
+function isPathWithinDirectory(parent: string, child: string): boolean {
+  const relative = path.relative(path.resolve(parent), path.resolve(child));
+  return relative === "" || (relative !== ".." && !relative.startsWith(".." + path.sep) && !path.isAbsolute(relative));
+}
+
 /**
  * Keep the Server credential under the user's private application config,
  * outside HARNESS_HOME (which is also the agent's default workspace).
@@ -101,7 +106,12 @@ export function getWorkerControlPlaneIdentityPath(home = os.homedir()): string {
   const directory = process.platform === "win32"
     ? path.join(home, "AppData", "Roaming", "Harness")
     : path.join(home, ".config", "harness");
-  return path.join(directory, "control-plane-identity.json");
+  const identityPath = path.join(directory, "control-plane-identity.json");
+  const workspace = process.env["HARNESS_HOME"]?.trim() || path.join(home, ".harness");
+  if (isPathWithinDirectory(workspace, identityPath)) {
+    throw new Error("Control-plane identity storage must be outside the agent workspace.");
+  }
+  return identityPath;
 }
 
 /**
@@ -115,7 +125,12 @@ export class WorkerControlPlaneSynchronizer {
   constructor(
     private readonly transport: WorkerControlPlaneTransport,
     private readonly identityPath = getWorkerControlPlaneIdentityPath(),
-  ) {}
+    workspaceDir = process.env["HARNESS_HOME"]?.trim() || path.join(os.homedir(), ".harness"),
+  ) {
+    if (isPathWithinDirectory(workspaceDir, this.identityPath)) {
+      throw new Error("Control-plane identity storage must be outside the agent workspace.");
+    }
+  }
 
   loadIdentity(): WorkerIdentity | undefined {
     try {
