@@ -410,9 +410,12 @@ export async function startWorkerService(
   const unixServer = createServer((req, res) => { void handle(req, res, "unix"); });
   const httpServer = createServer((req, res) => { void handle(req, res, "http"); });
   await listen(unixServer, socketPath);
+  let boundHttpAddress = "http://" + host + ":" + workerConfig.httpPort;
   try {
     await fs.chmod(socketPath, 0o600);
     await listen(httpServer, workerConfig.httpPort, host);
+    const address = httpServer.address();
+    if (address && typeof address === "object") boundHttpAddress = "http://" + host + ":" + address.port;
   } catch (error) {
     await closeServer(unixServer);
     await fs.rm(socketPath, { force: true });
@@ -422,7 +425,7 @@ export async function startWorkerService(
   let closed = false;
   return {
     socketPath,
-    httpAddress: "http://" + host + ":" + workerConfig.httpPort,
+    httpAddress: boundHttpAddress,
     async close() {
       if (closed) return;
       closed = true;
