@@ -234,7 +234,7 @@ npm run build:worker
 
 The standalone Go Server can be built from `server/` with `CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o ./dist/harness-server ./cmd/harness-server`.
 
-To publish a release, update `package.json` and `src/version.ts` to the same version, create and push the matching `vX.Y.Z` tag, and ensure the Go Server release build receives that version. The GitHub Actions release workflow verifies the tag and TypeScript runtime versions, tests the Server, builds all three executables for the supported platforms, and attaches the binaries plus `SHA256SUMS` to the GitHub Release.
+To publish a release, update `package.json` and `src/version.ts` to the same version, then create and push the matching `vX.Y.Z` tag. The GitHub Actions release workflow verifies the tag and TypeScript runtime versions, tests the Server, injects the same version into the Go Server binary, builds all three executables for the supported platforms, and attaches the binaries plus `SHA256SUMS` to the GitHub Release.
 
 ## Current limitations
 
