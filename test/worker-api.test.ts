@@ -192,6 +192,9 @@ test("Worker API bounds concurrent runs per credential", async () => {
   const db = new HarnessDB(config.paths.state);
   const owner = createClientCredential(config.paths.state, "owner");
   const other = createClientCredential(config.paths.state, "other");
+  const third = createClientCredential(config.paths.state, "third");
+  const fourth = createClientCredential(config.paths.state, "fourth");
+  const fifth = createClientCredential(config.paths.state, "fifth");
   const pending: Array<() => void> = [];
   const service = await startWorkerService(
     config, db, {} as OpenAICompatibleProvider, {} as MCPClientHub,
@@ -237,16 +240,84 @@ test("Worker API bounds concurrent runs per credential", async () => {
     assert.equal(saturatedBody.error.retryable, true);
 
     // A separate credential gets its own two-run allocation.
-    const independent = await submit(other.token, "other credential");
+    const independent = await submit(other.token, "other credential one");
     assert.equal(independent.status, 202);
     const independentRun = (await independent.json() as { run: { id: string } }).run;
+    const runRefs: Array<{ token: string; id: string }> = [
+      { token: owner.token, id: firstRun.id },
+      { token: owner.token, id: secondRun.id },
+      { token: other.token, id: independentRun.id },
+    ];
+
+    const otherSecond = await submit(other.token, "other credential two");
+    assert.equal(otherSecond.status, 202);
+    runRefs.push({ token: other.token, id: (await otherSecond.json() as { run: { id: string } }).run.id });
+
+    // Four credentials can fill the global eight-run ceiling, but one
+    // credential cannot consume more than two of those slots.
+    for (const [token, label] of [[third.token, "third"], [fourth.token, "fourth"]] as const) {
+      for (const suffix of ["one", "two"]) {
+        const response = await submit(token, label + " " + suffix);
+        assert.equal(response.status, 202);
+        runRefs.push({ token, id: (await response.json() as { run: { id: string } }).run.id });
+      }
+    }
+
+    const globalSaturation = await submit(fifth.token, "global limit");
+    assert.equal(globalSaturation.status, 429);
+    const globalBody = await globalSaturation.json() as { error: { code: string } };
+    assert.equal(globalBody.error.code, "RUN_LIMIT_EXCEEDED");
 
     for (const finish of pending) finish();
-    await Promise.all([
-      waitForRun(service.httpAddress, owner.token, firstRun.id),
-      waitForRun(service.httpAddress, owner.token, secondRun.id),
-      waitForRun(service.httpAddress, other.token, independentRun.id),
-    ]);
+    await Promise.all(runRefs.map(run => waitForRun(service.httpAddress, run.token, run.id)));
+  } finally {
+    await service.close();
+    db.close();
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+
+test("Worker API rate-limits completed run submissions per credential", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "harness-worker-rate-limit-"));
+  const config = configFor(root);
+  const db = new HarnessDB(config.paths.state);
+  const credential = createClientCredential(config.paths.state, "rate-limit-test");
+  const service = await startWorkerService(
+    config, db, {} as OpenAICompatibleProvider, {} as MCPClientHub,
+    { runtimeFactory: () => ({
+      run: async (_input, sessionId) => ({
+        sessionId: sessionId ?? "missing",
+        text: "done",
+        toolCalls: 0,
+      }),
+    }) },
+  );
+  const headers = {
+    authorization: "Bearer " + credential.token,
+    "content-type": "application/json",
+  };
+  try {
+    for (let index = 0; index < 10; index++) {
+      const response = await fetch(service.httpAddress + "/v1/runs", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ input: "rate test " + index, timeout_ms: 5000 }),
+      });
+      assert.equal(response.status, 202);
+      const run = (await response.json() as { run: { id: string } }).run;
+      await waitForRun(service.httpAddress, credential.token, run.id);
+    }
+
+    const limited = await fetch(service.httpAddress + "/v1/runs", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ input: "rate test eleventh", timeout_ms: 5000 }),
+    });
+    assert.equal(limited.status, 429);
+    const body = await limited.json() as { error: { code: string; retryable: boolean } };
+    assert.equal(body.error.code, "RUN_RATE_LIMITED");
+    assert.equal(body.error.retryable, true);
   } finally {
     await service.close();
     db.close();
