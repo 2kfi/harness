@@ -23,14 +23,19 @@ jobs:
         include:
           - target: node24-linux-x64
             suffix: linux-x64
+            extension: ""
           - target: node24-linux-arm64
             suffix: linux-arm64
+            extension: ""
           - target: node24-macos-x64
             suffix: macos-x64
+            extension: ""
           - target: node24-macos-arm64
             suffix: macos-arm64
+            extension: ""
           - target: node24-win-x64
             suffix: windows-x64
+            extension: ".exe"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -52,8 +57,8 @@ jobs:
       - name: Build Client and Worker executables
         run: |
           mkdir -p release
-          npx pkg dist/cli/index.js --targets ${{ matrix.target }} --output release/harness-${{ matrix.suffix }} --compress GZip
-          npx pkg dist/worker/index.js --targets ${{ matrix.target }} --output release/harness-worker-${{ matrix.suffix }} --compress GZip
+          npx pkg dist/cli/index.js --targets ${{ matrix.target }} --output release/harness-${{ matrix.suffix }}${{ matrix.extension }} --compress GZip
+          npx pkg dist/worker/index.js --targets ${{ matrix.target }} --output release/harness-worker-${{ matrix.suffix }}${{ matrix.extension }} --compress GZip
       - name: Smoke-test Linux x64 Client and Worker
         if: matrix.suffix == 'linux-x64'
         run: |
