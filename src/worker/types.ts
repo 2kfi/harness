@@ -12,6 +12,8 @@ export type WorkerScope =
   | "runs:write"
   | "runs:cancel"
   | "runs:cancel:any"
+  | "mcp:read"
+  | "skills:read"
   | "worker:admin"
   | "mcp:admin"
   | "skills:admin"
