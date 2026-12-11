@@ -2,7 +2,7 @@
 
 **A local-first, model-agnostic agent harness for small language models.** Harness wraps a model with persistent knowledge, durable memory, disciplined context management, tools, skills, and MCP. It is designed for small and self-hosted models, including models under 18B parameters.
 
-The v0.2.0 release focuses on getting out of your way: launch into a keyboard-driven terminal UI, keep all settings and state under one home directory, and install a standalone executable without first installing Node.js.
+The v0.3.0 release ships three standalone executables: the Worker-connected TUI Client (`harness`), the headless execution Worker (`harness-worker`), and the optional Go control-plane Server (`harness-server`).
 
 ## Install
 
@@ -20,31 +20,39 @@ irm https://raw.githubusercontent.com/2kfi/harness/main/install.ps1 | iex
 
 The installer downloads the latest published GitHub release for your operating system and architecture. Available release assets:
 
-| Platform | Binary |
-|---|---|
-| Linux x64 | `harness-linux-x64` |
-| Linux ARM64 | `harness-linux-arm64` |
-| macOS x64 | `harness-macos-x64` |
-| macOS Apple Silicon | `harness-macos-arm64` |
-| Windows x64 | `harness-windows-x64.exe` |
+| Platform | Client | Worker | Server |
+|---|---|---|---|
+| Linux x64 | `harness-linux-x64` | `harness-worker-linux-x64` | `harness-server-linux-x64` |
+| Linux ARM64 | `harness-linux-arm64` | `harness-worker-linux-arm64` | `harness-server-linux-arm64` |
+| macOS x64 | `harness-macos-x64` | `harness-worker-macos-x64` | `harness-server-macos-x64` |
+| macOS Apple Silicon | `harness-macos-arm64` | `harness-worker-macos-arm64` | `harness-server-macos-arm64` |
+| Windows x64 | `harness-windows-x64.exe` | `harness-worker-windows-x64.exe` | `harness-server-windows-x64.exe` |
 
-These are standalone executables; a Node.js runtime is not required on the target machine. If the installer places Harness in `~/.local/bin`, make sure that directory is on your PATH.
+The installer downloads all three executables and verifies each against `SHA256SUMS`. Node.js is not required on the target machine. If the installer places the commands in `~/.local/bin`, make sure that directory is on your PATH.
 
 ## First run
 
-```sh
-harness
-```
-
-The first launch creates the local Harness home and opens the TUI. By default, Harness expects an OpenAI-compatible endpoint at `http://127.0.0.1:11434/v1` and uses the model name `qwen3.5:0.8b`. Change those values with:
+Configure the model and Worker settings:
 
 ```sh
 harness setup
 ```
 
-The setup prompts cover the endpoint, model name, optional API key, context window, and tool-call mode. You can also edit `~/.harness/config.json` directly.
+Start the headless Worker on the machine that will execute agent runs:
 
-Harness works with OpenAI-compatible Chat Completions endpoints such as Ollama, llama.cpp server, vLLM, LM Studio, and compatible hosted endpoints. The model server must be running separately.
+```sh
+harness-worker
+```
+
+In a second terminal, launch the Client/TUI:
+
+```sh
+harness
+```
+
+The Client connects to the local Worker socket by default. For a remote Worker, use the Client's `--url` option and a scoped bearer token. The Worker reads its model and runtime configuration from `~/.harness/config.json`.
+
+The setup prompts cover the endpoint, model name, optional API key, context window, and tool-call mode.
 
 ## Terminal UI
 
@@ -80,7 +88,7 @@ harness run "Find the bug in this project and explain the smallest safe fix"
 
 ## One home directory
 
-**All Harness settings and data live under `~/.harness` by default.** Harness does not scatter its config or database through whichever directory happens to be current when you launch it.
+**Worker and Client settings live under `~/.harness` by default.** The optional control-plane Server keeps its separate data under `~/.harness-server`.
 
 ```text
 ~/.harness/
@@ -183,23 +191,27 @@ harness mcp list                   Show configured MCP servers
 harness evolve "task"              Propose → Probe → Compose
 harness evolve list                List improvement candidates
 harness evolve adopt <id>          Explicitly adopt a reviewed candidate
+harness-worker                     Start the standalone headless Worker
+harness-server --version           Show the standalone Server version
 ```
 
 ## Optional Server control plane
 
-Harness can run with an independent Go Server for Worker enrollment and inventory, groups, desired-state assignments, shared knowledge access, user administration, and audit history.
+The independent Go Server provides Worker enrollment and inventory, groups, desired-state assignments, shared knowledge access, user administration, and audit history.
 
 The Server is **optional** and is not an execution gateway. Paperclip, the TUI, and other clients submit and follow runs directly through the Worker API. The Server never proxies prompts, runs, tool calls, or Worker run-event streams. The Worker remains useful without a Server.
 
-The Server is built and operated independently of the TypeScript runtime:
+Run the standalone Server when you want centralized enrollment, inventory, or administration:
 
 ```sh
-cd server
-go test ./...
-CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o ./dist/harness-server ./cmd/harness-server
+SERVER_ADMIN_USERNAME=admin \
+SERVER_ADMIN_PASSWORD='replace-with-a-long-unique-password' \
+harness-server
 ```
 
-On first launch, set `SERVER_ADMIN_USERNAME` and `SERVER_ADMIN_PASSWORD` (minimum 12 characters) to bootstrap the initial administrator. The default listener is `127.0.0.1:8787`; the embedded admin UI is available at `/ui/`.
+The Server stores its data under `~/.harness-server` by default. On first launch, set `SERVER_ADMIN_USERNAME` and `SERVER_ADMIN_PASSWORD` (minimum 12 characters) to bootstrap the initial administrator. The default listener is `127.0.0.1:8787`; the embedded admin UI is available at `/ui/`.
+
+The Worker and Client share the TypeScript runtime but ship as separate executables. Start `harness-worker` on the machine that executes agent runs, then start `harness` on the operator's terminal. The Server is independent and never proxies execution.
 
 See [Server deployment, configuration, API, and security documentation](server/README.md) before exposing it beyond localhost.
 
@@ -215,14 +227,16 @@ npm run check
 npm run dev
 ```
 
-Build a Linux x64 standalone binary locally:
+Build the Client and Worker standalone binaries locally:
 
 ```sh
-npm run build
-npx pkg . --targets node24-linux-x64 --output dist/release/harness --compress GZip
+npm run build:client
+npm run build:worker
 ```
 
-To publish a release, update `package.json` to the intended version, create and push the matching `vX.Y.Z` tag (for example, `git tag v0.2.0 && git push origin v0.2.0`). The GitHub Actions release workflow verifies that the tag matches `package.json`, builds and smoke-tests the standalone binaries, and attaches the platform assets plus `SHA256SUMS` to the GitHub Release.
+The standalone Go Server can be built from `server/` with `CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o ./dist/harness-server ./cmd/harness-server`.
+
+To publish a release, update `package.json` and `src/version.ts` to the same version, then create and push the matching `vX.Y.Z` tag. The GitHub Actions release workflow verifies the tag and TypeScript runtime versions, tests the Server, injects the same version into the Go Server binary, builds all three executables for the supported platforms, and attaches the binaries plus `SHA256SUMS` to the GitHub Release.
 
 ## Current limitations
 

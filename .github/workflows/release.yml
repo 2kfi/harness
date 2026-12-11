@@ -5,8 +5,6 @@ on:
     tags:
       - "v*"
 
-# Build jobs only need to read the source. The publish job receives the
-# additional permission to create/update the GitHub Release.
 permissions:
   contents: read
 
@@ -15,7 +13,7 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  build:
+  node-binaries:
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -24,20 +22,94 @@ jobs:
       matrix:
         include:
           - target: node24-linux-x64
-            asset: harness-linux-x64
+            suffix: linux-x64
+            extension: ""
           - target: node24-linux-arm64
-            asset: harness-linux-arm64
+            suffix: linux-arm64
+            extension: ""
           - target: node24-macos-x64
-            asset: harness-macos-x64
+            suffix: macos-x64
+            extension: ""
           - target: node24-macos-arm64
-            asset: harness-macos-arm64
+            suffix: macos-arm64
+            extension: ""
           - target: node24-win-x64
-            asset: harness-windows-x64.exe
+            suffix: windows-x64
+            extension: ".exe"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 24
+      - name: Verify release tag matches package and runtime versions
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          PACKAGE_VERSION="$(node -p "require('./package.json').version")"
+          SOURCE_VERSION="$(sed -n 's/^export const VERSION = "\([^"]*\)";$/\1/p' src/version.ts)"
+          EXPECTED_TAG="v${PACKAGE_VERSION}"
+          if [ "$RELEASE_TAG" != "$EXPECTED_TAG" ] || [ "$SOURCE_VERSION" != "$PACKAGE_VERSION" ]; then
+            echo "::error::Release tag, package version, and runtime version must match (tag=$RELEASE_TAG package=$PACKAGE_VERSION runtime=$SOURCE_VERSION)"
+            exit 1
+          fi
+      - run: npm install --no-audit --no-fund
+      - run: npm run check
+      - name: Build Client and Worker executables
+        run: |
+          mkdir -p release
+          npx pkg dist/cli/index.js --targets ${{ matrix.target }} --output release/harness-${{ matrix.suffix }}${{ matrix.extension }} --compress GZip
+          npx pkg dist/worker/index.js --targets ${{ matrix.target }} --output release/harness-worker-${{ matrix.suffix }}${{ matrix.extension }} --compress GZip
+      - name: Smoke-test Linux x64 Client and Worker
+        if: matrix.suffix == 'linux-x64'
+        run: |
+          chmod +x release/harness-linux-x64 release/harness-worker-linux-x64
+          HARNESS_HOME="$(mktemp -d)" release/harness-linux-x64 --version
+          HARNESS_HOME="$(mktemp -d)" release/harness-worker-linux-x64 --version
+          HARNESS_HOME="$(mktemp -d)" release/harness-worker-linux-x64 --help
+      - uses: actions/upload-artifact@v4
+        with:
+          name: node-binaries-${{ matrix.suffix }}
+          path: release/*
+          if-no-files-found: error
+
+  server-binaries:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - goos: linux
+            goarch: amd64
+            suffix: linux-x64
+            extension: ""
+          - goos: linux
+            goarch: arm64
+            suffix: linux-arm64
+            extension: ""
+          - goos: darwin
+            goarch: amd64
+            suffix: macos-x64
+            extension: ""
+          - goos: darwin
+            goarch: arm64
+            suffix: macos-arm64
+            extension: ""
+          - goos: windows
+            goarch: amd64
+            suffix: windows-x64
+            extension: ".exe"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.27.x"
+          cache: true
+          cache-dependency-path: server/go.sum
       - name: Verify release tag matches package version
         env:
           RELEASE_TAG: ${{ github.ref_name }}
@@ -48,26 +120,35 @@ jobs:
             echo "::error::Release tag $RELEASE_TAG does not match package.json version $EXPECTED_TAG"
             exit 1
           fi
-      - run: npm install --no-audit --no-fund
-      - run: npm run check
-      - name: Build standalone executable
+      - name: Test and vet Server
+        if: matrix.goos == 'linux' && matrix.goarch == 'amd64'
+        working-directory: server
         run: |
-          mkdir -p release
-          npx pkg . --targets ${{ matrix.target }} --output release/${{ matrix.asset }} --compress GZip
-      - name: Smoke-test Linux x64 executable
-        if: matrix.target == 'node24-linux-x64'
+          go test -race ./...
+          go vet ./...
+      - name: Build standalone Server executable
+        working-directory: server
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          CGO_ENABLED: "0"
+          SERVER_OUTPUT: ../release/harness-server-${{ matrix.suffix }}${{ matrix.extension }}
         run: |
-          chmod +x release/${{ matrix.asset }}
-          HARNESS_HOME="$(mktemp -d)" release/${{ matrix.asset }} --version
-          HARNESS_HOME="$(mktemp -d)" release/${{ matrix.asset }} status
+          mkdir -p ../release
+          PACKAGE_VERSION="$(node -p "require('../package.json').version")"
+          CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$GOARCH" go build -trimpath -ldflags="-s -w -X main.version=$PACKAGE_VERSION" -o "$SERVER_OUTPUT" ./cmd/harness-server
+      - name: Smoke-test Linux x64 Server
+        if: matrix.suffix == 'linux-x64'
+        working-directory: server
+        run: ../release/harness-server-linux-x64 --version
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.asset }}
-          path: release/${{ matrix.asset }}
+          name: server-binaries-${{ matrix.suffix }}
+          path: release/*
           if-no-files-found: error
 
   publish:
-    needs: build
+    needs: [node-binaries, server-binaries]
     runs-on: ubuntu-latest
     permissions:
       contents: write

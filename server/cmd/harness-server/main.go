@@ -20,9 +20,16 @@ import (
 	"github.com/2kfi/harness/server/internal/store"
 )
 
+var version = "dev"
+
 func main() {
+	showVersion := flag.Bool("version", false, "Print version and exit")
 	configPath := flag.String("config", "", "Path to JSON server configuration file")
 	flag.Parse()
+	if *showVersion {
+		fmt.Println(version)
+		return
+	}
 
 	cfg, err := config.Load(*configPath)
 	if err != nil { slog.Error("load configuration", "error", err); os.Exit(1) }
