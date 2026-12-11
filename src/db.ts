@@ -17,7 +17,8 @@ export class HarnessDB {
   private migrate(): void {
     this.raw.exec(`
       CREATE TABLE IF NOT EXISTS sessions (
-        id TEXT PRIMARY KEY, title TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+        id TEXT PRIMARY KEY, title TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+        owner_id TEXT NOT NULL DEFAULT 'local'
       );
       CREATE TABLE IF NOT EXISTS messages (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -62,20 +63,112 @@ export class HarnessDB {
         id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, tool_name TEXT NOT NULL,
         args_json TEXT NOT NULL, output_excerpt TEXT NOT NULL, created_at TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS worker_runs (
+        id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+        owner_id TEXT NOT NULL, state TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+        started_at TEXT, finished_at TEXT, timeout_at TEXT, result_json TEXT, error_json TEXT,
+        idempotency_key TEXT, request_hash TEXT NOT NULL
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_worker_runs_idempotency
+        ON worker_runs(owner_id,idempotency_key) WHERE idempotency_key IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_worker_runs_owner ON worker_runs(owner_id,created_at DESC);
+      CREATE TABLE IF NOT EXISTS worker_run_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        run_id TEXT NOT NULL REFERENCES worker_runs(id) ON DELETE CASCADE,
+        event_type TEXT NOT NULL, payload_json TEXT NOT NULL, created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_worker_run_events_run ON worker_run_events(run_id,id);
     `);
+    const sessionColumns = this.raw.prepare("PRAGMA table_info(sessions)").all() as Array<{ name: string }>;
+    if (!sessionColumns.some(column => column.name === "owner_id")) {
+      this.raw.exec("ALTER TABLE sessions ADD COLUMN owner_id TEXT NOT NULL DEFAULT 'local'");
+    }
     const documentColumns = this.raw.prepare("PRAGMA table_info(documents)").all() as Array<{ name: string }>;
     if (!documentColumns.some(column => column.name === "metadata")) {
       this.raw.exec("ALTER TABLE documents ADD COLUMN metadata TEXT NOT NULL DEFAULT '{}'");
     }
   }
 
-  createSession(id: string, title: string): void {
+  createSession(id: string, title: string, ownerId = "local"): void {
     const now = new Date().toISOString();
-    this.raw.prepare("INSERT OR IGNORE INTO sessions(id,title,created_at,updated_at) VALUES(?,?,?,?)").run(id, title, now, now);
+    this.raw.prepare("INSERT OR IGNORE INTO sessions(id,title,created_at,updated_at,owner_id) VALUES(?,?,?,?,?)")
+      .run(id, title, now, now, ownerId);
   }
 
-  listSessions(limit = 20): Array<{ id: string; title: string; updated_at: string }> {
-    return this.raw.prepare("SELECT id,title,updated_at FROM sessions ORDER BY updated_at DESC LIMIT ?").all(limit) as Array<{ id: string; title: string; updated_at: string }>;
+  listSessions(limit = 20, ownerId?: string): Array<{ id: string; title: string; updated_at: string }> {
+    if (ownerId) {
+      return this.raw.prepare("SELECT id,title,updated_at FROM sessions WHERE owner_id=? ORDER BY updated_at DESC LIMIT ?")
+        .all(ownerId, limit) as Array<{ id: string; title: string; updated_at: string }>;
+    }
+    return this.raw.prepare("SELECT id,title,updated_at FROM sessions ORDER BY updated_at DESC LIMIT ?")
+      .all(limit) as Array<{ id: string; title: string; updated_at: string }>;
+  }
+
+  getSession(id: string): { id: string; title: string; created_at: string; updated_at: string; owner_id: string; message_count: number } | undefined {
+    return this.raw.prepare(`SELECT s.id,s.title,s.created_at,s.updated_at,s.owner_id,
+      (SELECT COUNT(*) FROM messages m WHERE m.session_id=s.id) AS message_count
+      FROM sessions s WHERE s.id=?`).get(id) as
+      { id: string; title: string; created_at: string; updated_at: string; owner_id: string; message_count: number } | undefined;
+  }
+
+  createWorkerRun(input: {
+    id: string; sessionId: string; ownerId: string; timeoutAt: string;
+    idempotencyKey?: string; requestHash: string;
+  }): void {
+    const now = new Date().toISOString();
+    this.raw.prepare(`INSERT INTO worker_runs
+      (id,session_id,owner_id,state,created_at,updated_at,timeout_at,idempotency_key,request_hash)
+      VALUES(?,?,?,'queued',?,?,?,?,?)`).run(
+        input.id, input.sessionId, input.ownerId, now, now, input.timeoutAt,
+        input.idempotencyKey ?? null, input.requestHash,
+      );
+  }
+
+  findWorkerRunByIdempotency(ownerId: string, key: string): Record<string, unknown> | undefined {
+    return this.raw.prepare("SELECT * FROM worker_runs WHERE owner_id=? AND idempotency_key=?")
+      .get(ownerId, key) as Record<string, unknown> | undefined;
+  }
+
+  getWorkerRun(id: string): Record<string, unknown> | undefined {
+    return this.raw.prepare("SELECT * FROM worker_runs WHERE id=?").get(id) as Record<string, unknown> | undefined;
+  }
+
+  transitionWorkerRun(
+    id: string,
+    state: string,
+    options: {
+      startedAt?: string; finishedAt?: string;
+      result?: Record<string, unknown> | null; error?: Record<string, unknown> | null;
+    } = {},
+  ): void {
+    const current = this.getWorkerRun(id);
+    if (!current) throw new Error("Worker run not found.");
+    this.raw.prepare(`UPDATE worker_runs SET state=?,updated_at=?,
+      started_at=COALESCE(?,started_at),finished_at=COALESCE(?,finished_at),
+      result_json=CASE WHEN ? THEN ? ELSE result_json END,
+      error_json=CASE WHEN ? THEN ? ELSE error_json END
+      WHERE id=?`).run(
+        state, new Date().toISOString(), options.startedAt ?? null, options.finishedAt ?? null,
+        options.result !== undefined ? 1 : 0, options.result === null || options.result === undefined ? null : JSON.stringify(options.result),
+        options.error !== undefined ? 1 : 0, options.error === null || options.error === undefined ? null : JSON.stringify(options.error),
+        id,
+      );
+  }
+
+  appendWorkerRunEvent(runId: string, eventType: string, payload: Record<string, unknown>): number {
+    const result = this.raw.prepare("INSERT INTO worker_run_events(run_id,event_type,payload_json,created_at) VALUES(?,?,?,?)")
+      .run(runId, eventType, JSON.stringify(payload), new Date().toISOString());
+    return Number(result.lastInsertRowid);
+  }
+
+  listWorkerRunEvents(runId: string, afterId = 0, limit = 200): Array<{
+    id: number; run_id: string; event_type: string; payload_json: string; created_at: string;
+  }> {
+    return this.raw.prepare(`SELECT id,run_id,event_type,payload_json,created_at
+      FROM worker_run_events WHERE run_id=? AND id>? ORDER BY id ASC LIMIT ?`)
+      .all(runId, afterId, limit) as Array<{
+        id: number; run_id: string; event_type: string; payload_json: string; created_at: string;
+      }>;
   }
 
   saveMessage(sessionId: string, message: ChatMessage): number {
