@@ -5,6 +5,7 @@ import os from "node:os";
 import readline from "node:readline/promises";
 import { stdin, stdout } from "node:process";
 import { getHarnessHome, loadConfig, defaultConfig, writeConfig } from "../config.js";
+import { ensureDir } from "../utils/fs.js";
 import { openDatabase } from "../db.js";
 import { OpenAICompatibleProvider } from "../providers/openai-compatible.js";
 import { EmbeddingsProvider } from "../providers/embeddings.js";
