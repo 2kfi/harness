@@ -10,7 +10,7 @@ import { OpenAICompatibleProvider } from "../providers/openai-compatible.js";
 import { EmbeddingsProvider } from "../providers/embeddings.js";
 import { estimateTokens, messageTokens } from "../utils/tokens.js";
 import { AgentRuntime } from "../agent/runtime.js";
-import { createClientCredential, revokeClientCredential, DEFAULT_CLIENT_SCOPES, PAPERCLIP_SCOPES } from "../worker/auth.js";
+import { createClientCredential, revokeClientCredential, DEFAULT_CLIENT_SCOPES, PAPERCLIP_SCOPES, ADMIN_SCOPES } from "../worker/auth.js";
 import { startWorkerService } from "../worker/service.js";
 import { MCPClientHub } from "../mcp/client.js";
 import { startMCPServer } from "../mcp/server.js";
@@ -57,11 +57,11 @@ async function main(): Promise<void> {
       case "worker": {
         if (args[0] === "token" && args[1] === "create") {
           const profile = args[2] ?? "tui";
-          if (profile !== "tui" && profile !== "paperclip") {
-            throw new Error("Usage: harness worker token create <tui|paperclip> [label]");
+          if (profile !== "tui" && profile !== "paperclip" && profile !== "admin") {
+            throw new Error("Usage: harness worker token create <tui|paperclip|admin> [label]");
           }
           const label = args.slice(3).join(" ").trim() || profile;
-          const scopes = profile === "paperclip" ? PAPERCLIP_SCOPES : DEFAULT_CLIENT_SCOPES;
+          const scopes = profile === "paperclip" ? PAPERCLIP_SCOPES : profile === "admin" ? ADMIN_SCOPES : DEFAULT_CLIENT_SCOPES;
           const credential = createClientCredential(config.paths.state, label, scopes);
           console.log("Credential ID: " + credential.id);
           console.log("Profile: " + profile);
@@ -327,7 +327,7 @@ function help(): void {
     "  harness skills                     List SKILL.md files\n" +
     "  harness mcp server|list            MCP server or configured clients\n" +
     "  harness worker start               Start the headless Worker API\n" +
-    "  harness worker token create <profile> [label]  Create a scoped bearer credential\n" +
+    "  harness worker token create <tui|paperclip|admin> [label]  Create a scoped bearer credential\n" +
     "  harness worker token revoke <id>   Revoke a bearer credential\n" +
     "  harness evolve <task>              Propose → Probe → Compose improvement\n\n" +
     "Home: " + getHarnessHome() + "\n" +
