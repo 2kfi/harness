@@ -8,6 +8,7 @@ import { followRunEvents, isTerminal } from "./events.js";
 import { runTask } from "./runner.js";
 import { editInput } from "./keyboard.js";
 import type { ConnectionState, JsonObject, SseEvent, WorkerCapabilities, WorkerHealth, WorkerRun, WorkerSession } from "./types.js";
+import { stripTerminalControls } from "./terminal.js";
 
 interface DisplayLine { role: "user" | "assistant" | "tool" | "system" | "approval" | "error"; text: string }
 interface ClientState { lastRunBySession: Record<string, string> }
@@ -77,13 +78,14 @@ export async function startClientTUI(api: WorkerApiClient, options: ClientTUIOpt
   }
 
   function fitLine(value: string, width: number): string {
-    if (value.length <= width) return value;
-    return value.slice(0, Math.max(0, width - 1)) + "…";
+    const safe = stripTerminalControls(value).replace(/[\n\t]/g, " ");
+    if (safe.length <= width) return safe;
+    return safe.slice(0, Math.max(0, width - 1)) + "…";
   }
 
   function wrapText(value: string, width: number): string[] {
     const lines: string[] = [];
-    for (const raw of value.split("\n")) {
+    for (const raw of stripTerminalControls(value).split("\n")) {
       if (!raw) { lines.push(""); continue; }
       let rest = raw;
       while (rest.length > width) {
