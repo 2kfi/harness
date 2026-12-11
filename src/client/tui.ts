@@ -85,7 +85,7 @@ export async function startClientTUI(api: WorkerApiClient, options: ClientTUIOpt
 
   function wrapText(value: string, width: number): string[] {
     const lines: string[] = [];
-    for (const raw of stripTerminalControls(value).split("\n")) {
+    for (const raw of value.split("\n")) {
       if (!raw) { lines.push(""); continue; }
       let rest = raw;
       while (rest.length > width) {
@@ -160,7 +160,7 @@ export async function startClientTUI(api: WorkerApiClient, options: ClientTUIOpt
   }
 
   function add(role: DisplayLine["role"], text: string): void {
-    display.push({ role, text });
+    display.push({ role, text: stripTerminalControls(text) });
     scrollOffset = 0;
   }
 
@@ -199,9 +199,9 @@ export async function startClientTUI(api: WorkerApiClient, options: ClientTUIOpt
     display = messages.flatMap(item => {
       if (!isRecord(item)) return [];
       const role = stringField(item, "role");
-      const content = typeof item["content"] === "string" ? item["content"] : "";
+      const content = stripTerminalControls(typeof item["content"] === "string" ? item["content"] : "");
       if (role === "user" || role === "assistant") return [{ role, text: content } as DisplayLine];
-      if (role === "tool") return [{ role: "tool" as const, text: (stringField(item, "name") ?? "tool") + "\n" + content }];
+      if (role === "tool") return [{ role: "tool" as const, text: stripTerminalControls(stringField(item, "name") ?? "tool") + "\n" + content }];
       if (role === "system") return [{ role: "system" as const, text: content }];
       return [];
     });
@@ -270,7 +270,7 @@ export async function startClientTUI(api: WorkerApiClient, options: ClientTUIOpt
       currentAssistant = { role: "assistant", text: "" };
       display.push(currentAssistant);
     }
-    currentAssistant.text += text;
+    currentAssistant.text += stripTerminalControls(text);
     scrollOffset = 0;
   }
 
