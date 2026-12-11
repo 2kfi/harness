@@ -151,3 +151,36 @@ test("Worker API isolates sessions by credential and can cancel active runs", as
     await fs.rm(root, { recursive: true, force: true });
   }
 });
+
+
+test("Worker shutdown aborts and settles active runs before closing persistence", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "harness-worker-shutdown-"));
+  const config = configFor(root);
+  const db = new HarnessDB(config.paths.state);
+  const credential = createClientCredential(config.paths.state, "shutdown-test");
+  const service = await startWorkerService(
+    config, db, {} as OpenAICompatibleProvider, {} as MCPClientHub,
+    { runtimeFactory: () => ({
+      run: async (_input, _sessionId, options) => new Promise((_resolve, reject) => {
+        const signal = options?.signal;
+        if (signal?.aborted) { reject(signal.reason); return; }
+        signal?.addEventListener("abort", () => reject(signal.reason), { once: true });
+      }),
+    }) },
+  );
+  try {
+    const submitted = await fetch(service.httpAddress + "/v1/runs", {
+      method: "POST",
+      headers: { authorization: "Bearer " + credential.token, "content-type": "application/json" },
+      body: JSON.stringify({ input: "long-running task", timeout_ms: 30000 }),
+    });
+    assert.equal(submitted.status, 202);
+    const body = await submitted.json() as { run: { id: string } };
+    await service.close();
+    assert.equal(db.getWorkerRun(body.run.id)?.["state"], "cancelled");
+    assert.ok(db.listWorkerRunEvents(body.run.id).some(event => event.event_type === "run.cancelled"));
+  } finally {
+    db.close();
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
