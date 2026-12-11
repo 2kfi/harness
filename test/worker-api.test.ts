@@ -7,6 +7,7 @@ import type { HarnessConfig } from "../src/config.js";
 import { HarnessDB } from "../src/db.js";
 import { createClientCredential } from "../src/worker/auth.js";
 import { startWorkerService } from "../src/worker/service.js";
+import { VERSION } from "../src/version.js";
 import type { OpenAICompatibleProvider } from "../src/providers/openai-compatible.js";
 import type { MCPClientHub } from "../src/mcp/client.js";
 
@@ -55,6 +56,13 @@ test("Worker API requires scoped credentials and exposes durable, idempotent run
   try {
     const unauthenticated = await fetch(service.httpAddress + "/v1/capabilities");
     assert.equal(unauthenticated.status, 401);
+
+    const capabilitiesResponse = await fetch(service.httpAddress + "/v1/capabilities", {
+      headers: { authorization: "Bearer " + credential.token },
+    });
+    assert.equal(capabilitiesResponse.status, 200);
+    const capabilities = await capabilitiesResponse.json() as { worker_version: string };
+    assert.equal(capabilities.worker_version, VERSION);
 
     const headers = {
       authorization: "Bearer " + credential.token,
