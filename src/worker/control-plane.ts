@@ -124,8 +124,8 @@ export class WorkerControlPlaneSynchronizer {
 
   constructor(
     private readonly transport: WorkerControlPlaneTransport,
+    workspaceDir: string,
     private readonly identityPath = getWorkerControlPlaneIdentityPath(),
-    workspaceDir = process.env["HARNESS_HOME"]?.trim() || path.join(os.homedir(), ".harness"),
   ) {
     if (isPathWithinDirectory(workspaceDir, this.identityPath)) {
       throw new Error("Control-plane identity storage must be outside the agent workspace.");
