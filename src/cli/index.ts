@@ -30,6 +30,36 @@ async function main(): Promise<void> {
     return;
   }
 
+  if (["tui", "chat", "client"].includes(command)) {
+    const resolved = (await import("../client/config.js")).resolveWorkerOptions(home, args);
+    const { WorkerApiClient } = await import("../client/api.js");
+    const { startClientTUI } = await import("../client/tui.js");
+    const selectedSession = argValue(args, "--session");
+    await startClientTUI(new WorkerApiClient(resolved), {
+      ...(selectedSession ? { sessionId: selectedSession } : {}),
+      statePath: path.join(home, "state", "client-state.json"),
+    });
+    return;
+  }
+  if (command === "run") {
+    const task = positionalArgs(args, ["--session", "--instructions"]).join(" ").trim();
+    if (!task) throw new Error('Usage: harness run "your task" [--session ID] [--instructions TEXT]');
+    const resolved = (await import("../client/config.js")).resolveWorkerOptions(home, args);
+    const { WorkerApiClient } = await import("../client/api.js");
+    const { runTask } = await import("../client/runner.js");
+    const result = await runTask(new WorkerApiClient(resolved), task, {
+      ...(argValue(args, "--session") ? { sessionId: argValue(args, "--session")! } : {}),
+      ...(argValue(args, "--instructions") ? { clientInstructions: argValue(args, "--instructions")! } : {}),
+      onRunAccepted: run => console.error("[worker run " + run.id + " accepted]"),
+      onText: text => stdout.write(text),
+      onTool: (name, state) => console.error("\\n[tool " + name + " · " + state + "]"),
+      onApproval: details => console.error("\\n[approval required · " + (typeof details["action"] === "string" ? details["action"] : "Worker action") + " · " + (typeof details["scope"] === "string" ? details["scope"] : "unspecified scope") + "]"),
+      onConnection: (connected, error, attempt) => { if (!connected) console.error("[worker disconnected · retry " + attempt + "] " + (error instanceof Error ? error.message : String(error))); },
+    });
+    console.log("\n\n[run " + result.run.id + " · " + (result.run.state ?? "unknown") + " · session " + result.session.id + "]");
+    return;
+  }
+
   await initWorkspace(home, true);
   const config = loadConfig(home);
 
@@ -334,10 +364,11 @@ function help(): void {
   console.log(
     "Harness " + VERSION + " — a local-first agent runtime for small models\n\n" +
     "Usage:\n" +
-    "  harness                            Open the interactive TUI\n" +
+    "  harness                            Open the Worker-connected TUI\n" +
+    "  harness client [--socket PATH | --url URL]  Connect to a Worker\n" +
     "  harness setup                      Configure model and context\n" +
     "  harness init [directory]           Initialize a Harness home\n" +
-    "  harness run <task>                 Run one task without the TUI\n" +
+    "  harness run <task>                 Submit one task to the Worker\n" +
     "  harness status                     Show runtime status\n" +
     "  harness index                      Index local knowledge\n" +
     "  harness search <query>             Search references\n" +
