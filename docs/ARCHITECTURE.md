@@ -67,6 +67,19 @@ Harness connects to configured MCP servers over stdio or Streamable HTTP. Remote
 
 The Harness²-inspired loop creates a candidate instruction, runs baseline and candidate prompts against the same probe task, records both outputs and a model-judged comparison, and composes a reviewable lesson. It never changes active instructions automatically. This low-cost A/B probe is suggestive evidence, not a deterministic benchmark or a sandboxed coding evaluation.
 
+## Optional Server control plane
+
+The Worker API and Server API are different contracts with different owners:
+
+- **Worker API:** one runtime, including sessions, runs, cancellation, event streams, capabilities, and local resource inventories. Clients such as Paperclip and the TUI connect directly to this API.
+- **Server API:** Worker enrollment and identity, heartbeats and inventory, groups and project membership, desired-state assignments, shared knowledge namespaces and access, human administration, and audit.
+
+The Server is an optional Go process. It is not in the execution path and never accepts a task to forward to a Worker. A Worker initiates outbound control-plane requests, authenticates with its own revocable Server credential, and reports its actual state. Desired state is revisioned and scoped explicitly to global, group, project, or individual Worker assignments.
+
+The local Unix-domain socket belongs to the Worker service, not the Server. The Worker creates `~/.harness/state/worker.sock` with owner-only permissions; the same Worker HTTP API is also available over loopback HTTP and optional remote HTTPS. The Server has its own HTTP(S) listener and does not mount or proxy the Worker socket.
+
+The current Worker-side control-plane abstraction is injected through a transport interface. The concrete Server transport and background reconciliation loop remain separate from the Worker run API. This keeps the execution data plane available when the Server is offline.
+
 ## Distribution
 
 The npm package is compiled from TypeScript. The tag-triggered release workflow uses `@yao-pkg/pkg` to build standalone Node 24 executables for Linux x64/ARM64, macOS x64/ARM64, and Windows x64, then uploads them as GitHub Release assets. Installer scripts detect the platform and download the corresponding asset.

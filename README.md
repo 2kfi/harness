@@ -185,6 +185,24 @@ harness evolve list                List improvement candidates
 harness evolve adopt <id>          Explicitly adopt a reviewed candidate
 ```
 
+## Optional Server control plane
+
+Harness can run with an independent Go Server for Worker enrollment and inventory, groups, desired-state assignments, shared knowledge access, user administration, and audit history.
+
+The Server is **optional** and is not an execution gateway. Paperclip, the TUI, and other clients submit and follow runs directly through the Worker API. The Server never proxies prompts, runs, tool calls, or Worker run-event streams. The Worker remains useful without a Server.
+
+The Server is built and operated independently of the TypeScript runtime:
+
+```sh
+cd server
+go test ./...
+CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o ./dist/harness-server ./cmd/harness-server
+```
+
+On first launch, set `SERVER_ADMIN_USERNAME` and `SERVER_ADMIN_PASSWORD` (minimum 12 characters) to bootstrap the initial administrator. The default listener is `127.0.0.1:8787`; the embedded admin UI is available at `/ui/`.
+
+See [Server deployment, configuration, API, and security documentation](server/README.md) before exposing it beyond localhost.
+
 ## Development
 
 Requirements: Node.js 22.13 or newer.
