@@ -340,8 +340,8 @@ export async function startClientTUI(api: WorkerApiClient, options: ClientTUIOpt
 
     try {
       const result = await runTask(api, task, {
-        sessionId,
-        clientInstructions: instructions,
+        ...(sessionId ? { sessionId } : {}),
+        ...(instructions ? { clientInstructions: instructions } : {}),
         signal: controller.signal,
         onRunAccepted: async (run, session) => {
           sessionId = session.id;

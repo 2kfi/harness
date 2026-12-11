@@ -27,9 +27,9 @@ export class WorkerProtocolError extends Error {
 
 /** HTTP/Unix-socket transport. It knows nothing about Worker runtime classes. */
 export class WorkerTransport {
-  private readonly remote?: URL;
-  private readonly socketPath?: string;
-  private readonly token?: string;
+  private readonly remote: URL | undefined;
+  private readonly socketPath: string | undefined;
+  private readonly token: string | undefined;
   private readonly timeoutMs: number;
 
   constructor(options: WorkerClientOptions) {
