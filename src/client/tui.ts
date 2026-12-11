@@ -8,6 +8,7 @@ import { followRunEvents, isTerminal } from "./events.js";
 import { runTask } from "./runner.js";
 import { editInput } from "./keyboard.js";
 import type { ConnectionState, JsonObject, SseEvent, WorkerCapabilities, WorkerHealth, WorkerRun, WorkerSession } from "./types.js";
+import { stripTerminalControls } from "./terminal.js";
 
 interface DisplayLine { role: "user" | "assistant" | "tool" | "system" | "approval" | "error"; text: string }
 interface ClientState { lastRunBySession: Record<string, string> }
@@ -77,8 +78,9 @@ export async function startClientTUI(api: WorkerApiClient, options: ClientTUIOpt
   }
 
   function fitLine(value: string, width: number): string {
-    if (value.length <= width) return value;
-    return value.slice(0, Math.max(0, width - 1)) + "…";
+    const safe = stripTerminalControls(value).replace(/[\n\t]/g, " ");
+    if (safe.length <= width) return safe;
+    return safe.slice(0, Math.max(0, width - 1)) + "…";
   }
 
   function wrapText(value: string, width: number): string[] {
@@ -158,7 +160,7 @@ export async function startClientTUI(api: WorkerApiClient, options: ClientTUIOpt
   }
 
   function add(role: DisplayLine["role"], text: string): void {
-    display.push({ role, text });
+    display.push({ role, text: stripTerminalControls(text) });
     scrollOffset = 0;
   }
 
@@ -197,9 +199,9 @@ export async function startClientTUI(api: WorkerApiClient, options: ClientTUIOpt
     display = messages.flatMap(item => {
       if (!isRecord(item)) return [];
       const role = stringField(item, "role");
-      const content = typeof item["content"] === "string" ? item["content"] : "";
+      const content = stripTerminalControls(typeof item["content"] === "string" ? item["content"] : "");
       if (role === "user" || role === "assistant") return [{ role, text: content } as DisplayLine];
-      if (role === "tool") return [{ role: "tool" as const, text: (stringField(item, "name") ?? "tool") + "\n" + content }];
+      if (role === "tool") return [{ role: "tool" as const, text: stripTerminalControls(stringField(item, "name") ?? "tool") + "\n" + content }];
       if (role === "system") return [{ role: "system" as const, text: content }];
       return [];
     });
@@ -268,7 +270,7 @@ export async function startClientTUI(api: WorkerApiClient, options: ClientTUIOpt
       currentAssistant = { role: "assistant", text: "" };
       display.push(currentAssistant);
     }
-    currentAssistant.text += text;
+    currentAssistant.text += stripTerminalControls(text);
     scrollOffset = 0;
   }
 

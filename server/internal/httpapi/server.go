@@ -179,7 +179,7 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 	if !allowJSON(w, r) {
 		return
 	}
-	ip := clientIP(r)
+	ip := clientIP(r, s.cfg.TrustProxy)
 	if !s.loginAllowed(ip) {
 		writeError(w, http.StatusTooManyRequests, "rate_limited", "Too many login attempts. Try again later.", true)
 		return
@@ -466,12 +466,29 @@ func isMutation(method string) bool {
 	return method == http.MethodPost || method == http.MethodPut || method == http.MethodPatch || method == http.MethodDelete
 }
 
-func clientIP(r *http.Request) string {
+func clientIP(r *http.Request, trustProxy bool) string {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
 		return "unknown"
 	}
-	return host
+	peer := net.ParseIP(strings.Trim(host, "[]"))
+	if peer == nil {
+		return "unknown"
+	}
+
+	// Trust forwarding metadata only when the immediate TCP peer is loopback,
+	// matching isSecure's same-host reverse-proxy trust boundary. Prefer the
+	// right-most valid address because a proxy may append the peer it observed
+	// after an untrusted incoming X-Forwarded-For chain.
+	if trustProxy && peer.IsLoopback() {
+		forwarded := strings.Split(r.Header.Get("X-Forwarded-For"), ",")
+		for i := len(forwarded) - 1; i >= 0; i-- {
+			if candidate := net.ParseIP(strings.TrimSpace(forwarded[i])); candidate != nil {
+				return candidate.String()
+			}
+		}
+	}
+	return peer.String()
 }
 
 func fmtSscanInt64(value string, target *int64) (int, error) {

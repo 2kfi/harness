@@ -6,6 +6,7 @@ import readline from "node:readline/promises";
 import { stdin, stdout } from "node:process";
 import { getHarnessHome, loadConfig, defaultConfig, writeConfig } from "../config.js";
 import { ensureDir } from "../utils/fs.js";
+import { stripTerminalControls } from "../client/terminal.js";
 
 const VERSION = "0.2.0";
 
@@ -50,13 +51,13 @@ async function main(): Promise<void> {
     const result = await runTask(new WorkerApiClient(resolved), task, {
       ...(argValue(args, "--session") ? { sessionId: argValue(args, "--session")! } : {}),
       ...(argValue(args, "--instructions") ? { clientInstructions: argValue(args, "--instructions")! } : {}),
-      onRunAccepted: run => console.error("[worker run " + run.id + " accepted]"),
-      onText: text => stdout.write(text),
-      onTool: (name, state) => console.error("\\n[tool " + name + " · " + state + "]"),
-      onApproval: details => console.error("\\n[approval required · " + (typeof details["action"] === "string" ? details["action"] : "Worker action") + " · " + (typeof details["scope"] === "string" ? details["scope"] : "unspecified scope") + "]"),
-      onConnection: (connected, error, attempt) => { if (!connected) console.error("[worker disconnected · retry " + attempt + "] " + (error instanceof Error ? error.message : String(error))); },
+      onRunAccepted: run => console.error("[worker run " + stripTerminalControls(run.id) + " accepted]"),
+      onText: text => stdout.write(stripTerminalControls(text)),
+      onTool: (name, state) => console.error("\\n[tool " + stripTerminalControls(name) + " · " + stripTerminalControls(state) + "]"),
+      onApproval: details => console.error("\\n[approval required · " + stripTerminalControls(typeof details["action"] === "string" ? details["action"] : "Worker action") + " · " + stripTerminalControls(typeof details["scope"] === "string" ? details["scope"] : "unspecified scope") + "]"),
+      onConnection: (connected, error, attempt) => { if (!connected) console.error("[worker disconnected · retry " + attempt + "] " + stripTerminalControls(error instanceof Error ? error.message : String(error))); },
     });
-    console.log("\n\n[run " + result.run.id + " · " + (result.run.state ?? "unknown") + " · session " + result.session.id + "]");
+    console.log("\n\n[run " + stripTerminalControls(result.run.id) + " · " + (stripTerminalControls(result.run.state ?? "unknown")) + " · session " + stripTerminalControls(result.session.id) + "]");
     return;
   }
 
@@ -388,6 +389,6 @@ function help(): void {
 }
 
 main().catch(error => {
-  console.error("[harness] " + (error instanceof Error ? error.message : String(error)));
+  console.error("[harness] " + stripTerminalControls(error instanceof Error ? error.message : String(error)));
   process.exitCode = 1;
 });

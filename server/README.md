@@ -14,7 +14,7 @@ The Server never executes shell commands or host operations on Workers. It does 
 
 ## Build and run
 
-Requirements: Go 1.23 or newer.
+Requirements: Go 1.26 or newer.
 
 From the repository root:
 
@@ -99,7 +99,7 @@ The default data layout is:
         └── <file-id>/<version>.blob
 ```
 
-The database stores identities, password hashes, hashed session/enrollment/Worker credentials, desired state, resource metadata and versions, knowledge metadata/provenance/ACLs, and audit events. Knowledge file bodies are stored in the filesystem. Files and directories are created with owner-only modes where supported (0600 and 0700).
+The database stores identities, password hashes, hashed session/enrollment/Worker credentials, desired state, resource metadata and versions, knowledge metadata/provenance/ACLs, and audit events. Knowledge file bodies are stored in the filesystem. The main SQLite database and its WAL/SHM sidecars are explicitly restricted to owner-only mode (0600) where supported.
 
 For a consistent offline backup, stop the Server and copy the entire data directory, including the SQLite database and the complete `knowledge/` tree. To back up while running, use SQLite's online backup facility (for example, `sqlite3 server.sqlite ".backup 'server-backup.sqlite'"`) and copy the knowledge directory from a filesystem snapshot or during a quiesced write window. Do not copy only `server.sqlite` while WAL writes are active.
 
@@ -113,7 +113,8 @@ For a same-host reverse proxy:
 1. Bind the Server to loopback (the default).
 2. Configure the proxy to terminate HTTPS and forward to `127.0.0.1:8787`.
 3. Have the proxy overwrite, not append to or trust from the client, `X-Forwarded-Proto: https`.
-4. Set `SERVER_TRUST_PROXY=true` only when the proxy connects from loopback.
+4. Have the proxy set `X-Forwarded-For` from the source address it actually observed (or append that observed address as the right-most entry).
+5. Set `SERVER_TRUST_PROXY=true` only when the proxy connects from loopback. The Server uses the forwarded address for login throttling only when the immediate TCP peer is loopback.
 
 The forwarded scheme is trusted only when the TCP peer is loopback, so a remote client cannot bypass HTTPS enforcement by forging `X-Forwarded-Proto`. Do not expose the backend listener directly to untrusted networks. If the reverse proxy is on a different machine, use TLS from the proxy to the Server instead of enabling the loopback proxy exception.
 
@@ -173,7 +174,7 @@ Expired or consumed enrollment tokens cannot be reused. Revoking a Worker immedi
 - Human passwords use Argon2id (64 MiB memory, 3 iterations, parallelism 2); plaintext passwords are never stored.
 - Human sessions use random bearer tokens whose SHA-256 hashes are stored in SQLite. Browser cookies are HttpOnly, SameSite=Strict, and Secure on HTTPS.
 - State-changing cookie-authenticated API calls require an `X-CSRF-Token`.
-- Login attempts are limited to 10 failures per source IP in a rolling 15-minute window. Invalid usernames and passwords share the same response.
+- Login attempts are limited to 10 failures per source IP in a rolling 15-minute window. Behind a trusted loopback proxy, the Server keys this limit from the proxy-reported client address; direct clients cannot override it with a forwarded header. Invalid usernames and passwords share the same response.
 - Administrator is the only write role. Operator sessions can read administration data but cannot mutate it.
 - Worker bearer credentials are distinct from human sessions and individually revocable/rotatable.
 - Administrative and authentication events are recorded in the audit log.

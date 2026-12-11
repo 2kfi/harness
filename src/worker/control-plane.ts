@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 
 /**
@@ -92,22 +93,48 @@ export interface WorkerControlPlaneTransport {
   reportActualState(identity: WorkerIdentity, actual: WorkerActualState): Promise<void>;
 }
 
+function isPathWithinDirectory(parent: string, child: string): boolean {
+  const relative = path.relative(path.resolve(parent), path.resolve(child));
+  return relative === "" || (relative !== ".." && !relative.startsWith(".." + path.sep) && !path.isAbsolute(relative));
+}
+
 /**
- * Keeps enrollment/worker credentials in a dedicated 0600 file, separate from
- * user-facing Worker API credentials. The adapter is injected so Server API
- * routes and authentication remain owned by the Server component.
+ * Keep the Server credential under the user's private application config,
+ * outside HARNESS_HOME (which is also the agent's default workspace).
+ */
+export function getWorkerControlPlaneIdentityPath(home = os.homedir()): string {
+  const directory = process.platform === "win32"
+    ? path.join(home, "AppData", "Roaming", "Harness")
+    : path.join(home, ".config", "harness");
+  const identityPath = path.join(directory, "control-plane-identity.json");
+  const workspace = process.env["HARNESS_HOME"]?.trim() || path.join(home, ".harness");
+  if (isPathWithinDirectory(workspace, identityPath)) {
+    throw new Error("Control-plane identity storage must be outside the agent workspace.");
+  }
+  return identityPath;
+}
+
+/**
+ * Keeps enrollment/worker credentials in a dedicated 0600 file outside the
+ * agent-readable workspace. The adapter is injected so Server API routes and
+ * authentication remain owned by the Server component.
  */
 export class WorkerControlPlaneSynchronizer {
   private identity: WorkerIdentity | undefined;
 
   constructor(
-    private readonly stateDir: string,
     private readonly transport: WorkerControlPlaneTransport,
-  ) {}
+    workspaceDir: string,
+    private readonly identityPath = getWorkerControlPlaneIdentityPath(),
+  ) {
+    if (isPathWithinDirectory(workspaceDir, this.identityPath)) {
+      throw new Error("Control-plane identity storage must be outside the agent workspace.");
+    }
+  }
 
   loadIdentity(): WorkerIdentity | undefined {
     try {
-      const value: unknown = JSON.parse(fs.readFileSync(path.join(this.stateDir, "control-plane-identity.json"), "utf8"));
+      const value: unknown = JSON.parse(fs.readFileSync(this.identityPath, "utf8"));
       if (!value || typeof value !== "object") return undefined;
       const record = value as Record<string, unknown>;
       if (typeof record["worker_id"] !== "string" || typeof record["credential"] !== "string") return undefined;
@@ -145,11 +172,14 @@ export class WorkerControlPlaneSynchronizer {
   }
 
   private persistIdentity(identity: WorkerIdentity): void {
-    fs.mkdirSync(this.stateDir, { recursive: true });
-    const file = path.join(this.stateDir, "control-plane-identity.json");
-    const temporary = file + ".tmp";
-    fs.writeFileSync(temporary, JSON.stringify(identity, null, 2) + "\n", { mode: 0o600 });
-    fs.renameSync(temporary, file);
-    try { fs.chmodSync(file, 0o600); } catch { /* Windows ACLs supersede POSIX mode bits. */ }
+    const directory = path.dirname(this.identityPath);
+    fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+    const temporary = this.identityPath + ".tmp";
+    const contents = JSON.stringify(identity, null, 2) + "\n";
+    fs.writeFileSync(temporary, contents, { mode: 0o600 });
+    try { fs.chmodSync(directory, 0o700); } catch { /* Windows ACLs supersede POSIX mode bits. */ }
+    try { fs.chmodSync(temporary, 0o600); } catch { /* Windows ACLs supersede POSIX mode bits. */ }
+    fs.renameSync(temporary, this.identityPath);
+    try { fs.chmodSync(this.identityPath, 0o600); } catch { /* Windows ACLs supersede POSIX mode bits. */ }
   }
 }

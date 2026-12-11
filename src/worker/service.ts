@@ -18,6 +18,10 @@ const MAX_INPUT_CHARS = 100_000;
 const MAX_CLIENT_INSTRUCTIONS_CHARS = 20_000;
 const MAX_TIMEOUT_MS = 600_000;
 const DEFAULT_TIMEOUT_MS = 180_000;
+const MAX_CONCURRENT_RUNS = 8;
+const MAX_CONCURRENT_RUNS_PER_CREDENTIAL = 2;
+const MAX_RUN_SUBMISSIONS_PER_MINUTE = 10;
+const RUN_SUBMISSION_WINDOW_MS = 60_000;
 const TERMINAL_STATES = new Set<RunState>(["completed", "failed", "cancelled"]);
 
 type RuntimeRunner = Pick<AgentRuntime, "run">;
@@ -66,13 +70,49 @@ export async function startWorkerService(
   await fs.rm(socketPath, { force: true });
 
   const activeRuns = new Map<string, AbortController>();
+  const activeRunOwners = new Map<string, string>();
   const activeRunTasks = new Set<Promise<void>>();
+  const runSubmissionTimes = new Map<string, number[]>();
   let shuttingDown = false;
   const startedAt = new Date().toISOString();
   const runtimeFactory = options.runtimeFactory ?? (() => new (requireAgentRuntime())(config, db, provider, mcp));
 
   const appendEvent = (runId: string, type: string, data: Record<string, unknown>) => {
     db.appendWorkerRunEvent(runId, type, data);
+  };
+
+  // Admission is checked after idempotency lookup so safe retries do not
+  // consume capacity or submission quota. The handler has no await between
+  // this check and starting executeRun, so reservations are atomic per event loop.
+  const admitRun = (principal: WorkerPrincipal): void => {
+    let credentialActive = 0;
+    for (const owner of activeRunOwners.values()) {
+      if (owner === principal.id) credentialActive++;
+    }
+    if (activeRuns.size >= MAX_CONCURRENT_RUNS || credentialActive >= MAX_CONCURRENT_RUNS_PER_CREDENTIAL) {
+      throw new ApiFailure(429, "RUN_LIMIT_EXCEEDED",
+        "The Worker has reached its active run limit. Retry after an active run finishes.", true);
+    }
+
+    const now = Date.now();
+    for (const [credentialId, submissions] of runSubmissionTimes) {
+      const recent = submissions.filter(timestamp => now - timestamp < RUN_SUBMISSION_WINDOW_MS);
+      if (recent.length) runSubmissionTimes.set(credentialId, recent);
+      else runSubmissionTimes.delete(credentialId);
+    }
+    const recent = runSubmissionTimes.get(principal.id) ?? [];
+    if (recent.length >= MAX_RUN_SUBMISSIONS_PER_MINUTE) {
+      throw new ApiFailure(429, "RUN_RATE_LIMITED",
+        "The run submission limit is 10 new runs per credential per minute. Retry after the rate window.", true);
+    }
+  };
+
+  const recordRunSubmission = (credentialId: string): void => {
+    const now = Date.now();
+    const recent = (runSubmissionTimes.get(credentialId) ?? [])
+      .filter(timestamp => now - timestamp < RUN_SUBMISSION_WINDOW_MS);
+    recent.push(now);
+    runSubmissionTimes.set(credentialId, recent);
   };
 
   const safeError = (error: unknown): string => redactSecrets(
@@ -90,6 +130,7 @@ export async function startWorkerService(
   ): Promise<void> => {
     const controller = new AbortController();
     activeRuns.set(runId, controller);
+    activeRunOwners.set(runId, ownerId);
     let timedOut = false;
     const timeoutAt = new Date(Date.now() + timeoutMs).toISOString();
     const timeout = setTimeout(() => {
@@ -137,6 +178,7 @@ export async function startWorkerService(
     } finally {
       clearTimeout(timeout);
       activeRuns.delete(runId);
+      activeRunOwners.delete(runId);
     }
   };
 
@@ -257,7 +299,14 @@ export async function startWorkerService(
           streaming: { protocol: "sse", durable: true, resumable: true, provider_chunks: false },
           features: ["sessions", "runs", "run_cancellation", "run_timeouts", "idempotency", "sse_resume", "sqlite_event_history", "mcp_tools", "mcp_inventory", "local_skills", "skill_inventory", "context_compaction"],
           permissions: [...principal.scopes],
-          limits: { max_input_chars: MAX_INPUT_CHARS, max_client_instructions_chars: MAX_CLIENT_INSTRUCTIONS_CHARS, max_timeout_ms: MAX_TIMEOUT_MS },
+          limits: {
+            max_input_chars: MAX_INPUT_CHARS,
+            max_client_instructions_chars: MAX_CLIENT_INSTRUCTIONS_CHARS,
+            max_timeout_ms: MAX_TIMEOUT_MS,
+            max_active_runs: MAX_CONCURRENT_RUNS,
+            max_active_runs_per_credential: MAX_CONCURRENT_RUNS_PER_CREDENTIAL,
+            max_run_submissions_per_minute: MAX_RUN_SUBMISSIONS_PER_MINUTE,
+          },
         };
         sendJson(res, 200, capabilities);
         return;
@@ -354,6 +403,8 @@ export async function startWorkerService(
           }
         }
 
+        admitRun(principal);
+
         let sessionId = requestedSession;
         if (sessionId) {
           const session = ownSession(sessionId, principal)!;
@@ -380,6 +431,7 @@ export async function startWorkerService(
           throw error;
         }
         appendEvent(runId, "run.accepted", { run_id: runId, session_id: sessionId });
+        recordRunSubmission(principal.id);
         const task = executeRun(runId, sessionId, principal.id, input, clientInstructions, timeoutMs);
         activeRunTasks.add(task);
         void task.finally(() => activeRunTasks.delete(task)).catch(() => undefined);

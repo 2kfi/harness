@@ -5,6 +5,7 @@ import type { WorkerClientOptions, SseEvent, JsonObject } from "./types.js";
 
 const API_PREFIX = "/v1";
 const MAX_JSON_BYTES = 4 * 1024 * 1024;
+const MAX_SSE_EVENT_BYTES = 4 * 1024 * 1024;
 
 export class WorkerApiError extends Error {
   constructor(
@@ -190,13 +191,24 @@ export async function* parseSseStream(stream: AsyncIterable<Buffer | Uint8Array 
     let boundary: number;
     while ((boundary = buffer.indexOf("\n\n")) >= 0) {
       const block = buffer.slice(0, boundary);
+      if (Buffer.byteLength(block, "utf8") > MAX_SSE_EVENT_BYTES) {
+        throw new WorkerProtocolError("Worker SSE event exceeded the client size limit.");
+      }
       buffer = buffer.slice(boundary + 2);
       const event = takeBlock(block);
       if (event) yield event;
     }
+    // This check is deliberately inside the stream loop: a peer must not be
+    // able to keep an unterminated event open and grow the buffer indefinitely.
+    if (Buffer.byteLength(buffer, "utf8") > MAX_SSE_EVENT_BYTES) {
+      throw new WorkerProtocolError("Worker SSE event exceeded the client size limit.");
+    }
   }
 
   buffer += decoder.decode();
+  if (Buffer.byteLength(buffer, "utf8") > MAX_SSE_EVENT_BYTES) {
+    throw new WorkerProtocolError("Worker SSE event exceeded the client size limit.");
+  }
   if (buffer) {
     const event = takeBlock(buffer);
     if (event) yield event;
