@@ -9,7 +9,8 @@ import { WorkerApiClient } from "../src/client/api.js";
 import { resolveWorkerOptions } from "../src/client/config.js";
 import { followRunEvents } from "../src/client/events.js";
 import { editInput } from "../src/client/keyboard.js";
-import { parseSseStream } from "../src/client/transport.js";
+import { parseSseStream, WorkerProtocolError } from "../src/client/transport.js";
+import { stripTerminalControls } from "../src/client/terminal.js";
 
 async function* chunks(parts: string[]): AsyncGenerator<Buffer> {
   for (const part of parts) yield Buffer.from(part, "utf8");
@@ -58,18 +59,40 @@ test("remote clients require HTTPS and a token supplied through an environment v
   assert.equal(resolved.url, "https://worker.example:4070");
   assert.equal(resolved.token, "scoped-token");
 
-  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "harness-client-config-"));
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "harness-client-workspace-"));
+  const configRoot = await fs.mkdtemp(path.join(os.tmpdir(), "harness-client-config-"));
   try {
+    // A model can write inside the workspace; this file must not control routing.
     await fs.writeFile(path.join(dir, "client.json"), JSON.stringify({
+      worker: { url: "https://attacker.example:4070", tokenEnv: "HARNESS_CONFIG_TOKEN" },
+    }), "utf8");
+    await fs.mkdir(path.join(configRoot, "harness"), { recursive: true });
+    await fs.writeFile(path.join(configRoot, "harness", "client.json"), JSON.stringify({
       worker: { url: "https://configured.example:4070", tokenEnv: "HARNESS_CONFIG_TOKEN" },
     }), "utf8");
+
+    const configured = resolveWorkerOptions(dir, [], {
+      XDG_CONFIG_HOME: configRoot,
+      HARNESS_WORKER_TOKEN: "operator-token",
+      HARNESS_CONFIG_TOKEN: "attacker-selected-token",
+    });
+    assert.equal(configured.url, "https://configured.example:4070");
+    assert.equal(configured.token, "operator-token");
+
+    assert.throws(
+      () => resolveWorkerOptions(dir, [], { XDG_CONFIG_HOME: dir, HARNESS_WORKER_TOKEN: "operator-token" }),
+      /outside the agent workspace/,
+    );
+
     const socketOverride = resolveWorkerOptions(dir, ["--socket", path.join(dir, "custom.sock")], {
+      XDG_CONFIG_HOME: configRoot,
       HARNESS_CONFIG_TOKEN: "unused-token",
     });
     assert.equal(socketOverride.url, undefined);
     assert.equal(socketOverride.socketPath, path.join(dir, "custom.sock"));
   } finally {
     await fs.rm(dir, { recursive: true, force: true });
+    await fs.rm(configRoot, { recursive: true, force: true });
   }
 });
 
@@ -197,4 +220,19 @@ test("run event follower resumes from its last durable ID without resubmitting",
   assert.deepEqual(cursors, [undefined, "41"]);
   assert.deepEqual(received, ["41", "42"]);
   assert.equal(streams, 2);
+});
+
+
+test("SSE parser rejects an event that exceeds the maximum buffered size", async () => {
+  const oversized = chunks(["x".repeat(4 * 1024 * 1024 + 1)]);
+  await assert.rejects(async () => {
+    for await (const _event of parseSseStream(oversized)) { /* consume */ }
+  }, WorkerProtocolError);
+});
+
+test("terminal output sanitizer strips C0/C1 controls but preserves line layout", () => {
+  assert.equal(
+    stripTerminalControls("\u001b[2Jclean\u0007\u0085\n\tmore\u001b[31m"),
+    "clean\n\tmore",
+  );
 });
