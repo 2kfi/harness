@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import {
   WorkerControlPlaneSynchronizer,
+  getWorkerControlPlaneIdentityPath,
   type WorkerActualState,
   type WorkerControlPlaneTransport,
   type WorkerDesiredState,
@@ -12,7 +13,9 @@ import {
 } from "../src/worker/control-plane.js";
 
 test("Worker control-plane synchronizer preserves the Server desired-state v1 contract", async () => {
-  const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), "harness-control-plane-"));
+  const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), "harness-control-plane-workspace-"));
+  const configHome = await fs.mkdtemp(path.join(os.tmpdir(), "harness-control-plane-config-"));
+  const identityPath = getWorkerControlPlaneIdentityPath(configHome);
   const inventory: WorkerInventory = {
     worker_version: "0.2.0",
     capabilities: ["sessions", "runs"],
@@ -113,17 +116,19 @@ test("Worker control-plane synchronizer preserves the Server desired-state v1 co
   };
 
   try {
-    const synchronizer = new WorkerControlPlaneSynchronizer(stateDir, transport);
+    const synchronizer = new WorkerControlPlaneSynchronizer(transport, identityPath);
     const identity = await synchronizer.enroll("one-time-enrollment-token", "worker-node-1", inventory);
     assert.equal(identity.credential_expires_at, null);
 
-    const identityPath = path.join(stateDir, "control-plane-identity.json");
+    assert.ok(path.relative(stateDir, identityPath).startsWith(".."), "identity must be outside the agent workspace");
     const persisted = JSON.parse(await fs.readFile(identityPath, "utf8")) as Record<string, unknown>;
     assert.equal(persisted["worker_id"], "wrk_test");
     assert.equal(persisted["credential"], "server-worker-credential");
     if (process.platform !== "win32") {
       const stat = await fs.stat(identityPath);
       assert.equal(stat.mode & 0o777, 0o600);
+      const directory = await fs.stat(path.dirname(identityPath));
+      assert.equal(directory.mode & 0o777, 0o700);
     }
 
     const returned = await synchronizer.synchronize(actual, null);
@@ -139,5 +144,6 @@ test("Worker control-plane synchronizer preserves the Server desired-state v1 co
     assert.equal(unchanged.unchanged, true);
   } finally {
     await fs.rm(stateDir, { recursive: true, force: true });
+    await fs.rm(configHome, { recursive: true, force: true });
   }
 });
