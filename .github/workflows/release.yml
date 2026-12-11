@@ -5,6 +5,11 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Existing version tag to build and publish, for example v0.3.0"
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -39,12 +44,14 @@ jobs:
             extension: ".exe"
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.release_tag || github.ref }}
       - uses: actions/setup-node@v4
         with:
           node-version: 24
       - name: Verify release tag matches package and runtime versions
         env:
-          RELEASE_TAG: ${{ github.ref_name }}
+          RELEASE_TAG: ${{ inputs.release_tag || github.ref_name }}
         run: |
           PACKAGE_VERSION="$(node -p "require('./package.json').version")"
           SOURCE_VERSION="$(sed -n 's/^export const VERSION = "\([^"]*\)";$/\1/p' src/version.ts)"
@@ -103,6 +110,8 @@ jobs:
             extension: ".exe"
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.release_tag || github.ref }}
       - uses: actions/setup-node@v4
         with:
           node-version: 24
@@ -113,7 +122,7 @@ jobs:
           cache-dependency-path: server/go.mod
       - name: Verify release tag matches package version
         env:
-          RELEASE_TAG: ${{ github.ref_name }}
+          RELEASE_TAG: ${{ inputs.release_tag || github.ref_name }}
         run: |
           PACKAGE_VERSION="$(node -p "require('./package.json').version")"
           EXPECTED_TAG="v${PACKAGE_VERSION}"
@@ -168,7 +177,7 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v3
         with:
-          tag_name: ${{ github.ref_name }}
+          tag_name: ${{ inputs.release_tag || github.ref_name }}
           target_commitish: ${{ github.sha }}
           files: release/*
           fail_on_unmatched_files: true
