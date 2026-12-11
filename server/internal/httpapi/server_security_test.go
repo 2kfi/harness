@@ -50,3 +50,27 @@ func TestRemoteHTTPRequiresTLSAndCannotSpoofProxyHeader(t *testing.T) {
 		t.Fatalf("remote plaintext HTTP: got %d, want 426", plainResponse.Code)
 	}
 }
+
+
+func TestClientIPTrustsForwardedAddressOnlyFromLoopbackProxy(t *testing.T) {
+	request := httptest.NewRequest(http.MethodPost, "http://example.test/v1/auth/login", nil)
+	request.RemoteAddr = "127.0.0.1:8787"
+	// When a proxy appends the peer address, the right-most value is the
+	// address actually observed by the trusted proxy.
+	request.Header.Set("X-Forwarded-For", "203.0.113.77, 198.51.100.42")
+	if got, want := clientIP(request, true), "198.51.100.42"; got != want {
+		t.Fatalf("trusted proxy client IP = %q, want %q", got, want)
+	}
+
+	// A direct remote caller cannot spoof the throttle key using the header.
+	request.RemoteAddr = "198.51.100.9:54321"
+	if got, want := clientIP(request, true), "198.51.100.9"; got != want {
+		t.Fatalf("untrusted peer client IP = %q, want %q", got, want)
+	}
+
+	// Forwarding metadata is ignored when proxy trust is disabled.
+	request.RemoteAddr = "127.0.0.1:8787"
+	if got, want := clientIP(request, false), "127.0.0.1"; got != want {
+		t.Fatalf("untrusted proxy mode client IP = %q, want %q", got, want)
+	}
+}
