@@ -6,22 +6,6 @@ import readline from "node:readline/promises";
 import { stdin, stdout } from "node:process";
 import { getHarnessHome, loadConfig, defaultConfig, writeConfig } from "../config.js";
 import { ensureDir } from "../utils/fs.js";
-import { openDatabase } from "../db.js";
-import { OpenAICompatibleProvider } from "../providers/openai-compatible.js";
-import { EmbeddingsProvider } from "../providers/embeddings.js";
-import { estimateTokens, messageTokens } from "../utils/tokens.js";
-import { AgentRuntime } from "../agent/runtime.js";
-import { createClientCredential, revokeClientCredential, DEFAULT_CLIENT_SCOPES, PAPERCLIP_SCOPES, ADMIN_SCOPES } from "../worker/auth.js";
-import { startWorkerService } from "../worker/service.js";
-import { MCPClientHub } from "../mcp/client.js";
-import { startMCPServer } from "../mcp/server.js";
-import { indexKnowledge } from "../knowledge/indexer.js";
-import { searchKnowledge } from "../knowledge/search.js";
-import { approveProposal, listProposals } from "../knowledge/proposals.js";
-import { loadSkills } from "../skills/loader.js";
-import { HarnessEvolution } from "../evolution/engine.js";
-import { ensureDir } from "../utils/fs.js";
-import { startTUI } from "../tui.js";
 
 const VERSION = "0.2.0";
 
@@ -48,7 +32,43 @@ async function main(): Promise<void> {
 
   await initWorkspace(home, true);
   const config = loadConfig(home);
+
+  // Defer Worker execution dependencies until after command dispatch. The API
+  // Client can return before loading the DB, providers, agent loop, or MCP hub.
+  const { openDatabase } = await import("../db.js");
   const db = await openDatabase(config.paths.state);
+  const [
+    { OpenAICompatibleProvider },
+    { EmbeddingsProvider },
+    { estimateTokens, messageTokens },
+    { AgentRuntime },
+    { createClientCredential, revokeClientCredential, DEFAULT_CLIENT_SCOPES, PAPERCLIP_SCOPES, ADMIN_SCOPES },
+    { startWorkerService },
+    { MCPClientHub },
+    { startMCPServer },
+    { indexKnowledge },
+    { searchKnowledge },
+    { approveProposal, listProposals },
+    { loadSkills },
+    { HarnessEvolution },
+    { startTUI },
+  ] = await Promise.all([
+    import("../providers/openai-compatible.js"),
+    import("../providers/embeddings.js"),
+    import("../utils/tokens.js"),
+    import("../agent/runtime.js"),
+    import("../worker/auth.js"),
+    import("../worker/service.js"),
+    import("../mcp/client.js"),
+    import("../mcp/server.js"),
+    import("../knowledge/indexer.js"),
+    import("../knowledge/search.js"),
+    import("../knowledge/proposals.js"),
+    import("../skills/loader.js"),
+    import("../evolution/engine.js"),
+    import("../tui.js"),
+  ]);
+
   const provider = new OpenAICompatibleProvider(config.model.baseUrl, config.model.apiKey, config.model.name, config.model.temperature, config.model.maxOutputTokens);
   const mcp = new MCPClientHub();
   const embeddings = new EmbeddingsProvider(config);
