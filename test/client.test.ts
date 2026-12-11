@@ -223,13 +223,26 @@ test("run event follower resumes from its last durable ID without resubmitting",
 });
 
 
-test("SSE parser rejects an oversized unterminated event before the stream closes", async () => {
-  async function* oversizedThenWait(): AsyncGenerator<Buffer> {
-    yield Buffer.from("x".repeat(4 * 1024 * 1024 + 1));
-    await new Promise<void>(() => undefined);
-  }
+test("SSE parser rejects an oversized unterminated event before requesting more data", async () => {
+  const oversizedStream: AsyncIterable<Buffer> = {
+    [Symbol.asyncIterator]() {
+      let first = true;
+      return {
+        async next(): Promise<IteratorResult<Buffer>> {
+          if (first) {
+            first = false;
+            return { done: false, value: Buffer.from("x".repeat(4 * 1024 * 1024 + 1)) };
+          }
+          throw new Error("parser requested more data instead of enforcing the event limit");
+        },
+        async return(): Promise<IteratorResult<Buffer>> {
+          return { done: true, value: undefined };
+        },
+      };
+    },
+  };
   await assert.rejects(async () => {
-    for await (const _event of parseSseStream(oversizedThenWait())) { /* consume */ }
+    for await (const _event of parseSseStream(oversizedStream)) { /* consume */ }
   }, WorkerProtocolError);
 });
 
