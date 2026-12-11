@@ -28,12 +28,12 @@ test("stripTerminalControls handles unterminated string controls in linear time"
 
   const startedAt = performance.now();
   assert.equal(stripTerminalControls(repeatedDCSOpeners), "P".repeat(200_000));
-  assert.equal(stripTerminalControls(repeatedOSCOpeners), repeatedOSCOpeners);
+  assert.equal(stripTerminalControls(repeatedOSCOpeners), "");
   const elapsedMs = performance.now() - startedAt;
 
   // The former lazy regex took many seconds for a 400 KB DCS payload. Keep
   // enough margin for slower CI machines while still detecting that regression.
-  assert.ok(elapsedMs < 2_000, \`control stripping took \${elapsedMs.toFixed(1)} ms\`);
+  assert.ok(elapsedMs < 2_000, "control stripping took " + elapsedMs.toFixed(1) + " ms");
 });
 
 test("stripTerminalControls preserves ordinary text after an unmatched opener", () => {
