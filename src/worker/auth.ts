@@ -22,6 +22,11 @@ export const PAPERCLIP_SCOPES: WorkerScope[] = [
   // Paperclip submits and follows runs directly; it does not administer the Worker.
   "capabilities:read", "runs:read", "runs:write", "runs:cancel",
 ];
+export const ADMIN_SCOPES: WorkerScope[] = [
+  ...DEFAULT_CLIENT_SCOPES, "sessions:read:any", "runs:read:any", "runs:cancel:any",
+  "mcp:read", "skills:read", "worker:admin", "mcp:admin", "skills:admin",
+  "policy:admin", "credentials:admin",
+];
 
 function storePath(stateDir: string): string {
   return path.join(stateDir, "worker-tokens.json");
