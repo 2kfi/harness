@@ -1,0 +1,83 @@
+package main
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"flag"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/2kfi/harness/server/internal/auth"
+	"github.com/2kfi/harness/server/internal/config"
+	"github.com/2kfi/harness/server/internal/httpapi"
+	"github.com/2kfi/harness/server/internal/store"
+)
+
+func main() {
+	configPath := flag.String("config", "", "Path to JSON server configuration file")
+	flag.Parse()
+
+	cfg, err := config.Load(*configPath)
+	if err != nil { slog.Error("load configuration", "error", err); os.Exit(1) }
+	if err := os.MkdirAll(cfg.DataDir, 0700); err != nil { slog.Error("create data directory", "error", err); os.Exit(1) }
+	if err := os.Chmod(cfg.DataDir, 0700); err != nil { slog.Error("secure data directory", "error", err); os.Exit(1) }
+
+	db, err := store.Open(cfg.DatabasePath)
+	if err != nil { slog.Error("open database", "error", err); os.Exit(1) }
+	defer db.Close()
+
+	if err := bootstrapAdministrator(db, cfg.AdminUsername, cfg.AdminPassword); err != nil {
+		slog.Error("administrator bootstrap failed", "error", err)
+		os.Exit(1)
+	}
+	api, err := httpapi.New(db, cfg)
+	if err != nil { slog.Error("initialize server", "error", err); os.Exit(1) }
+
+	server := &http.Server{
+		Addr: cfg.ListenAddress, Handler: api,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout: 30 * time.Second,
+		WriteTimeout: 60 * time.Second,
+		IdleTimeout: 90 * time.Second,
+		MaxHeaderBytes: 1 << 20,
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	go func() {
+		<-ctx.Done()
+		shutdown, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := server.Shutdown(shutdown); err != nil { slog.Error("graceful shutdown", "error", err) }
+	}()
+	slog.Info("Harness Server listening", "address", cfg.ListenAddress, "database", cfg.DatabasePath, "data_dir", cfg.DataDir)
+	if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		slog.Error("HTTP server stopped", "error", err)
+		os.Exit(1)
+	}
+}
+
+func bootstrapAdministrator(db *store.Store, username, password string) error {
+	var count int
+	if err := db.DB.QueryRow("SELECT COUNT(*) FROM users").Scan(&count); err != nil { return err }
+	if count > 0 { return nil }
+	if username == "" || len(username) > 64 || strings.TrimSpace(username) != username || password == "" {
+		return fmt.Errorf("no users exist: set SERVER_ADMIN_USERNAME and SERVER_ADMIN_PASSWORD (minimum 12 characters) for first-run bootstrap")
+	}
+	hash, err := auth.HashPassword(password)
+	if err != nil { return err }
+	random := make([]byte, 16)
+	if _, err := rand.Read(random); err != nil { return err }
+	id := "usr_" + hex.EncodeToString(random)
+	_, err = db.DB.Exec("INSERT INTO users(id,username,password_hash,role,created_at) VALUES(?,?,?,'administrator',?)",
+		id, username, hash, time.Now().UTC().Format(time.RFC3339Nano))
+	if err != nil { return fmt.Errorf("create initial administrator: %w", err) }
+	slog.Info("created initial administrator account", "username", username)
+	return nil
+}

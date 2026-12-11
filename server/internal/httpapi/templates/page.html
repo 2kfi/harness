@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{{.Title}} · Harness Server</title>
+<style>
+:root{color-scheme:dark;font-family:ui-sans-serif,system-ui,sans-serif;background:#101318;color:#e8edf4}
+*{box-sizing:border-box}body{margin:0}.top{padding:18px 26px;border-bottom:1px solid #2b3441;display:flex;justify-content:space-between;align-items:center;background:#171c24}
+.brand{font-weight:750;font-size:18px}.user{color:#aeb9c7;font-size:13px}.layout{display:grid;grid-template-columns:220px 1fr;min-height:calc(100vh - 62px)}
+nav{padding:22px 14px;border-right:1px solid #2b3441;background:#141922}nav a{display:block;padding:9px 12px;margin:3px 0;border-radius:7px;color:#b8c3d2;text-decoration:none;font-size:14px}nav a:hover,nav a.active{background:#263242;color:#fff}
+main{padding:28px;min-width:0}.heading{display:flex;align-items:center;justify-content:space-between;gap:18px;margin-bottom:20px}h1{font-size:25px;margin:0}.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;margin:16px 0 24px}.card{background:#1a212b;border:1px solid #303b49;border-radius:10px;padding:16px;color:#c4cedb}
+table{width:100%;border-collapse:collapse;background:#171d26;border:1px solid #2d3745;border-radius:10px;overflow:hidden;font-size:13px}th,td{text-align:left;padding:12px;border-bottom:1px solid #2c3542;vertical-align:top;overflow-wrap:anywhere}th{color:#aab7c7;background:#1d2530}td{color:#e0e7ef}tr:last-child td{border:0}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#171d26;padding:18px;border:1px solid #303b49;border-radius:10px;color:#c7d4e3}
+button{padding:9px 13px;background:#8ab4f8;color:#111720;border:0;border-radius:7px;font-weight:650;cursor:pointer}.quiet{background:#273342;color:#e2e9f1}
+.notice{color:#aeb9c7;font-size:13px;margin:10px 0 18px}.toolbar{display:flex;gap:10px;align-items:center}
+@media(max-width:760px){.layout{grid-template-columns:1fr}nav{display:flex;overflow:auto;border-right:0;border-bottom:1px solid #2b3441;padding:8px}nav a{white-space:nowrap}.top{padding:14px}.layout main{padding:18px}}
+</style></head>
+<body>
+<header class="top"><div class="brand">Harness Server</div><div class="user">{{.Username}} · {{.Role}} <button class="quiet" id="logout">Sign out</button></div></header>
+<div class="layout"><nav>
+<a href="/ui/" class="{{if eq .Active "dashboard"}}active{{end}}">Dashboard</a>
+<a href="/ui/workers" class="{{if eq .Active "workers"}}active{{end}}">Workers</a>
+<a href="/ui/groups" class="{{if eq .Active "groups"}}active{{end}}">Worker groups</a>
+<a href="/ui/mcp" class="{{if eq .Active "mcp"}}active{{end}}">Global MCP</a>
+<a href="/ui/skills" class="{{if eq .Active "skills"}}active{{end}}">Global skills</a>
+<a href="/ui/knowledge" class="{{if eq .Active "knowledge"}}active{{end}}">Shared knowledge</a>
+<a href="/ui/users" class="{{if eq .Active "users"}}active{{end}}">Users and roles</a>
+<a href="/ui/audit" class="{{if eq .Active "audit"}}active{{end}}">Audit log</a>
+</nav><main>
+<div class="heading"><h1>{{.Title}}</h1>{{if .ShowToken}}<div class="toolbar"><button id="new-token">Create enrollment token</button></div>{{end}}{{if .ShowGroup}}<div class="toolbar"><button id="new-group">Create group</button></div>{{end}}</div>
+{{if .Summary}}<div class="cards">{{range .Summary}}<div class="card">{{.}}</div>{{end}}</div>{{end}}
+{{if .Detail}}<pre>{{.Detail}}</pre>{{end}}
+{{if .Columns}}<table><thead><tr>{{range .Columns}}<th>{{.}}</th>{{end}}</tr></thead><tbody>
+{{range .Rows}}<tr>{{range .}}<td>{{.}}</td>{{end}}</tr>{{else}}<tr><td colspan="{{len $.Columns}}">No records yet.</td></tr>{{end}}
+</tbody></table>{{end}}
+{{if .ShowToken}}<p class="notice">Enrollment tokens are single-use and expire after the configured period. The raw token is shown only once.</p><pre id="new-token-value" hidden></pre>{{end}}
+{{if .ShowGroup}}<p class="notice">Create groups through this page; assign Workers through POST /v1/admin/groups/{id}/members.</p>{{end}}
+{{if .WorkerID}}<p class="notice">Worker revocation and credential rotation are available through the versioned management API.</p>{{end}}
+</main></div>
+<script>
+const csrf={{printf "%q" .CSRF}};
+document.getElementById("logout")?.addEventListener("click",async()=>{await fetch("/v1/auth/logout",{method:"POST",headers:{"X-CSRF-Token":csrf},credentials:"same-origin"});location.href="/ui/login";});
+document.getElementById("new-token")?.addEventListener("click",async()=>{const out=document.getElementById("new-token-value");out.hidden=false;out.textContent="Creating…";try{const r=await fetch("/v1/admin/enrollment-tokens",{method:"POST",headers:{"X-CSRF-Token":csrf},credentials:"same-origin"});const d=await r.json();if(!r.ok)throw new Error(d.error?.message||"Failed");out.textContent="Token: "+d.token+"\nExpires: "+d.expires_at+"\nCopy this token now; it will not be displayed again.";}catch(e){out.textContent=e.message;}});
+document.getElementById("new-group")?.addEventListener("click",async()=>{const name=prompt("New Worker group name:");if(!name)return;try{const r=await fetch("/v1/admin/groups",{method:"POST",headers:{"Content-Type":"application/json","X-CSRF-Token":csrf},credentials:"same-origin",body:JSON.stringify({name})});const d=await r.json();if(!r.ok)throw new Error(d.error?.message||"Failed");location.reload();}catch(e){alert(e.message);}});
+</script></body></html>
