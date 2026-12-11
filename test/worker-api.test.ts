@@ -20,7 +20,7 @@ const configFor = (root: string): HarnessConfig => ({
     state: path.join(root, "state"), workspace: root,
   },
   mcp: { servers: {} },
-  worker: { httpHost: "127.0.0.1", httpPort: 0, socketPath: path.join(root, "state", "worker.sock"), allowRemote: false },
+  worker: { httpHost: "127.0.0.1", httpPort: 0, socketPath: path.join(root, "state", "worker.sock"), allowRemote: false, tlsCertFile: "", tlsKeyFile: "" },
 });
 
 async function waitForRun(baseUrl: string, token: string, id: string): Promise<Record<string, unknown>> {
