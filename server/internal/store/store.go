@@ -38,9 +38,17 @@ func Open(path string) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
-	if err := os.Chmod(path, 0600); err != nil {
-		db.Close()
-		return nil, fmt.Errorf("secure database file: %w", err)
+	// Protect every SQLite file that can contain database pages. WAL and SHM
+	// are created beside the main database and inherit the process umask; do not
+	// rely on the main database's mode to protect these sidecars.
+	for _, file := range []string{path, path + "-wal", path + "-shm"} {
+		if err := os.Chmod(file, 0600); err != nil {
+			if file != path && os.IsNotExist(err) {
+				continue
+			}
+			db.Close()
+			return nil, fmt.Errorf("secure database file %q: %w", file, err)
+		}
 	}
 	return &Store{DB: db}, nil
 }
