@@ -109,7 +109,7 @@ jobs:
         with:
           go-version: "1.27.x"
           cache: true
-          cache-dependency-path: server/go.sum
+          cache-dependency-path: server/go.mod
       - name: Verify release tag matches package version
         env:
           RELEASE_TAG: ${{ github.ref_name }}
@@ -120,6 +120,9 @@ jobs:
             echo "::error::Release tag $RELEASE_TAG does not match package.json version $EXPECTED_TAG"
             exit 1
           fi
+      - name: Resolve Go modules
+        working-directory: server
+        run: go mod tidy
       - name: Test and vet Server
         if: matrix.goos == 'linux' && matrix.goarch == 'amd64'
         working-directory: server
