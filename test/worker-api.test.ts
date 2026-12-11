@@ -184,3 +184,72 @@ test("Worker shutdown aborts and settles active runs before closing persistence"
     await fs.rm(root, { recursive: true, force: true });
   }
 });
+
+
+test("Worker API bounds concurrent runs per credential", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "harness-worker-limits-"));
+  const config = configFor(root);
+  const db = new HarnessDB(config.paths.state);
+  const owner = createClientCredential(config.paths.state, "owner");
+  const other = createClientCredential(config.paths.state, "other");
+  const pending: Array<() => void> = [];
+  const service = await startWorkerService(
+    config, db, {} as OpenAICompatibleProvider, {} as MCPClientHub,
+    { runtimeFactory: () => ({
+      run: async (_input, sessionId, options) => new Promise<{sessionId: string; text: string; toolCalls: number}>((resolve, reject) => {
+        const signal = options?.signal;
+        const onAbort = () => reject(signal?.reason ?? new Error("aborted"));
+        signal?.addEventListener("abort", onAbort, { once: true });
+        pending.push(() => {
+          signal?.removeEventListener("abort", onAbort);
+          resolve({ sessionId: sessionId ?? "missing", text: "done", toolCalls: 0 });
+        });
+      }),
+    }) },
+  );
+  const headers = (token: string) => ({
+    authorization: "Bearer " + token,
+    "content-type": "application/json",
+  });
+  const submit = (token: string, input: string) => fetch(service.httpAddress + "/v1/runs", {
+    method: "POST", headers: headers(token), body: JSON.stringify({ input, timeout_ms: 5000 }),
+  });
+  try {
+    const capabilities = await fetch(service.httpAddress + "/v1/capabilities", {
+      headers: headers(owner.token),
+    });
+    const capabilityBody = await capabilities.json() as { limits: Record<string, number> };
+    assert.equal(capabilityBody.limits.max_active_runs, 8);
+    assert.equal(capabilityBody.limits.max_active_runs_per_credential, 2);
+    assert.equal(capabilityBody.limits.max_run_submissions_per_minute, 10);
+
+    const first = await submit(owner.token, "first");
+    const second = await submit(owner.token, "second");
+    assert.equal(first.status, 202);
+    assert.equal(second.status, 202);
+    const firstRun = (await first.json() as { run: { id: string } }).run;
+    const secondRun = (await second.json() as { run: { id: string } }).run;
+
+    const saturated = await submit(owner.token, "third");
+    assert.equal(saturated.status, 429);
+    const saturatedBody = await saturated.json() as { error: { code: string; retryable: boolean } };
+    assert.equal(saturatedBody.error.code, "RUN_LIMIT_EXCEEDED");
+    assert.equal(saturatedBody.error.retryable, true);
+
+    // A separate credential gets its own two-run allocation.
+    const independent = await submit(other.token, "other credential");
+    assert.equal(independent.status, 202);
+    const independentRun = (await independent.json() as { run: { id: string } }).run;
+
+    for (const finish of pending) finish();
+    await Promise.all([
+      waitForRun(service.httpAddress, owner.token, firstRun.id),
+      waitForRun(service.httpAddress, owner.token, secondRun.id),
+      waitForRun(service.httpAddress, other.token, independentRun.id),
+    ]);
+  } finally {
+    await service.close();
+    db.close();
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
