@@ -57,7 +57,7 @@ export class AgentRuntime {
     const selected = selectSkills(skills, task);
     const messages = await this.context.build(sessionId, task, selected);
     const tools = [
-      ...createBuiltinTools(this.config, this.db, sessionId, this.embeddings, { signal: options.signal }),
+      ...createBuiltinTools(this.config, this.db, sessionId, this.embeddings, options.signal ? { signal: options.signal } : {}),
       ...this.mcp.listTools(),
     ];
     if (this.config.agent.toolMode !== "native" && messages[0]?.role === "system") {
