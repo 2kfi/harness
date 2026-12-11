@@ -217,6 +217,14 @@ func TestControlPlaneEnrollmentDesiredStateAndRevocation(t *testing.T) {
 		t.Fatalf("assign MCP: status=%d body=%v", response.StatusCode, payload)
 	}
 
+	// Publish a Server-owned configuration and verify that the Worker receives
+	// it through the same typed desired-state response as its resource assignments.
+	response, payload = requestJSON(t, client, server.URL+"/v1/admin/config", http.MethodPut,
+		map[string]any{"configuration":map[string]any{"mode":"safe","allow_shell":false}}, admin.cookie, admin.csrf, "")
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("publish desired configuration: status=%d body=%v", response.StatusCode, payload)
+	}
+
 	response, payload = requestJSON(t, client, server.URL+"/v1/worker/desired-state", http.MethodGet,
 		map[string]any{}, nil, "", credential)
 	if response.StatusCode != http.StatusOK {
@@ -224,13 +232,35 @@ func TestControlPlaneEnrollmentDesiredStateAndRevocation(t *testing.T) {
 	}
 	revision, ok := payload["revision"].(string)
 	if !ok || revision == "" { t.Fatalf("desired state must expose a revision string: %v", payload) }
+	policyRevision, ok := payload["policy_revision"].(string)
+	if !ok || policyRevision == "" { t.Fatalf("desired state must expose a policy revision string: %v", payload) }
 	mcps, ok := payload["mcp_assignments"].([]any)
 	if !ok || len(mcps) != 1 { t.Fatalf("expected exactly one assigned MCP, got %#v", payload["mcp_assignments"]) }
+	configuration, ok := payload["configuration"].(map[string]any)
+	if !ok || configuration["mode"] != "safe" || configuration["allow_shell"] != false {
+		t.Fatalf("desired state must carry the typed configuration extension: %#v", payload["configuration"])
+	}
+	resources, ok := payload["resources"].(map[string]any)
+	if !ok { t.Fatalf("desired state must include resources: %#v", payload["resources"]) }
+	resourceMCPs, ok := resources["mcp"].([]any)
+	if !ok || len(resourceMCPs) != 1 { t.Fatalf("resources.mcp must mirror assigned MCPs: %#v", resources["mcp"]) }
+	if payload["offline_behavior"] != "continue_with_last_valid_local_state" {
+		t.Fatalf("unexpected offline behavior: %#v", payload["offline_behavior"])
+	}
+	if _, ok := payload["knowledge_access"].([]any); !ok {
+		t.Fatalf("desired state must include knowledge_access: %#v", payload["knowledge_access"])
+	}
 
 	unchangedResponse, unchangedPayload := requestJSON(t, client, server.URL+"/v1/worker/desired-state?current_revision="+revision, http.MethodGet,
 		map[string]any{}, nil, "", credential)
 	if unchangedResponse.StatusCode != http.StatusOK || unchangedPayload["unchanged"] != true {
 		t.Fatalf("current revision should return unchanged state: status=%d body=%v", unchangedResponse.StatusCode, unchangedPayload)
+	}
+	if unchangedPayload["revision"] != revision {
+		t.Fatalf("unchanged response must retain the exact revision: got %#v want %q", unchangedPayload["revision"], revision)
+	}
+	if _, exists := unchangedPayload["configuration"]; exists {
+		t.Fatalf("unchanged response should omit the configuration payload: %#v", unchangedPayload)
 	}
 	aheadResponse, aheadPayload := requestJSON(t, client, server.URL+"/v1/worker/desired-state?current_revision=999999", http.MethodGet,
 		map[string]any{}, nil, "", credential)

@@ -139,7 +139,7 @@ The Worker initiates all connections to the Server. This is a separate control-p
 
 3. The Server returns a `WorkerIdentity`-compatible response: `worker_id`, `credential`, and `credential_expires_at` (null until expiring credentials are supported). The credential is shown once; only its SHA-256 hash is stored.
 4. The Worker periodically sends its `WorkerActualState` to `POST /v1/worker/heartbeat`, authenticated with the Worker credential.
-5. The Worker requests `GET /v1/worker/desired-state?current_revision=N`. The response follows `WorkerDesiredState`: a string `revision`, optional `policy_revision`, `mcp_assignments`, `skill_assignments`, and `shared_knowledge_assignments`. The Server also returns a `configuration` extension alongside those fields; PR #1's current TypeScript interface does not yet type that extension, so a Worker adapter must explicitly add support before applying centrally managed configuration.
+5. The Worker requests `GET /v1/worker/desired-state?current_revision=N`. The response follows the shared `WorkerDesiredState` contract in PR #1: a decimal-string `revision`, optional `policy_revision`, `mcp_assignments`, `skill_assignments`, and `shared_knowledge_assignments`, plus typed additive fields `unchanged`, `version`, `configuration`, `resources`, `knowledge_access`, and `offline_behavior`. The Worker must validate configuration and resource definitions against local policy before applying them; the Server response is desired state, not an override of local security policy.
 6. After reconciling assignments, the Worker reports its latest `WorkerActualState` to `POST /v1/worker/applied-state`.
 
 The actual-state payload follows the Worker contract:
@@ -166,7 +166,7 @@ The Server stores no live run state. A disconnected Worker should continue with 
 
 Expired or consumed enrollment tokens cannot be reused. Revoking a Worker immediately makes its credential invalid for future Server requests. Rotating a credential immediately invalidates the old credential; deliver the new value to the affected Worker through a secure out-of-band channel before it next needs Server access. A Server restart preserves identities, revocations, resources, and desired state in SQLite; active sessions remain valid until their normal expiry or explicit revocation.
 
-**Integration status:** PR #1 defines the injected Worker control-plane interface, but does not yet ship its concrete HTTP transport or background synchronization loop. This Server implements the matching server-side protocol; end-to-end enrollment and reconciliation become active when that Worker-side adapter is added.
+**Integration status:** PR #1 defines and tests the typed Worker control-plane contract, including the current Server desired-state response fields. It still does not ship the concrete HTTP transport or background synchronization loop. This PR implements the matching server-side protocol; end-to-end enrollment and reconciliation become active when that Worker-side adapter is added.
 
 ## Authentication and security model
 
