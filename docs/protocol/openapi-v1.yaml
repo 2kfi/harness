@@ -1,0 +1,428 @@
+openapi: 3.1.0
+info:
+  title: Harness Worker API
+  version: 1.0.0
+  description: >
+    Stable, versioned API for one Harness Worker runtime. Paperclip and other
+    integrations connect directly to this API; the central Server is not a
+    run or tool-call proxy.
+servers:
+  - url: http://127.0.0.1:4070/v1
+    description: Default loopback listener. Bearer authentication is required.
+security:
+  - BearerAuth: []
+tags:
+  - name: Worker
+  - name: Sessions
+  - name: Runs
+  - name: Resources
+paths:
+  /health:
+    get:
+      tags: [Worker]
+      operationId: getWorkerHealth
+      responses:
+        "200":
+          description: Worker process is responding.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, api_version, started_at, server_time]
+                properties:
+                  status: { type: string, const: ok }
+                  api_version: { type: string }
+                  started_at: { type: string, format: date-time }
+                  server_time: { type: string, format: date-time }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+  /capabilities:
+    get:
+      tags: [Worker]
+      operationId: getWorkerCapabilities
+      responses:
+        "200":
+          description: Capabilities visible to the authenticated principal.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Capabilities" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+  /sessions:
+    get:
+      tags: [Sessions]
+      operationId: listSessions
+      parameters:
+        - in: query
+          name: limit
+          schema: { type: integer, minimum: 1, maximum: 100, default: 30 }
+      responses:
+        "200":
+          description: Sessions visible to this principal.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [sessions]
+                properties:
+                  sessions:
+                    type: array
+                    items: { $ref: "#/components/schemas/Session" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+    post:
+      tags: [Sessions]
+      operationId: createSession
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                title: { type: string, maxLength: 120 }
+      responses:
+        "201":
+          description: Session created.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [session]
+                properties:
+                  session: { $ref: "#/components/schemas/Session" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+  /sessions/{session_id}:
+    get:
+      tags: [Sessions]
+      operationId: getSession
+      parameters:
+        - $ref: "#/components/parameters/SessionId"
+      responses:
+        "200":
+          description: Session metadata and public transcript.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [session, messages]
+                properties:
+                  session: { $ref: "#/components/schemas/Session" }
+                  messages:
+                    type: array
+                    items:
+                      type: object
+                      required: [id, role, content]
+                      properties:
+                        id: { type: integer }
+                        role: { type: string, enum: [system, user, assistant, tool] }
+                        content: { type: [string, "null"] }
+                        name: { type: string }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+  /runs:
+    post:
+      tags: [Runs]
+      operationId: createRun
+      parameters:
+        - in: header
+          name: Idempotency-Key
+          required: false
+          schema: { type: string, minLength: 1, maxLength: 128 }
+          description: Scoped to the calling credential. Same key and request returns the original run.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CreateRunRequest" }
+      responses:
+        "202":
+          description: Run accepted.
+          headers:
+            Location:
+              schema: { type: string }
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [run]
+                properties:
+                  run: { $ref: "#/components/schemas/Run" }
+        "200":
+          description: Idempotent replay of an existing run.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [run]
+                properties:
+                  run: { $ref: "#/components/schemas/Run" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "409":
+          description: Idempotency key conflicts with a different request.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ApiError" }
+        "413": { $ref: "#/components/responses/TooLarge" }
+  /runs/{run_id}:
+    get:
+      tags: [Runs]
+      operationId: getRun
+      parameters:
+        - $ref: "#/components/parameters/RunId"
+      responses:
+        "200":
+          description: Public run state.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [run]
+                properties:
+                  run: { $ref: "#/components/schemas/Run" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+  /runs/{run_id}/events:
+    get:
+      tags: [Runs]
+      operationId: streamRunEvents
+      parameters:
+        - $ref: "#/components/parameters/RunId"
+        - in: header
+          name: Last-Event-ID
+          required: false
+          schema: { type: string, pattern: "^[0-9]+$" }
+          description: Replay persisted events with IDs greater than this value.
+        - in: query
+          name: after
+          required: false
+          schema: { type: integer, minimum: 0 }
+          description: Alternative to Last-Event-ID.
+      responses:
+        "200":
+          description: Resumable Server-Sent Events stream.
+          content:
+            text/event-stream:
+              schema:
+                type: string
+                description: >
+                  SSE frames use id, event and data fields. data is a serialized
+                  WorkerEvent object. Event history is persisted in SQLite.
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+  /runs/{run_id}/cancel:
+    post:
+      tags: [Runs]
+      operationId: cancelRun
+      parameters:
+        - $ref: "#/components/parameters/RunId"
+      responses:
+        "202":
+          description: Cancellation requested or run already terminal.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [run_id, state]
+                properties:
+                  run_id: { type: string }
+                  state: { type: string, enum: [cancelling, completed, failed, cancelled] }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+  /mcp/servers:
+    get:
+      tags: [Resources]
+      operationId: listMcpServers
+      responses:
+        "200":
+          description: Worker-local MCP connection inventory.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [servers]
+                properties:
+                  servers:
+                    type: array
+                    items:
+                      type: object
+                      required: [name, transport, state, tool_count]
+                      properties:
+                        name: { type: string }
+                        transport: { type: string, enum: [stdio, http] }
+                        state: { type: string, enum: [disabled, connecting, connected, failed] }
+                        tool_count: { type: integer }
+                        diagnostic: { type: string }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+  /skills:
+    get:
+      tags: [Resources]
+      operationId: listSkills
+      responses:
+        "200":
+          description: Worker-local skill inventory and file integrity digests.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [skills]
+                properties:
+                  skills:
+                    type: array
+                    items:
+                      type: object
+                      required: [name, description, path, source, trust, sha256]
+                      properties:
+                        name: { type: string }
+                        description: { type: string }
+                        path: { type: string }
+                        source: { type: string }
+                        trust: { type: string }
+                        sha256: { type: string, pattern: "^[a-f0-9]{64}$" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+components:
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: opaque
+      description: Required on TCP transports. Unix socket access uses OS permissions.
+  parameters:
+    SessionId:
+      in: path
+      name: session_id
+      required: true
+      schema: { type: string }
+    RunId:
+      in: path
+      name: run_id
+      required: true
+      schema: { type: string }
+  responses:
+    BadRequest:
+      description: Invalid request.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ApiError" }
+    Unauthorized:
+      description: Missing, invalid, or revoked credential.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ApiError" }
+    Forbidden:
+      description: Credential lacks the required scope.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ApiError" }
+    NotFound:
+      description: Resource does not exist or is not visible to this principal.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ApiError" }
+    TooLarge:
+      description: Request body exceeds the configured size limit.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ApiError" }
+  schemas:
+    ApiError:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message, retryable, request_id]
+          properties:
+            code: { type: string }
+            message: { type: string }
+            retryable: { type: boolean }
+            request_id: { type: string }
+    Session:
+      type: object
+      required: [id, title, created_at, updated_at, message_count]
+      properties:
+        id: { type: string }
+        title: { type: string }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+        message_count: { type: integer }
+    CreateRunRequest:
+      type: object
+      required: [input]
+      additionalProperties: false
+      properties:
+        session_id: { type: string }
+        input: { type: string, minLength: 1, maxLength: 100000 }
+        client_instructions: { type: string, maxLength: 20000 }
+        timeout_ms: { type: integer, minimum: 1000, maximum: 600000, default: 180000 }
+    Run:
+      type: object
+      required: [id, session_id, state, created_at, updated_at, started_at, finished_at, timeout_at, result, error]
+      properties:
+        id: { type: string }
+        session_id: { type: string }
+        state: { type: string, enum: [queued, running, completed, failed, cancelled] }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+        started_at: { type: [string, "null"], format: date-time }
+        finished_at: { type: [string, "null"], format: date-time }
+        timeout_at: { type: [string, "null"], format: date-time }
+        result:
+          oneOf:
+            - type: "null"
+            - type: object
+              required: [text, tool_calls]
+              properties:
+                text: { type: string }
+                tool_calls: { type: integer }
+                prompt_tokens: { type: integer }
+                completion_tokens: { type: integer }
+        error:
+          oneOf:
+            - type: "null"
+            - type: object
+              required: [code, message, retryable]
+              properties:
+                code: { type: string }
+                message: { type: string }
+                retryable: { type: boolean }
+    Capabilities:
+      type: object
+      required: [api_version, worker_version, transports, streaming, features, permissions, limits]
+      properties:
+        api_version: { type: string }
+        worker_version: { type: string }
+        transports:
+          type: array
+          items: { type: string }
+        streaming:
+          type: object
+          required: [protocol, durable, resumable, provider_chunks]
+          properties:
+            protocol: { type: string, const: sse }
+            durable: { type: boolean }
+            resumable: { type: boolean }
+            provider_chunks: { type: boolean }
+        features:
+          type: array
+          items: { type: string }
+        permissions:
+          type: array
+          items: { type: string }
+        limits:
+          type: object
+          required: [max_input_chars, max_client_instructions_chars, max_timeout_ms]
+          properties:
+            max_input_chars: { type: integer }
+            max_client_instructions_chars: { type: integer }
+            max_timeout_ms: { type: integer }
