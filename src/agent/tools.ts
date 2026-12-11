@@ -14,7 +14,10 @@ import type { EmbeddingsProvider } from "../providers/embeddings.js";
 const objectSchema = (properties: Record<string, unknown>, required: string[] = []) => ({ type: "object", properties, required, additionalProperties: false });
 const stringField = (description: string) => ({ type: "string", description });
 
-export function createBuiltinTools(config: HarnessConfig, db: HarnessDB, sessionId: string, embeddings?: EmbeddingsProvider): RuntimeTool[] {
+export function createBuiltinTools(
+  config: HarnessConfig, db: HarnessDB, sessionId: string, embeddings?: EmbeddingsProvider,
+  options: { signal?: AbortSignal } = {},
+): RuntimeTool[] {
   const tools: RuntimeTool[] = [
     {
       definition: { type: "function", function: { name: "knowledge_search", description: "Search versioned language, API, systems, and programming references in wiki and RAW. AI_out remains excluded unless explicitly requested.", parameters: objectSchema({ query: stringField("Specific concept, syntax, identifier, or error to look up"), limit: { type: "integer", minimum: 1, maximum: 10 }, include_unverified: { type: "boolean", description: "Include unverified AI_out notes. Default false." }, filters: { type: "object", properties: { language: { type: "string" }, version: { type: "string" }, topic: { type: "string" }, type: { type: "string" } }, additionalProperties: false, description: "Optional wiki metadata filters, e.g. language=rust, topic=loops." } }, ["query"]) } },
@@ -65,18 +68,18 @@ export function createBuiltinTools(config: HarnessConfig, db: HarnessDB, session
   if (config.agent.allowShell) {
     tools.push({
       definition: { type: "function", function: { name: "run_command", description: "Run a shell command in the active workspace. This capability is explicitly enabled in local config; keep commands focused and report exit status.", parameters: objectSchema({ command: stringField("Command to run"), timeout_ms: { type: "integer", minimum: 1000, maximum: 120000 } }, ["command"]) } },
-      execute: async args => runShell(String(args["command"]), config.paths.workspace, Number(args["timeout_ms"] ?? 30000)),
+      execute: async args => runShell(String(args["command"]), config.paths.workspace, Number(args["timeout_ms"] ?? 30000), options.signal),
     });
   }
 
   return tools;
 }
 
-function runShell(command: string, cwd: string, timeoutMs: number): Promise<string> {
+function runShell(command: string, cwd: string, timeoutMs: number, signal?: AbortSignal): Promise<string> {
   if (!command.trim() || command.length > 4000) return Promise.reject(new Error("Command must be between 1 and 4000 characters."));
   timeoutMs = Math.max(1000, Math.min(120000, Number.isFinite(timeoutMs) ? timeoutMs : 30000));
   return new Promise((resolve, reject) => {
-    const child = spawn(command, { cwd, shell: true, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+    const child = spawn(command, { cwd, shell: true, stdio: ["ignore", "pipe", "pipe"], windowsHide: true, ...(signal ? { signal } : {}) });
     let stdout = "", stderr = "", settled = false;
     const timeout = setTimeout(() => {
       child.kill("SIGTERM");

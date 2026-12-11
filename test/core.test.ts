@@ -19,6 +19,7 @@ const configFor = (root: string): HarnessConfig => ({
   agent: { maxToolRounds: 2, maxToolOutputChars: 1000, allowShell: false, toolMode: "auto" },
   paths: { raw: path.join(root, "RAW"), wiki: path.join(root, "wiki"), aiOut: path.join(root, "AI_out"), state: path.join(root, ".harness"), workspace: root },
   mcp: { servers: {} },
+  worker: { httpHost: "127.0.0.1", httpPort: 4070, socketPath: path.join(root, ".harness", "worker.sock"), allowRemote: false, tlsCertFile: "", tlsKeyFile: "" },
 });
 
 test("safeResolve rejects traversal and symlink escapes", async () => {

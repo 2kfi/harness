@@ -5,20 +5,7 @@ import os from "node:os";
 import readline from "node:readline/promises";
 import { stdin, stdout } from "node:process";
 import { getHarnessHome, loadConfig, defaultConfig, writeConfig } from "../config.js";
-import { openDatabase } from "../db.js";
-import { OpenAICompatibleProvider } from "../providers/openai-compatible.js";
-import { EmbeddingsProvider } from "../providers/embeddings.js";
-import { estimateTokens, messageTokens } from "../utils/tokens.js";
-import { AgentRuntime } from "../agent/runtime.js";
-import { MCPClientHub } from "../mcp/client.js";
-import { startMCPServer } from "../mcp/server.js";
-import { indexKnowledge } from "../knowledge/indexer.js";
-import { searchKnowledge } from "../knowledge/search.js";
-import { approveProposal, listProposals } from "../knowledge/proposals.js";
-import { loadSkills } from "../skills/loader.js";
-import { HarnessEvolution } from "../evolution/engine.js";
 import { ensureDir } from "../utils/fs.js";
-import { startTUI } from "../tui.js";
 
 const VERSION = "0.2.0";
 
@@ -45,13 +32,89 @@ async function main(): Promise<void> {
 
   await initWorkspace(home, true);
   const config = loadConfig(home);
+
+  // Defer Worker execution dependencies until after command dispatch. The API
+  // Client can return before loading the DB, providers, agent loop, or MCP hub.
+  const { openDatabase } = await import("../db.js");
   const db = await openDatabase(config.paths.state);
+  const [
+    { OpenAICompatibleProvider },
+    { EmbeddingsProvider },
+    { estimateTokens, messageTokens },
+    { AgentRuntime },
+    { createClientCredential, revokeClientCredential, DEFAULT_CLIENT_SCOPES, PAPERCLIP_SCOPES, ADMIN_SCOPES },
+    { startWorkerService },
+    { MCPClientHub },
+    { startMCPServer },
+    { indexKnowledge },
+    { searchKnowledge },
+    { approveProposal, listProposals },
+    { loadSkills },
+    { HarnessEvolution },
+    { startTUI },
+  ] = await Promise.all([
+    import("../providers/openai-compatible.js"),
+    import("../providers/embeddings.js"),
+    import("../utils/tokens.js"),
+    import("../agent/runtime.js"),
+    import("../worker/auth.js"),
+    import("../worker/service.js"),
+    import("../mcp/client.js"),
+    import("../mcp/server.js"),
+    import("../knowledge/indexer.js"),
+    import("../knowledge/search.js"),
+    import("../knowledge/proposals.js"),
+    import("../skills/loader.js"),
+    import("../evolution/engine.js"),
+    import("../tui.js"),
+  ]);
+
   const provider = new OpenAICompatibleProvider(config.model.baseUrl, config.model.apiKey, config.model.name, config.model.temperature, config.model.maxOutputTokens);
   const mcp = new MCPClientHub();
   const embeddings = new EmbeddingsProvider(config);
 
   try {
     switch (command) {
+      case "worker": {
+        if (args[0] === "token" && args[1] === "create") {
+          const profile = args[2] ?? "tui";
+          if (profile !== "tui" && profile !== "paperclip" && profile !== "admin") {
+            throw new Error("Usage: harness worker token create <tui|paperclip|admin> [label]");
+          }
+          const label = args.slice(3).join(" ").trim() || profile;
+          const scopes = profile === "paperclip" ? PAPERCLIP_SCOPES : profile === "admin" ? ADMIN_SCOPES : DEFAULT_CLIENT_SCOPES;
+          const credential = createClientCredential(config.paths.state, label, scopes);
+          console.log("Credential ID: " + credential.id);
+          console.log("Profile: " + profile);
+          console.log("Scopes: " + credential.scopes.join(", "));
+          console.log("Bearer token (shown once; store it securely): " + credential.token);
+          return;
+        }
+        if (args[0] === "token" && args[1] === "revoke") {
+          if (!args[2]) throw new Error("Usage: harness worker token revoke <credential-id>");
+          if (!revokeClientCredential(config.paths.state, args[2])) throw new Error("Credential not found or already revoked.");
+          console.log("Revoked Worker credential " + args[2] + ".");
+          return;
+        }
+        if (args[0] === "start") {
+          await mcp.connectConfigured(config.mcp.servers);
+          const service = await startWorkerService(config, db, provider, mcp);
+          console.log("Worker API listening at " + service.httpAddress);
+          console.log("Worker Unix socket: " + service.socketPath);
+          console.log("Press Ctrl+C to stop.");
+          try {
+            await new Promise<void>(resolve => {
+              const stop = () => resolve();
+              process.once("SIGINT", stop);
+              process.once("SIGTERM", stop);
+            });
+          } finally {
+            await service.close();
+          }
+          return;
+        }
+        throw new Error("Usage: harness worker <start|token create|token revoke> ...");
+      }
       case "tui":
       case "chat":
         await mcp.connectConfigured(config.mcp.servers);
@@ -284,6 +347,9 @@ function help(): void {
     "  harness memory add|search ...      Persistent notes\n" +
     "  harness skills                     List SKILL.md files\n" +
     "  harness mcp server|list            MCP server or configured clients\n" +
+    "  harness worker start               Start the headless Worker API\n" +
+    "  harness worker token create <tui|paperclip|admin> [label]  Create a scoped bearer credential\n" +
+    "  harness worker token revoke <id>   Revoke a bearer credential\n" +
     "  harness evolve <task>              Propose → Probe → Compose improvement\n\n" +
     "Home: " + getHarnessHome() + "\n" +
     "Override with HARNESS_HOME. Config: ~/.harness/config.json"

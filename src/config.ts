@@ -21,6 +21,14 @@ export interface HarnessConfig {
   agent: { maxToolRounds: number; maxToolOutputChars: number; allowShell: boolean; toolMode: "auto" | "native" | "json" };
   paths: { raw: string; wiki: string; aiOut: string; state: string; workspace: string };
   mcp: { servers: Record<string, MCPServerConfig> };
+  worker: {
+    httpHost: string;
+    httpPort: number;
+    socketPath: string;
+    allowRemote: boolean;
+    tlsCertFile: string;
+    tlsKeyFile: string;
+  };
 }
 
 export interface MCPServerConfig {
@@ -77,6 +85,14 @@ export function defaultConfig(root = getHarnessHome()): HarnessConfig {
       workspace: root,
     },
     mcp: { servers: {} },
+    worker: {
+      httpHost: process.env["HARNESS_WORKER_HOST"] ?? "127.0.0.1",
+      httpPort: number(process.env["HARNESS_WORKER_PORT"], 4070),
+      socketPath: path.join(root, "state", "worker.sock"),
+      allowRemote: bool(process.env["HARNESS_WORKER_ALLOW_REMOTE"], false),
+      tlsCertFile: process.env["HARNESS_WORKER_TLS_CERT"] ? path.resolve(root, process.env["HARNESS_WORKER_TLS_CERT"]) : "",
+      tlsKeyFile: process.env["HARNESS_WORKER_TLS_KEY"] ? path.resolve(root, process.env["HARNESS_WORKER_TLS_KEY"]) : "",
+    },
   };
 }
 
@@ -108,6 +124,13 @@ export function loadConfig(root = getHarnessHome()): HarnessConfig {
       workspace: relativeOrAbsolute(user.paths?.workspace, base.paths.workspace),
     },
     mcp: { ...base.mcp, ...user.mcp, servers: { ...base.mcp.servers, ...user.mcp?.servers } },
+    worker: {
+      ...base.worker,
+      ...user.worker,
+      socketPath: relativeOrAbsolute(user.worker?.socketPath, base.worker.socketPath),
+      tlsCertFile: relativeOrAbsolute(user.worker?.tlsCertFile, base.worker.tlsCertFile),
+      tlsKeyFile: relativeOrAbsolute(user.worker?.tlsKeyFile, base.worker.tlsKeyFile),
+    },
   };
 }
 
@@ -122,6 +145,12 @@ export function writeConfig(root: string, config: HarnessConfig): void {
       aiOut: relative(config.paths.aiOut),
       state: relative(config.paths.state),
       workspace: relative(config.paths.workspace),
+    },
+    worker: {
+      ...config.worker,
+      socketPath: relative(config.worker.socketPath),
+      tlsCertFile: config.worker.tlsCertFile ? relative(config.worker.tlsCertFile) : "",
+      tlsKeyFile: config.worker.tlsKeyFile ? relative(config.worker.tlsKeyFile) : "",
     },
   };
   fs.mkdirSync(root, { recursive: true });

@@ -46,7 +46,7 @@ export class ContextManager {
     private readonly embeddings?: EmbeddingsProvider,
   ) {}
 
-  async compactIfNeeded(sessionId: string, provider: OpenAICompatibleProvider): Promise<void> {
+  async compactIfNeeded(sessionId: string, provider: OpenAICompatibleProvider, signal?: AbortSignal): Promise<void> {
     const all = this.db.getMessages(sessionId);
     const lastSummary = this.db.latestSummary(sessionId);
     const pending = all.filter(row => !lastSummary || row.id > lastSummary.through_message_id);
@@ -70,6 +70,7 @@ export class ContextManager {
         ],
         max_tokens: Math.min(700, this.config.context.reserveOutputTokens),
         temperature: 0.1,
+        ...(signal ? { signal } : {}),
       });
       summary = response.content?.trim() || fallbackSummary(old.map(row => row.message));
     } catch {
