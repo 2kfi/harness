@@ -10,6 +10,7 @@ import type { OpenAICompatibleProvider } from "../providers/openai-compatible.js
 import type { AgentRunOptions, AgentRunResult, AgentRuntime } from "../agent/runtime.js";
 import type { MCPClientHub } from "../mcp/client.js";
 import { loadSkills } from "../skills/loader.js";
+import { VERSION } from "../version.js";
 import { authenticateRequest, hasScope } from "./auth.js";
 import { WORKER_API_VERSION, type RunState, type WorkerCapabilities, type WorkerEvent, type WorkerPrincipal, type WorkerRun, type WorkerScope, type WorkerSession } from "./types.js";
 
@@ -294,7 +295,7 @@ export async function startWorkerService(
         requireScope(principal, "capabilities:read");
         const capabilities: WorkerCapabilities = {
           api_version: WORKER_API_VERSION,
-          worker_version: options.workerVersion ?? "0.2.0",
+          worker_version: options.workerVersion ?? VERSION,
           transports: ["unix", "http"],
           streaming: { protocol: "sse", durable: true, resumable: true, provider_chunks: false },
           features: ["sessions", "runs", "run_cancellation", "run_timeouts", "idempotency", "sse_resume", "sqlite_event_history", "mcp_tools", "mcp_inventory", "local_skills", "skill_inventory", "context_compaction"],
