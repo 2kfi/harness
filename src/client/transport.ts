@@ -198,6 +198,11 @@ export async function* parseSseStream(stream: AsyncIterable<Buffer | Uint8Array 
       const event = takeBlock(block);
       if (event) yield event;
     }
+    // This check is deliberately inside the stream loop: a peer must not be
+    // able to keep an unterminated event open and grow the buffer indefinitely.
+    if (Buffer.byteLength(buffer, "utf8") > MAX_SSE_EVENT_BYTES) {
+      throw new WorkerProtocolError("Worker SSE event exceeded the client size limit.");
+    }
   }
 
   buffer += decoder.decode();
