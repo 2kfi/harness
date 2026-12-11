@@ -17,10 +17,10 @@
     "start": "node dist/cli/index.js",
     "test": "tsx --test test/*.test.ts",
     "check": "npm run build && npm test",
-    "build:binary": "npm run build && pkg dist/cli/index.js --targets node24-linux-x64 --output dist/release/harness-linux-x64 --compress GZip && pkg dist/worker/index.js --targets node24-linux-x64 --output dist/release/harness-worker-linux-x64 --compress GZip",
+    "build:binary": "npm run build && mkdir -p dist/release && pkg dist/cli/index.js --targets node24-linux-x64 --output dist/release/harness-linux-x64 --compress GZip && pkg dist/worker/index.js --targets node24-linux-x64 --output dist/release/harness-worker-linux-x64 --compress GZip",
     "prepublishOnly": "npm run check",
-    "build:client": "npm run build && pkg dist/cli/index.js",
-    "build:worker": "npm run build && pkg dist/worker/index.js"
+    "build:client": "npm run build && mkdir -p dist/release && pkg dist/cli/index.js --targets node24-linux-x64 --output dist/release/harness-linux-x64 --compress GZip",
+    "build:worker": "npm run build && mkdir -p dist/release && pkg dist/worker/index.js --targets node24-linux-x64 --output dist/release/harness-worker-linux-x64 --compress GZip"
   },
   "keywords": [
     "agents",
