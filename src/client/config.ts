@@ -41,7 +41,7 @@ export function resolveWorkerOptions(
     throw new Error("Choose one Worker connection override: --url or --socket.");
   }
 
-  const url = urlOverride ?? env["HARNESS_WORKER_URL"] ?? configuredUrl;
+  const url = urlOverride ?? (socketOverride ? undefined : env["HARNESS_WORKER_URL"] ?? configuredUrl);
   const socketPath = socketOverride ?? (url ? undefined : env["HARNESS_WORKER_SOCKET"] ?? configuredSocket);
   const tokenEnv = optionValue(args, "--token-env") ?? config.worker?.tokenEnv ?? "HARNESS_WORKER_TOKEN";
   const token = env[tokenEnv]?.trim() || undefined;

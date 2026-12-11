@@ -55,8 +55,22 @@ test("remote clients require HTTPS and a token supplied through an environment v
     ["--url", "https://worker.example:4070", "--token-env", "HARNESS_TEST_TOKEN"],
     { HARNESS_TEST_TOKEN: "scoped-token" },
   );
-  assert.equal(resolved.url, "https://worker.example:4070/");
+  assert.equal(resolved.url, "https://worker.example:4070");
   assert.equal(resolved.token, "scoped-token");
+
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "harness-client-config-"));
+  try {
+    await fs.writeFile(path.join(dir, "client.json"), JSON.stringify({
+      worker: { url: "https://configured.example:4070", tokenEnv: "HARNESS_CONFIG_TOKEN" },
+    }), "utf8");
+    const socketOverride = resolveWorkerOptions(dir, ["--socket", path.join(dir, "custom.sock")], {
+      HARNESS_CONFIG_TOKEN: "unused-token",
+    });
+    assert.equal(socketOverride.url, undefined);
+    assert.equal(socketOverride.socketPath, path.join(dir, "custom.sock"));
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
 });
 
 test("keyboard editor preserves multiline input and handles backspace and word deletion", () => {
