@@ -9,7 +9,7 @@ export class OpenAICompatibleProvider {
     private readonly defaultMaxTokens = 1024,
   ) {}
 
-  async chat(input: Omit<ChatRequest, "model"> & { model?: string }): Promise<ChatResponse> {
+  async chat(input: Omit<ChatRequest, "model"> & { model?: string; signal?: AbortSignal }): Promise<ChatResponse> {
     const endpoint = `${this.baseUrl.replace(/\/$/, "")}/chat/completions`;
     const response = await fetch(endpoint, {
       method: "POST",
@@ -25,7 +25,7 @@ export class OpenAICompatibleProvider {
         max_tokens: input.max_tokens ?? this.defaultMaxTokens,
         stream: false,
       }),
-      signal: AbortSignal.timeout(180_000),
+      signal: input.signal ? AbortSignal.any([input.signal, AbortSignal.timeout(180_000)]) : AbortSignal.timeout(180_000),
     });
     if (!response.ok) {
       const body = await response.text().catch(() => "");
