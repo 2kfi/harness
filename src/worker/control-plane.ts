@@ -25,12 +25,56 @@ export interface WorkerIdentity {
   credential_expires_at: string | null;
 }
 
+/**
+ * A versioned MCP or skill resource published by the Server.
+ * Skill resources may include their text content; MCP resources carry definitions.
+ */
+export interface WorkerResourceAssignment {
+  id: string;
+  name: string;
+  version: number;
+  definition: Record<string, unknown>;
+  sha256: string;
+  source_url: string;
+  content?: string;
+}
+
+export interface WorkerKnowledgeAssignment {
+  namespace: string;
+  project_id: string;
+  can_read: boolean;
+  can_propose: boolean;
+}
+
+export interface WorkerDesiredResources {
+  mcp: WorkerResourceAssignment[];
+  skill: WorkerResourceAssignment[];
+}
+
+/**
+ * Desired-state response shared with the standalone Server control plane.
+ * The Worker must validate configuration and resources against local policy
+ * before applying them; a Server response is not itself authorization to run tools.
+ */
 export interface WorkerDesiredState {
+  /** Decimal-string revision shared with the Server's control_state.version. */
   revision: string;
+  /** True when current_revision already matches; assignment/configuration payloads are omitted. */
+  unchanged?: boolean;
+  /** Numeric compatibility field returned by the current Server implementation. */
+  version?: number;
   policy_revision?: string;
-  mcp_assignments?: unknown[];
-  skill_assignments?: unknown[];
-  shared_knowledge_assignments?: unknown[];
+  mcp_assignments?: WorkerResourceAssignment[];
+  skill_assignments?: WorkerResourceAssignment[];
+  shared_knowledge_assignments?: WorkerKnowledgeAssignment[];
+  /** Global desired configuration; validate locally before applying it. */
+  configuration?: Record<string, unknown>;
+  /** Structured view of the assigned MCP and skill resources. */
+  resources?: WorkerDesiredResources;
+  /** Structured view of the exact knowledge namespace/project ACLs. */
+  knowledge_access?: WorkerKnowledgeAssignment[];
+  /** Documented behavior while the Server is unreachable. */
+  offline_behavior?: "continue_with_last_valid_local_state" | string;
 }
 
 export interface WorkerActualState {
