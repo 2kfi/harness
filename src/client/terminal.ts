@@ -1,7 +1,7 @@
 /** Remove untrusted terminal control sequences before rendering text. */
 
 function stripStringControlSequences(value: string): string {
-  let output = "";
+  const output: string[] = [];
   let plainStart = 0;
   let index = 0;
 
@@ -59,15 +59,17 @@ function stripStringControlSequences(value: string): string {
       // Preserve an incomplete sequence as ordinary text. The final control
       // character pass removes its unmatched introducer and any embedded
       // controls. Stop scanning here so the remaining suffix is not revisited.
-      return output + value.slice(plainStart);
+      output.push(value.slice(plainStart));
+      return output.join("");
     }
 
-    output += value.slice(plainStart, index);
+    output.push(value.slice(plainStart, index));
     index = end;
     plainStart = end;
   }
 
-  return output + value.slice(plainStart);
+  output.push(value.slice(plainStart));
+  return output.join("");
 }
 
 export function stripTerminalControls(value: string): string {
