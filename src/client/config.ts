@@ -7,7 +7,6 @@ interface ClientConfigFile {
   worker?: {
     url?: string;
     socketPath?: string;
-    tokenEnv?: string;
   };
 }
 
@@ -22,7 +21,10 @@ export function resolveWorkerOptions(
   args: string[] = [],
   env: NodeJS.ProcessEnv = process.env,
 ): ResolvedClientOptions {
-  const configPath = path.join(home, "client.json");
+  const configPath = getClientConfigPath(env);
+  if (isWithinDirectory(home, configPath)) {
+    throw new Error("Client configuration must live outside the agent workspace: " + configPath);
+  }
   let config: ClientConfigFile = {};
   try {
     const parsed: unknown = JSON.parse(fs.readFileSync(configPath, "utf8"));
@@ -43,7 +45,9 @@ export function resolveWorkerOptions(
 
   const url = urlOverride ?? (socketOverride ? undefined : env["HARNESS_WORKER_URL"] ?? configuredUrl);
   const socketPath = socketOverride ?? (url ? undefined : env["HARNESS_WORKER_SOCKET"] ?? configuredSocket);
-  const tokenEnv = optionValue(args, "--token-env") ?? config.worker?.tokenEnv ?? "HARNESS_WORKER_TOKEN";
+  // Environment-variable selection is an explicit operator CLI choice only;
+  // a workspace-editable file cannot redirect which secret is sent as bearer auth.
+  const tokenEnv = optionValue(args, "--token-env") ?? "HARNESS_WORKER_TOKEN";
   const token = env[tokenEnv]?.trim() || undefined;
 
   if (url) {
@@ -64,6 +68,13 @@ export function resolveWorkerOptions(
   return { socketPath: path.resolve(socket), ...(token ? { token } : {}), connectionKey: "socket:" + path.resolve(socket), home };
 }
 
+export function getClientConfigPath(env: NodeJS.ProcessEnv = process.env): string {
+  const root = process.platform === "win32"
+    ? env["APPDATA"]?.trim() || path.join(os.homedir(), "AppData", "Roaming")
+    : env["XDG_CONFIG_HOME"]?.trim() || path.join(os.homedir(), ".config");
+  return path.join(path.resolve(root), "harness", "client.json");
+}
+
 export function getHarnessHome(env: NodeJS.ProcessEnv = process.env): string {
   return path.resolve(env["HARNESS_HOME"]?.trim() || path.join(os.homedir(), ".harness"));
 }
@@ -72,6 +83,11 @@ export function optionValue(args: string[], flag: string): string | undefined {
   const index = args.indexOf(flag);
   const value = index >= 0 ? args[index + 1] : undefined;
   return value && !value.startsWith("--") ? value : undefined;
+}
+
+function isWithinDirectory(parent: string, child: string): boolean {
+  const relative = path.relative(path.resolve(parent), path.resolve(child));
+  return relative === "" || (relative !== ".." && !relative.startsWith(".." + path.sep) && !path.isAbsolute(relative));
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
