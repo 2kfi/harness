@@ -279,9 +279,9 @@ func TestControlPlaneEnrollmentDesiredStateAndRevocation(t *testing.T) {
 	}
 
 	appliedRevision := revision
+	actualState["applied_revision"] = appliedRevision
 	response, payload = requestJSON(t, client, server.URL+"/v1/worker/applied-state", http.MethodPost,
-		map[string]any{"observed_at":time.Now().UTC().Format(time.RFC3339Nano),"applied_revision":appliedRevision,"inventory":map[string]any{"worker_version":"0.2.0","capabilities":[]string{"sessions","runs"},"mcp_servers":[]any{},"skills":[]any{}}}},
-		nil, "", credential)
+		actualState, nil, "", credential)
 	if response.StatusCode != http.StatusOK { t.Fatalf("report actual state: status=%d body=%v", response.StatusCode, payload) }
 
 	response, payload = requestJSON(t, client, server.URL+"/v1/admin/workers/"+workerID+"/labels", http.MethodPut,
