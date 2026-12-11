@@ -1,6 +1,6 @@
 {
   "name": "@2kfi/harness",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": false,
   "description": "A local-first agent harness for small language models, persistent knowledge, a lightweight terminal UI, and MCP.",
   "type": "module",
@@ -8,7 +8,8 @@
     "node": ">=22.13.0"
   },
   "bin": {
-    "harness": "dist/cli/index.js"
+    "harness": "dist/cli/index.js",
+    "harness-worker": "dist/worker/index.js"
   },
   "scripts": {
     "dev": "tsx src/cli/index.ts",
@@ -16,8 +17,10 @@
     "start": "node dist/cli/index.js",
     "test": "tsx --test test/*.test.ts",
     "check": "npm run build && npm test",
-    "build:binary": "npm run build && pkg . --targets node24-linux-x64 --output dist/release/harness-linux-x64 --compress GZip",
-    "prepublishOnly": "npm run check"
+    "build:binary": "npm run build && pkg dist/cli/index.js --targets node24-linux-x64 --output dist/release/harness-linux-x64 --compress GZip && pkg dist/worker/index.js --targets node24-linux-x64 --output dist/release/harness-worker-linux-x64 --compress GZip",
+    "prepublishOnly": "npm run check",
+    "build:client": "npm run build && pkg dist/cli/index.js",
+    "build:worker": "npm run build && pkg dist/worker/index.js"
   },
   "keywords": [
     "agents",
