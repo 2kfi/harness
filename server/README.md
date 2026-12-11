@@ -24,6 +24,7 @@ go mod tidy
 go test ./...
 go vet ./...
 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o ./dist/harness-server ./cmd/harness-server
+./dist/harness-server --version
 ./dist/harness-server
 ```
 
