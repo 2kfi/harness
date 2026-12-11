@@ -222,7 +222,7 @@ npm run build
 npx pkg . --targets node24-linux-x64 --output dist/release/harness --compress GZip
 ```
 
-Tagging a release as `vX.Y.Z` triggers the GitHub Actions release workflow, which builds and attaches the platform binaries above.
+To publish a release, update `package.json` to the intended version, create and push the matching `vX.Y.Z` tag (for example, `git tag v0.2.0 && git push origin v0.2.0`). The GitHub Actions release workflow verifies that the tag matches `package.json`, builds and smoke-tests the standalone binaries, and attaches the platform assets plus `SHA256SUMS` to the GitHub Release.
 
 ## Current limitations
 
