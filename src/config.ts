@@ -21,6 +21,12 @@ export interface HarnessConfig {
   agent: { maxToolRounds: number; maxToolOutputChars: number; allowShell: boolean; toolMode: "auto" | "native" | "json" };
   paths: { raw: string; wiki: string; aiOut: string; state: string; workspace: string };
   mcp: { servers: Record<string, MCPServerConfig> };
+  worker: {
+    httpHost: string;
+    httpPort: number;
+    socketPath: string;
+    allowRemote: boolean;
+  };
 }
 
 export interface MCPServerConfig {
@@ -77,6 +83,12 @@ export function defaultConfig(root = getHarnessHome()): HarnessConfig {
       workspace: root,
     },
     mcp: { servers: {} },
+    worker: {
+      httpHost: process.env["HARNESS_WORKER_HOST"] ?? "127.0.0.1",
+      httpPort: number(process.env["HARNESS_WORKER_PORT"], 4070),
+      socketPath: path.join(root, "state", "worker.sock"),
+      allowRemote: bool(process.env["HARNESS_WORKER_ALLOW_REMOTE"], false),
+    },
   };
 }
 
@@ -108,6 +120,11 @@ export function loadConfig(root = getHarnessHome()): HarnessConfig {
       workspace: relativeOrAbsolute(user.paths?.workspace, base.paths.workspace),
     },
     mcp: { ...base.mcp, ...user.mcp, servers: { ...base.mcp.servers, ...user.mcp?.servers } },
+    worker: {
+      ...base.worker,
+      ...user.worker,
+      socketPath: relativeOrAbsolute(user.worker?.socketPath, base.worker.socketPath),
+    },
   };
 }
 
@@ -123,6 +140,7 @@ export function writeConfig(root: string, config: HarnessConfig): void {
       state: relative(config.paths.state),
       workspace: relative(config.paths.workspace),
     },
+    worker: { ...config.worker, socketPath: relative(config.worker.socketPath) },
   };
   fs.mkdirSync(root, { recursive: true });
   const target = path.join(root, "config.json");
