@@ -88,7 +88,7 @@ export function authenticateRequest(
     return { id: "local", scopes: new Set<WorkerScope>([
       "capabilities:read", "sessions:read", "sessions:read:any", "sessions:write",
       "runs:read", "runs:read:any", "runs:write", "runs:cancel", "runs:cancel:any",
-      "worker:admin", "mcp:admin", "skills:admin", "policy:admin",
+      "mcp:read", "skills:read", "worker:admin", "mcp:admin", "skills:admin", "policy:admin",
     ]), transport };
   }
 
