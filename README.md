@@ -191,6 +191,8 @@ harness mcp list                   Show configured MCP servers
 harness evolve "task"              Propose → Probe → Compose
 harness evolve list                List improvement candidates
 harness evolve adopt <id>          Explicitly adopt a reviewed candidate
+harness-worker                     Start the standalone headless Worker
+harness-server --version           Show the standalone Server version
 ```
 
 ## Optional Server control plane
