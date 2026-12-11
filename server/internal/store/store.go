@@ -34,23 +34,35 @@ func Open(path string) (*Store, error) {
 			return nil, fmt.Errorf("configure SQLite (%s): %w", pragma, err)
 		}
 	}
+	// Secure any pre-existing database and sidecars immediately after WAL is
+	// enabled, then repeat after migrations because SQLite may create WAL/SHM
+	// files on its first write.
+	if err := secureSQLiteFiles(path); err != nil {
+		db.Close()
+		return nil, err
+	}
 	if err := migrate(db); err != nil {
 		db.Close()
 		return nil, err
 	}
-	// Protect every SQLite file that can contain database pages. WAL and SHM
-	// are created beside the main database and inherit the process umask; do not
-	// rely on the main database's mode to protect these sidecars.
-	for _, file := range []string{path, path + "-wal", path + "-shm"} {
-		if err := os.Chmod(file, 0600); err != nil {
-			if file != path && os.IsNotExist(err) {
-				continue
-			}
-			db.Close()
-			return nil, fmt.Errorf("secure database file %q: %w", file, err)
-		}
+	if err := secureSQLiteFiles(path); err != nil {
+		db.Close()
+		return nil, err
 	}
 	return &Store{DB: db}, nil
+}
+
+func secureSQLiteFiles(databasePath string) error {
+	// WAL and SHM live beside the database and inherit the process umask.
+	for _, file := range []string{databasePath, databasePath + "-wal", databasePath + "-shm"} {
+		if err := os.Chmod(file, 0600); err != nil {
+			if file != databasePath && os.IsNotExist(err) {
+				continue
+			}
+			return fmt.Errorf("secure database file %q: %w", file, err)
+		}
+	}
+	return nil
 }
 
 func (s *Store) Close() error { return s.DB.Close() }
