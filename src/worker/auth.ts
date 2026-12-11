@@ -19,8 +19,8 @@ export const DEFAULT_CLIENT_SCOPES: WorkerScope[] = [
   "runs:read", "runs:write", "runs:cancel",
 ];
 export const PAPERCLIP_SCOPES: WorkerScope[] = [
-  "capabilities:read", "sessions:read", "sessions:write",
-  "runs:read", "runs:write", "runs:cancel",
+  // Paperclip submits and follows runs directly; it does not administer the Worker.
+  "capabilities:read", "runs:read", "runs:write", "runs:cancel",
 ];
 
 function storePath(stateDir: string): string {
