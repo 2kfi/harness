@@ -45,7 +45,7 @@ export async function runTask(
   let streamedText = "";
   const finalRun = await followRunEvents(api, run.id, {
     ...(options.signal ? { signal: options.signal } : {}),
-    onConnection: options.onConnection,
+    ...(options.onConnection ? { onConnection: options.onConnection } : {}),
     onEvent: event => {
       options.onEvent?.(event);
       const payload = parseEvent(event);

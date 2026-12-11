@@ -48,6 +48,9 @@ export function resolveWorkerOptions(
 
   if (url) {
     const parsed = new URL(url);
+    if (parsed.username || parsed.password || parsed.search || parsed.hash) {
+      throw new Error("Do not put credentials or query parameters in a Worker URL. Use a scoped token environment variable.");
+    }
     if (parsed.protocol !== "https:" && !(parsed.protocol === "http:" && isLoopback(parsed.hostname))) {
       throw new Error("Remote Worker URLs must use HTTPS. Plain HTTP is allowed only for loopback development.");
     }

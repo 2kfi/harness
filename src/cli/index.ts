@@ -69,7 +69,7 @@ async function main(): Promise<void> {
       onApproval: details => console.error("\\n[approval required · " + (typeof details["action"] === "string" ? details["action"] : "Worker action") + " · " + (typeof details["scope"] === "string" ? details["scope"] : "unspecified scope") + "]"),
       onConnection: (connected, error, attempt) => { if (!connected) console.error("[worker disconnected · retry " + attempt + "] " + (error instanceof Error ? error.message : String(error))); },
     });
-    console.log("\\n\\n[run " + result.run.id + " · " + (result.run.state ?? "unknown") + " · session " + result.session.id + "]");
+    console.log("\n\n[run " + result.run.id + " · " + (result.run.state ?? "unknown") + " · session " + result.session.id + "]");
     return;
   }
 

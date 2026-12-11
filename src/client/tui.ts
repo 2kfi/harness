@@ -242,7 +242,9 @@ export async function startClientTUI(api: WorkerApiClient, options: ClientTUIOpt
     }
     const data = isRecord(payload["data"]) ? payload["data"] as JsonObject : payload;
     const type = (stringField(payload, "type") ?? event.event).toLowerCase();
-    if (type === "message.delta") {
+    if (type === "run.started") activeRunState = "running";
+    else if (type === "run.accepted") activeRunState = "queued";
+    else if (type === "message.delta") {
       const delta = stringField(data, "delta") ?? stringField(data, "text");
       if (delta) appendAssistant(delta);
     } else if (type === "tool.started") {
