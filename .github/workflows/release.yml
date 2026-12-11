@@ -102,6 +102,9 @@ jobs:
             extension: ".exe"
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
       - uses: actions/setup-go@v5
         with:
           go-version: "1.27.x"
@@ -129,7 +132,6 @@ jobs:
           GOOS: ${{ matrix.goos }}
           GOARCH: ${{ matrix.goarch }}
           CGO_ENABLED: "0"
-          SERVER_VERSION: ${{ github.ref_name }}
           SERVER_OUTPUT: ../release/harness-server-${{ matrix.suffix }}${{ matrix.extension }}
         run: |
           mkdir -p ../release
