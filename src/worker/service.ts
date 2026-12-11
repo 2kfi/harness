@@ -407,7 +407,11 @@ export async function startWorkerService(
 
       if (method === "POST" && cancelMatch) {
         requireScope(principal, "runs:cancel");
-        const run = ownRun(decodeURIComponent(cancelMatch[1]!), principal);
+        const runId = decodeURIComponent(cancelMatch[1]!);
+        const run = db.getWorkerRun(runId);
+        if (!run || (String(run["owner_id"]) !== principal.id && !hasScope(principal, "runs:cancel:any"))) {
+          throw new ApiFailure(404, "RUN_NOT_FOUND", "Run does not exist.");
+        }
         const state = String(run["state"]) as RunState;
         if (!TERMINAL_STATES.has(state)) {
           const controller = activeRuns.get(String(run["id"]));
@@ -443,12 +447,12 @@ export async function startWorkerService(
         key: await fs.readFile(workerConfig.tlsKeyFile),
       }, httpHandler);
   await listen(unixServer, socketPath);
-  let boundHttpAddress = "http://" + host + ":" + workerConfig.httpPort;
+  let boundHttpAddress = (isLoopback ? "http://" : "https://") + host + ":" + workerConfig.httpPort;
   try {
     await fs.chmod(socketPath, 0o600);
     await listen(httpServer, workerConfig.httpPort, host);
     const address = httpServer.address();
-    if (address && typeof address === "object") boundHttpAddress = "http://" + host + ":" + address.port;
+    if (address && typeof address === "object") boundHttpAddress = (isLoopback ? "http://" : "https://") + host + ":" + address.port;
   } catch (error) {
     await closeServer(unixServer);
     await fs.rm(socketPath, { force: true });
@@ -458,7 +462,7 @@ export async function startWorkerService(
   let closed = false;
   return {
     socketPath,
-    httpAddress: (isLoopback ? "http://" : "https://") + host + ":" + (httpServer.address() && typeof httpServer.address() === "object" ? httpServer.address()!.port : workerConfig.httpPort),
+    httpAddress: boundHttpAddress,
     async close() {
       if (closed) return;
       closed = true;
