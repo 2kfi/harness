@@ -40,7 +40,7 @@ test("client configuration defaults to the Worker's state/worker.sock path", () 
   assert.equal(resolved.token, undefined);
 });
 
-test("remote clients require HTTPS and a token supplied through an environment variable", () => {
+test("remote clients require HTTPS and a token supplied through an environment variable", async () => {
   const home = path.join(os.tmpdir(), "harness-client-home");
   assert.throws(
     () => resolveWorkerOptions(home, ["--url", "http://worker.example:4070"], { HARNESS_WORKER_TOKEN: "secret" }),
