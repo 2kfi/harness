@@ -1,6 +1,6 @@
 {
   "name": "@2kfi/harness",
-  "version": "0.3.1",
+  "version": "0.3.0",
   "private": false,
   "description": "A local-first agent harness for small language models, persistent knowledge, a lightweight terminal UI, and MCP.",
   "type": "module",
