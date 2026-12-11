@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.0 — Separate Client, Worker, and Server binaries
+
+- Publish the Worker API as a standalone `harness-worker` executable while preserving `harness` as the Client/TUI executable.
+- Publish the independent Go control plane as `harness-server`.
+- Build all three executables for Linux x64/ARM64, macOS x64/ARM64, and Windows x64 from a version-matched tag.
+- Install all three executables with SHA-256 verification on Unix-like systems and Windows.
+
 ## 0.2.0 — Quality-of-life release
 
 - Launch directly into a keyboard-driven terminal UI with `harness` or `harness chat`.
