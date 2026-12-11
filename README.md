@@ -32,19 +32,27 @@ The installer downloads all three executables and verifies each against `SHA256S
 
 ## First run
 
-```sh
-harness
-```
-
-Start the Worker and Client separately. The Worker owns model execution and its local state; the Client connects to the Worker API. Configure the model once with:
+Configure the model and Worker settings:
 
 ```sh
 harness setup
 ```
 
-The setup prompts cover the endpoint, model name, optional API key, context window, and tool-call mode. The Worker reads this configuration from `~/.harness/config.json`; the Client connects to the local Worker socket by default.
+Start the headless Worker on the machine that will execute agent runs:
 
-Harness works with OpenAI-compatible Chat Completions endpoints such as Ollama, llama.cpp server, vLLM, LM Studio, and compatible hosted endpoints. The model server must be running separately.
+```sh
+harness-worker
+```
+
+In a second terminal, launch the Client/TUI:
+
+```sh
+harness
+```
+
+The Client connects to the local Worker socket by default. For a remote Worker, use the Client's `--url` option and a scoped bearer token. The Worker reads its model and runtime configuration from `~/.harness/config.json`.
+
+The setup prompts cover the endpoint, model name, optional API key, context window, and tool-call mode.
 
 ## Terminal UI
 
@@ -80,7 +88,7 @@ harness run "Find the bug in this project and explain the smallest safe fix"
 
 ## One home directory
 
-**All Harness settings and data live under `~/.harness` by default.** Harness does not scatter its config or database through whichever directory happens to be current when you launch it.
+**Worker and Client settings live under `~/.harness` by default.** The optional control-plane Server keeps its separate data under `~/.harness-server`.
 
 ```text
 ~/.harness/
@@ -187,23 +195,21 @@ harness evolve adopt <id>          Explicitly adopt a reviewed candidate
 
 ## Optional Server control plane
 
-Harness can run with an independent Go Server for Worker enrollment and inventory, groups, desired-state assignments, shared knowledge access, user administration, and audit history.
+The independent Go Server provides Worker enrollment and inventory, groups, desired-state assignments, shared knowledge access, user administration, and audit history.
 
 The Server is **optional** and is not an execution gateway. Paperclip, the TUI, and other clients submit and follow runs directly through the Worker API. The Server never proxies prompts, runs, tool calls, or Worker run-event streams. The Worker remains useful without a Server.
 
-The Server is distributed as the standalone `harness-server` executable and built independently from the TypeScript Client and Worker. Run it separately when you want centralized enrollment, inventory, or administration:
+Run the standalone Server when you want centralized enrollment, inventory, or administration:
 
 ```sh
 SERVER_ADMIN_USERNAME=admin \
-SERVER_ADMIN_PASSWORD='use-a-long-unique-password' \
+SERVER_ADMIN_PASSWORD='replace-with-a-long-unique-password' \
 harness-server
 ```
 
-The Server stores its data under `~/.harness-server` by default. See [Server deployment, configuration, API, and security documentation](server/README.md) before exposing it beyond localhost.
+The Server stores its data under `~/.harness-server` by default. On first launch, set `SERVER_ADMIN_USERNAME` and `SERVER_ADMIN_PASSWORD` (minimum 12 characters) to bootstrap the initial administrator. The default listener is `127.0.0.1:8787`; the embedded admin UI is available at `/ui/`.
 
-The Worker and Client share the TypeScript runtime but ship as separate executables. Start `harness-worker` on the machine that will execute agent runs, then start `harness` on the operator's terminal. The Server remains optional and does not proxy execution.
-
-On first launch, set `SERVER_ADMIN_USERNAME` and `SERVER_ADMIN_PASSWORD` (minimum 12 characters) to bootstrap the initial administrator. The default listener is `127.0.0.1:8787`; the embedded admin UI is available at `/ui/`.
+The Worker and Client share the TypeScript runtime but ship as separate executables. Start `harness-worker` on the machine that executes agent runs, then start `harness` on the operator's terminal. The Server is independent and never proxies execution.
 
 See [Server deployment, configuration, API, and security documentation](server/README.md) before exposing it beyond localhost.
 
