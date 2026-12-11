@@ -14,7 +14,7 @@ The Server never executes shell commands or host operations on Workers. It does 
 
 ## Build and run
 
-Requirements: Go 1.23 or newer.
+Requirements: Go 1.26 or newer.
 
 From the repository root:
 
@@ -99,7 +99,7 @@ The default data layout is:
         └── <file-id>/<version>.blob
 ```
 
-The database stores identities, password hashes, hashed session/enrollment/Worker credentials, desired state, resource metadata and versions, knowledge metadata/provenance/ACLs, and audit events. Knowledge file bodies are stored in the filesystem. The main SQLite database and its WAL/SHM sidecars are restricted to owner-only mode (0600); the application-created data directory is owner-only (0700) where supported.
+The database stores identities, password hashes, hashed session/enrollment/Worker credentials, desired state, resource metadata and versions, knowledge metadata/provenance/ACLs, and audit events. Knowledge file bodies are stored in the filesystem. The main SQLite database and its WAL/SHM sidecars are explicitly restricted to owner-only mode (0600) where supported.
 
 For a consistent offline backup, stop the Server and copy the entire data directory, including the SQLite database and the complete `knowledge/` tree. To back up while running, use SQLite's online backup facility (for example, `sqlite3 server.sqlite ".backup 'server-backup.sqlite'"`) and copy the knowledge directory from a filesystem snapshot or during a quiesced write window. Do not copy only `server.sqlite` while WAL writes are active.
 
