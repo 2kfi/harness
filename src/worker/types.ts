@@ -82,5 +82,12 @@ export interface WorkerCapabilities {
   streaming: { protocol: "sse"; durable: true; resumable: true; provider_chunks: boolean };
   features: string[];
   permissions: string[];
-  limits: { max_input_chars: number; max_client_instructions_chars: number; max_timeout_ms: number };
+  limits: {
+    max_input_chars: number;
+    max_client_instructions_chars: number;
+    max_timeout_ms: number;
+    max_active_runs: number;
+    max_active_runs_per_credential: number;
+    max_run_submissions_per_minute: number;
+  };
 }
