@@ -66,6 +66,8 @@ export async function startWorkerService(
   await fs.rm(socketPath, { force: true });
 
   const activeRuns = new Map<string, AbortController>();
+  const activeRunTasks = new Set<Promise<void>>();
+  let shuttingDown = false;
   const startedAt = new Date().toISOString();
   const runtimeFactory = options.runtimeFactory ?? (() => new (requireAgentRuntime())(config, db, provider, mcp));
 
@@ -323,6 +325,7 @@ export async function startWorkerService(
 
       if (method === "POST" && pathname === "/v1/runs") {
         requireScope(principal, "runs:write");
+        if (shuttingDown) throw new ApiFailure(503, "WORKER_SHUTTING_DOWN", "The Worker is shutting down; retry against the Worker after it restarts.", true);
         const body = await readBody(req);
         const input = typeof body["input"] === "string" ? body["input"] : "";
         const clientInstructions = typeof body["client_instructions"] === "string" ? body["client_instructions"] : undefined;
@@ -377,7 +380,9 @@ export async function startWorkerService(
           throw error;
         }
         appendEvent(runId, "run.accepted", { run_id: runId, session_id: sessionId });
-        void executeRun(runId, sessionId, principal.id, input, clientInstructions, timeoutMs);
+        const task = executeRun(runId, sessionId, principal.id, input, clientInstructions, timeoutMs);
+        activeRunTasks.add(task);
+        void task.finally(() => activeRunTasks.delete(task)).catch(() => undefined);
         const created = db.getWorkerRun(runId)!;
         res.setHeader("location", "/v1/runs/" + runId);
         sendJson(res, 202, { run: toPublicRun(created) });
@@ -466,7 +471,10 @@ export async function startWorkerService(
     async close() {
       if (closed) return;
       closed = true;
+      shuttingDown = true;
       for (const controller of activeRuns.values()) controller.abort(new Error("Worker is shutting down."));
+      // Let abort-aware model/shell work settle before the CLI closes SQLite and MCP.
+      await Promise.allSettled([...activeRunTasks]);
       await Promise.all([closeServer(unixServer), closeServer(httpServer)]);
       await fs.rm(socketPath, { force: true });
     },
