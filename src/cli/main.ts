@@ -42,13 +42,14 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
     return;
   }
   if (command === "run") {
-    const task = positionalArgs(args, ["--session", "--instructions"]).join(" ").trim();
-    if (!task) throw new Error('Usage: harness run "your task" [--session ID] [--instructions TEXT]');
+    const task = positionalArgs(args, ["--session", "--instructions", "--agent"]).join(" ").trim();
+    if (!task) throw new Error('Usage: harness run "your task" [--agent build|plan|general] [--session ID] [--instructions TEXT]');
     const resolved = (await import("../client/config.js")).resolveWorkerOptions(home, args);
     const { WorkerApiClient } = await import("../client/api.js");
     const { runTask } = await import("../client/runner.js");
     const result = await runTask(new WorkerApiClient(resolved), task, {
       ...(argValue(args, "--session") ? { sessionId: argValue(args, "--session")! } : {}),
+      ...(argValue(args, "--agent") ? { agent: argValue(args, "--agent")! } : {}),
       ...(argValue(args, "--instructions") ? { clientInstructions: argValue(args, "--instructions")! } : {}),
       onRunAccepted: run => console.error("[worker run " + stripTerminalControls(run.id) + " accepted]"),
       onText: text => stdout.write(stripTerminalControls(text)),

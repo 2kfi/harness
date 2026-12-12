@@ -164,3 +164,27 @@ test("legacy harness.config.json is still read during migration", async () => {
     await fs.rm(dir, { recursive: true, force: true });
   }
 });
+
+test("agent model overrides survive config persistence and invalid entries are ignored", async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "harness-agent-model-config-"));
+  try {
+    const { defaultConfig, loadConfig, writeConfig } = await import("../src/config.js");
+    const config = defaultConfig(dir);
+    config.agent.models = { build: "coder-model", explore: "small-reader" };
+    writeConfig(dir, config);
+    const reloaded = loadConfig(dir);
+    assert.equal(reloaded.agent.models?.["build"], "coder-model");
+    assert.equal(reloaded.agent.models?.["explore"], "small-reader");
+
+    await fs.writeFile(path.join(dir, "config.json"), JSON.stringify({
+      agent: { models: { build: "chosen", "invalid name": "ignored", empty: "   ", oversized: "x".repeat(129) } },
+    }), "utf8");
+    const sanitized = loadConfig(dir);
+    assert.equal(sanitized.agent.models?.["build"], "chosen");
+    assert.equal(sanitized.agent.models?.["invalid name"], undefined);
+    assert.equal(sanitized.agent.models?.["empty"], undefined);
+    assert.equal(sanitized.agent.models?.["oversized"], undefined);
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});

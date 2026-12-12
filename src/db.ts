@@ -67,7 +67,9 @@ export class HarnessDB {
         id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
         owner_id TEXT NOT NULL, state TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
         started_at TEXT, finished_at TEXT, timeout_at TEXT, result_json TEXT, error_json TEXT,
-        idempotency_key TEXT, request_hash TEXT NOT NULL
+        idempotency_key TEXT, request_hash TEXT NOT NULL,
+        parent_run_id TEXT REFERENCES worker_runs(id) ON DELETE CASCADE,
+        agent_name TEXT NOT NULL DEFAULT 'build', depth INTEGER NOT NULL DEFAULT 0
       );
       CREATE UNIQUE INDEX IF NOT EXISTS idx_worker_runs_idempotency
         ON worker_runs(owner_id,idempotency_key) WHERE idempotency_key IS NOT NULL;
@@ -83,6 +85,11 @@ export class HarnessDB {
     if (!sessionColumns.some(column => column.name === "owner_id")) {
       this.raw.exec("ALTER TABLE sessions ADD COLUMN owner_id TEXT NOT NULL DEFAULT 'local'");
     }
+    const workerRunColumns = this.raw.prepare("PRAGMA table_info(worker_runs)").all() as Array<{ name: string }>;
+    if (!workerRunColumns.some(column => column.name === "parent_run_id")) this.raw.exec("ALTER TABLE worker_runs ADD COLUMN parent_run_id TEXT REFERENCES worker_runs(id) ON DELETE CASCADE");
+    if (!workerRunColumns.some(column => column.name === "agent_name")) this.raw.exec("ALTER TABLE worker_runs ADD COLUMN agent_name TEXT NOT NULL DEFAULT 'build'");
+    if (!workerRunColumns.some(column => column.name === "depth")) this.raw.exec("ALTER TABLE worker_runs ADD COLUMN depth INTEGER NOT NULL DEFAULT 0");
+    this.raw.exec("CREATE INDEX IF NOT EXISTS idx_worker_runs_parent ON worker_runs(parent_run_id,created_at)");
     const documentColumns = this.raw.prepare("PRAGMA table_info(documents)").all() as Array<{ name: string }>;
     if (!documentColumns.some(column => column.name === "metadata")) {
       this.raw.exec("ALTER TABLE documents ADD COLUMN metadata TEXT NOT NULL DEFAULT '{}'");
@@ -113,14 +120,14 @@ export class HarnessDB {
 
   createWorkerRun(input: {
     id: string; sessionId: string; ownerId: string; timeoutAt: string;
-    idempotencyKey?: string; requestHash: string;
+    idempotencyKey?: string; requestHash: string; parentRunId?: string; agentName?: string; depth?: number;
   }): void {
     const now = new Date().toISOString();
     this.raw.prepare(`INSERT INTO worker_runs
-      (id,session_id,owner_id,state,created_at,updated_at,timeout_at,idempotency_key,request_hash)
-      VALUES(?,?,?,'queued',?,?,?,?,?)`).run(
+      (id,session_id,owner_id,state,created_at,updated_at,timeout_at,idempotency_key,request_hash,parent_run_id,agent_name,depth)
+      VALUES(?,?,?,'queued',?,?,?,?,?,?,?,?)`).run(
         input.id, input.sessionId, input.ownerId, now, now, input.timeoutAt,
-        input.idempotencyKey ?? null, input.requestHash,
+        input.idempotencyKey ?? null, input.requestHash, input.parentRunId ?? null, input.agentName ?? "build", input.depth ?? 0,
       );
   }
 
@@ -131,6 +138,11 @@ export class HarnessDB {
 
   getWorkerRun(id: string): Record<string, unknown> | undefined {
     return this.raw.prepare("SELECT * FROM worker_runs WHERE id=?").get(id) as Record<string, unknown> | undefined;
+  }
+
+  listChildWorkerRuns(parentRunId: string): Record<string, unknown>[] {
+    return this.raw.prepare("SELECT * FROM worker_runs WHERE parent_run_id=? ORDER BY created_at ASC")
+      .all(parentRunId) as Record<string, unknown>[];
   }
 
   transitionWorkerRun(

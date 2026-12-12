@@ -10,6 +10,7 @@ import type { OpenAICompatibleProvider } from "../providers/openai-compatible.js
 import type { AgentRunOptions, AgentRunResult, AgentRuntime } from "../agent/runtime.js";
 import type { MCPClientHub } from "../mcp/client.js";
 import { loadSkills } from "../skills/loader.js";
+import { canDelegate, getAgentProfile, intersectAgentTools, listAgentProfiles, type AgentToolGroup } from "../agent/agents.js";
 import { VERSION } from "../version.js";
 import { authenticateRequest, hasScope } from "./auth.js";
 import { WORKER_API_VERSION, type RunState, type WorkerCapabilities, type WorkerEvent, type WorkerPrincipal, type WorkerRun, type WorkerScope, type WorkerSession } from "./types.js";
@@ -22,6 +23,8 @@ const DEFAULT_TIMEOUT_MS = 180_000;
 const MAX_CONCURRENT_RUNS = 8;
 const MAX_CONCURRENT_RUNS_PER_CREDENTIAL = 2;
 const MAX_RUN_SUBMISSIONS_PER_MINUTE = 10;
+const MAX_AGENT_TASKS_PER_PARENT = 4;
+const MAX_AGENT_TIMEOUT_MS = 120_000;
 const RUN_SUBMISSION_WINDOW_MS = 60_000;
 const TERMINAL_STATES = new Set<RunState>(["completed", "failed", "cancelled"]);
 
@@ -128,8 +131,16 @@ export async function startWorkerService(
     input: string,
     clientInstructions: string | undefined,
     timeoutMs: number,
+    agentName = "build",
+    parentRunId?: string,
+    depth = 0,
+    allowedToolGroups?: readonly AgentToolGroup[],
+    parentSignal?: AbortSignal,
   ): Promise<void> => {
     const controller = new AbortController();
+    const abortFromParent = () => controller.abort(parentSignal?.reason ?? new Error("Parent agent was cancelled."));
+    if (parentSignal?.aborted) abortFromParent();
+    else parentSignal?.addEventListener("abort", abortFromParent, { once: true });
     activeRuns.set(runId, controller);
     activeRunOwners.set(runId, ownerId);
     let timedOut = false;
@@ -144,7 +155,28 @@ export async function startWorkerService(
       const runtime = runtimeFactory();
       const runOptions: AgentRunOptions = {
         signal: controller.signal,
+        agentName,
+        ...(config.agent.models?.[agentName] ? { model: config.agent.models[agentName] } : {}),
+        agentDepth: depth,
+        ...(allowedToolGroups ? { allowedToolGroups } : {}),
         ...(clientInstructions ? { clientInstructions } : {}),
+        delegateTask: (childAgent, childInput, waitForCompletion) => startChildTask(
+          runId, ownerId, agentName, depth, allowedToolGroups ?? getAgentProfile(agentName)!.allowedToolGroups,
+          childAgent, childInput, waitForCompletion, timeoutMs, controller.signal,
+        ),
+        getChildTaskStatus: async childRunId => {
+          const child = db.getWorkerRun(childRunId);
+          if (!child || String(child["parent_run_id"] ?? "") !== runId) {
+            throw new Error("The requested run is not a child task of this agent.");
+          }
+          const childResult = child["result_json"] ? JSON.parse(String(child["result_json"])) as Record<string, unknown> : undefined;
+          return {
+            runId: childRunId,
+            agentName: String(child["agent_name"] ?? "unknown"),
+            state: String(child["state"]),
+            ...(typeof childResult?.["text"] === "string" ? { text: String(childResult["text"]) } : {}),
+          };
+        },
         onEvent: event => appendEvent(runId, event.type, redactEventData(event.data, config)),
       };
       const result: AgentRunResult = await runtime.run(input, sessionId, runOptions);
@@ -157,6 +189,7 @@ export async function startWorkerService(
         ...(result.completionTokens !== undefined ? { completion_tokens: result.completionTokens } : {}),
       };
       db.transitionWorkerRun(runId, "completed", { finishedAt: new Date().toISOString(), result: resultPayload, error: null });
+      if (parentRunId) appendEvent(parentRunId, "agent.completed", { run_id: runId, parent_run_id: parentRunId, agent: agentName, text: resultPayload["text"] });
       appendEvent(runId, "run.completed", {
         run_id: runId, tool_calls: result.toolCalls,
         ...(result.promptTokens !== undefined ? { prompt_tokens: result.promptTokens } : {}),
@@ -167,20 +200,88 @@ export async function startWorkerService(
       if (timedOut) {
         const failure = { code: "RUN_TIMEOUT", message: "The run exceeded its configured time limit.", retryable: true };
         db.transitionWorkerRun(runId, "failed", { finishedAt, error: failure });
+        if (parentRunId) appendEvent(parentRunId, "agent.failed", { run_id: runId, parent_run_id: parentRunId, agent: agentName, ...failure });
         appendEvent(runId, "run.failed", { run_id: runId, ...failure });
       } else if (controller.signal.aborted) {
         db.transitionWorkerRun(runId, "cancelled", { finishedAt, error: null });
+        if (parentRunId) appendEvent(parentRunId, "agent.failed", { run_id: runId, parent_run_id: parentRunId, agent: agentName, state: "cancelled" });
         appendEvent(runId, "run.cancelled", { run_id: runId });
       } else {
         const failure = { code: "RUNTIME_ERROR", message: safeError(error), retryable: true };
         db.transitionWorkerRun(runId, "failed", { finishedAt, error: failure });
+        if (parentRunId) appendEvent(parentRunId, "agent.failed", { run_id: runId, parent_run_id: parentRunId, agent: agentName, ...failure });
         appendEvent(runId, "run.failed", { run_id: runId, ...failure });
       }
     } finally {
       clearTimeout(timeout);
+      parentSignal?.removeEventListener("abort", abortFromParent);
       activeRuns.delete(runId);
       activeRunOwners.delete(runId);
     }
+  };
+
+  const startChildTask = async (
+    parentRunId: string,
+    ownerId: string,
+    parentAgentName: string,
+    parentDepth: number,
+    parentGroups: readonly AgentToolGroup[],
+    childAgentName: string,
+    input: string,
+    waitForCompletion: boolean,
+    parentTimeoutMs: number,
+    parentSignal: AbortSignal,
+  ): Promise<{ runId: string; agentName: string; state: string; text?: string }> => {
+    const parentProfile = getAgentProfile(parentAgentName);
+    const childProfile = getAgentProfile(childAgentName);
+    if (!parentProfile || !canDelegate(parentProfile, parentDepth)) {
+      throw new ApiFailure(403, "AGENT_DELEGATION_DENIED", "This agent profile cannot delegate at the current depth.");
+    }
+    if (!childProfile || childProfile.mode !== "subagent") {
+      throw new ApiFailure(400, "INVALID_SUBAGENT", "Only registered specialist subagents may be delegated.");
+    }
+    if (!input.trim() || input.length > 20_000) {
+      throw new ApiFailure(400, "INVALID_AGENT_TASK", "A delegated task must contain 1 to 20000 characters.");
+    }
+    if (parentSignal.aborted) throw parentSignal.reason ?? new Error("Parent agent was cancelled.");
+    const existingChildren = db.listChildWorkerRuns(parentRunId);
+    if (existingChildren.length >= MAX_AGENT_TASKS_PER_PARENT) {
+      throw new ApiFailure(429, "AGENT_TASK_LIMIT", "This parent run has reached its child-agent limit.", true);
+    }
+    if (activeRuns.size >= MAX_CONCURRENT_RUNS) {
+      throw new ApiFailure(429, "RUN_LIMIT_EXCEEDED", "The Worker has no capacity for another child agent.", true);
+    }
+
+    const childGroups = intersectAgentTools(parentGroups, childProfile.allowedToolGroups);
+    const childSessionId = randomUUID();
+    const childRunId = randomUUID();
+    const childTimeoutMs = Math.max(1_000, Math.min(parentTimeoutMs, MAX_AGENT_TIMEOUT_MS));
+    const childTimeoutAt = new Date(Date.now() + childTimeoutMs).toISOString();
+    db.createSession(childSessionId, "[" + childProfile.name + "] " + input.slice(0, 70), ownerId);
+    db.createWorkerRun({
+      id: childRunId, sessionId: childSessionId, ownerId, timeoutAt: childTimeoutAt,
+      requestHash: createHash("sha256").update(input).digest("hex"),
+      parentRunId, agentName: childProfile.name, depth: parentDepth + 1,
+    });
+    appendEvent(childRunId, "run.accepted", { run_id: childRunId, session_id: childSessionId, agent: childProfile.name, parent_run_id: parentRunId });
+    appendEvent(parentRunId, "agent.started", { run_id: childRunId, session_id: childSessionId, agent: childProfile.name, task: input });
+
+    const childTask = executeRun(
+      childRunId, childSessionId, ownerId, input, undefined, childTimeoutMs,
+      childProfile.name, parentRunId, parentDepth + 1, childGroups, parentSignal,
+    );
+    activeRunTasks.add(childTask);
+    void childTask.finally(() => activeRunTasks.delete(childTask)).catch(() => undefined);
+    if (waitForCompletion) await childTask;
+    const child = db.getWorkerRun(childRunId);
+    if (!child) throw new Error("Child agent run disappeared from Worker storage.");
+    const result = child["result_json"] ? JSON.parse(String(child["result_json"])) as Record<string, unknown> : undefined;
+    return {
+      runId: childRunId,
+      agentName: childProfile.name,
+      state: String(child["state"]),
+      ...(waitForCompletion && typeof result?.["text"] === "string" ? { text: String(result["text"]) } : {}),
+    };
   };
 
   const sendJson = (res: ServerResponse, status: number, body: unknown): void => {
@@ -298,7 +399,7 @@ export async function startWorkerService(
           worker_version: options.workerVersion ?? VERSION,
           transports: ["unix", "http"],
           streaming: { protocol: "sse", durable: true, resumable: true, provider_chunks: false },
-          features: ["sessions", "runs", "run_cancellation", "run_timeouts", "idempotency", "sse_resume", "sqlite_event_history", "mcp_tools", "mcp_inventory", "local_skills", "skill_inventory", "context_compaction"],
+          features: ["sessions", "runs", "run_cancellation", "run_timeouts", "idempotency", "sse_resume", "sqlite_event_history", "mcp_tools", "mcp_inventory", "local_skills", "skill_inventory", "context_compaction", "agent_profiles", "agent_delegation", "child_runs", "background_agents", "agent_tool_permissions", "agent_model_profiles"],
           permissions: [...principal.scopes],
           limits: {
             max_input_chars: MAX_INPUT_CHARS,
@@ -310,6 +411,12 @@ export async function startWorkerService(
           },
         };
         sendJson(res, 200, capabilities);
+        return;
+      }
+
+      if (method === "GET" && pathname === "/v1/agents") {
+        requireScope(principal, "capabilities:read");
+        sendJson(res, 200, { agents: listAgentProfiles().map(profile => ({ ...profile, model: config.agent.models?.[profile.name] ?? config.model.name })) });
         return;
       }
 
@@ -388,12 +495,15 @@ export async function startWorkerService(
           throw new ApiFailure(400, "INVALID_TIMEOUT", "timeout_ms must be an integer between 1000 and 600000.");
         }
         const requestedSession = typeof body["session_id"] === "string" ? body["session_id"] : undefined;
+        const requestedAgent = typeof body["agent"] === "string" ? body["agent"] : "build";
+        const rootProfile = getAgentProfile(requestedAgent);
+        if (!rootProfile || rootProfile.mode !== "primary") throw new ApiFailure(400, "INVALID_AGENT", "Run agent must be a registered primary profile.");
         const idempotencyKey = req.headers["idempotency-key"];
         if (Array.isArray(idempotencyKey) || (idempotencyKey !== undefined && (idempotencyKey.length < 1 || idempotencyKey.length > 128))) {
           throw new ApiFailure(400, "INVALID_IDEMPOTENCY_KEY", "Idempotency-Key must be between 1 and 128 characters.");
         }
         const requestHash = createHash("sha256").update(JSON.stringify([
-          requestedSession ?? null, input, clientInstructions ?? null, timeoutMs,
+          requestedSession ?? null, input, clientInstructions ?? null, timeoutMs, requestedAgent,
         ])).digest("hex");
         if (idempotencyKey) {
           const previous = db.findWorkerRunByIdempotency(principal.id, idempotencyKey);
@@ -419,7 +529,7 @@ export async function startWorkerService(
         try {
           db.createWorkerRun({
             id: runId, sessionId, ownerId: principal.id, timeoutAt,
-            ...(idempotencyKey ? { idempotencyKey } : {}), requestHash,
+            ...(idempotencyKey ? { idempotencyKey } : {}), requestHash, agentName: requestedAgent, depth: 0,
           });
         } catch (error) {
           if (idempotencyKey) {
@@ -433,7 +543,7 @@ export async function startWorkerService(
         }
         appendEvent(runId, "run.accepted", { run_id: runId, session_id: sessionId });
         recordRunSubmission(principal.id);
-        const task = executeRun(runId, sessionId, principal.id, input, clientInstructions, timeoutMs);
+        const task = executeRun(runId, sessionId, principal.id, input, clientInstructions, timeoutMs, requestedAgent, undefined, 0, rootProfile.allowedToolGroups);
         activeRunTasks.add(task);
         void task.finally(() => activeRunTasks.delete(task)).catch(() => undefined);
         const created = db.getWorkerRun(runId)!;
@@ -442,9 +552,18 @@ export async function startWorkerService(
         return;
       }
 
+      const childrenMatch = pathname.match(/^\/v1\/runs\/([^/]+)\/children$/);
       const runMatch = pathname.match(/^\/v1\/runs\/([^/]+)$/);
       const eventMatch = pathname.match(/^\/v1\/runs\/([^/]+)\/events$/);
       const cancelMatch = pathname.match(/^\/v1\/runs\/([^/]+)\/cancel$/);
+
+      if (method === "GET" && childrenMatch) {
+        requireScope(principal, "runs:read");
+        const parent = ownRun(decodeURIComponent(childrenMatch[1]!), principal);
+        const children = db.listChildWorkerRuns(String(parent["id"])).map(toPublicRun);
+        sendJson(res, 200, { parent_run_id: parent["id"], children });
+        return;
+      }
 
       if (method === "GET" && runMatch) {
         requireScope(principal, "runs:read");
@@ -544,6 +663,9 @@ function toPublicRun(row: Record<string, unknown>): WorkerRun {
     finished_at: row["finished_at"] ? String(row["finished_at"]) : null,
     timeout_at: row["timeout_at"] ? String(row["timeout_at"]) : null,
     result, error,
+    ...(row["parent_run_id"] ? { parent_run_id: String(row["parent_run_id"]) } : { parent_run_id: null }),
+    agent_name: String(row["agent_name"] ?? "build"),
+    depth: Number(row["depth"] ?? 0),
   };
 }
 

@@ -18,7 +18,7 @@ export interface HarnessConfig {
     recentMessages: number;
     compactAtRatio: number;
   };
-  agent: { maxToolRounds: number; maxToolOutputChars: number; allowShell: boolean; toolMode: "auto" | "native" | "json" };
+  agent: { maxToolRounds: number; maxToolOutputChars: number; allowShell: boolean; toolMode: "auto" | "native" | "json"; models?: Record<string, string> };
   paths: { raw: string; wiki: string; aiOut: string; state: string; workspace: string };
   mcp: { servers: Record<string, MCPServerConfig> };
   worker: {
@@ -76,6 +76,7 @@ export function defaultConfig(root = getHarnessHome()): HarnessConfig {
       maxToolOutputChars: 7000,
       allowShell: bool(process.env["HARNESS_ALLOW_SHELL"], false),
       toolMode: process.env["HARNESS_TOOL_MODE"] === "json" || process.env["HARNESS_TOOL_MODE"] === "native" ? process.env["HARNESS_TOOL_MODE"] : "auto",
+      models: {},
     },
     paths: {
       raw: path.join(root, "RAW"),
@@ -109,13 +110,16 @@ export function loadConfig(root = getHarnessHome()): HarnessConfig {
     if (!value) return fallback;
     return path.isAbsolute(value) ? value : path.resolve(root, value);
   };
+  const agentModels = Object.fromEntries(Object.entries(user.agent?.models ?? {})
+    .filter(([name, model]) => /^[a-z][a-z0-9_-]{0,31}$/i.test(name) && typeof model === "string" && Boolean(model.trim()) && model.length <= 128)
+    .map(([name, model]) => [name, model.trim()]));
   return {
     ...base,
     ...user,
     model: { ...base.model, ...user.model },
     embeddings: { ...base.embeddings, ...user.embeddings },
     context: { ...base.context, ...user.context },
-    agent: { ...base.agent, ...user.agent },
+    agent: { ...base.agent, ...user.agent, models: { ...base.agent.models, ...agentModels } },
     paths: {
       raw: relativeOrAbsolute(user.paths?.raw, base.paths.raw),
       wiki: relativeOrAbsolute(user.paths?.wiki, base.paths.wiki),

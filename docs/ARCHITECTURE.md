@@ -30,6 +30,14 @@ The provider adapter does not own session history. SQLite is the source of truth
 
 The TUI uses Node terminal APIs, raw keyboard input, ANSI screen controls, and a compact renderer. It supports persistent sessions, prompt history, multiline input, transcript scrolling, and slash commands. No large UI framework is required. `harness run "task"` remains available for scripts and non-interactive execution.
 
+## Multi-agent execution
+
+A Worker run is owned by a primary agent profile. The runtime exposes `delegate_task` only when that profile's delegation-depth policy allows it. Delegation creates a distinct child session and durable child run in the same SQLite database. Parent/child relationships are stored on run records and exposed through the Worker API.
+
+Specialist profiles (`explore`, `review`, and `research`) are read-only. The runtime filters tools by permission group and resolves every requested tool against that filtered registry. Child permissions are intersected with the parent grants; MCP tools are excluded from read-only profiles because they may mutate external systems. Child tasks may be awaited or left running in the background. Parent events report child lifecycle changes, and cancellation of a running parent propagates to its active children.
+
+The current limits are four direct children per parent, the Worker-wide eight-active-run ceiling, a two-minute child timeout cap, and no nested specialist delegation. Background children can finish after their parent run has completed and remain accessible by their run IDs. Specialist agents share the configured workspace but cannot write to it; isolated worktrees, provider selection per agent, configurable approval rules, and custom profile definitions remain future work.
+
 ## Knowledge layers
 
 | Layer | Intended content | Default trust | Retrieval |
