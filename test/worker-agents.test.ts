@@ -41,6 +41,7 @@ test("Worker delegates isolated specialist child sessions and reports their resu
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "harness-worker-agents-"));
   const config = configFor(root);
   config.agent.models = { build: "test-build-model", explore: "test-explore-model" };
+  config.model.apiKey = "test-secret-api-key";
   const db = new HarnessDB(config.paths.state);
   const credential = createClientCredential(config.paths.state, "agent-test");
   const service = await startWorkerService(
@@ -53,7 +54,8 @@ test("Worker delegates isolated specialist child sessions and reports their resu
             assert.equal(options?.model, "test-build-model");
             const delegate = options?.delegateTask;
             assert.ok(delegate);
-            const child = await delegate("explore", "Inspect the repository layout.", true);
+            const delegatedTask = "Inspect the repository layout, identify important source files, and summarize the project architecture. Credential value: " + config.model.apiKey;
+            const child = await delegate("explore", delegatedTask, true);
             assert.equal(child.state, "completed");
             assert.equal(child.text, "Repository contains source and tests.");
             const status = await options.getChildTaskStatus?.(child.runId);
@@ -104,6 +106,8 @@ test("Worker delegates isolated specialist child sessions and reports their resu
     const eventText = await parentEvents.text();
     assert.ok(eventText.includes("agent.started"));
     assert.ok(eventText.includes("agent.completed"));
+    assert.ok(eventText.includes("Credential value: [REDACTED]"));
+    assert.ok(!eventText.includes(config.model.apiKey), "delegated task events must not persist configured API keys");
   } finally {
     await service.close();
     db.close();
