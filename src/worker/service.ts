@@ -264,7 +264,7 @@ export async function startWorkerService(
       parentRunId, agentName: childProfile.name, depth: parentDepth + 1,
     });
     appendEvent(childRunId, "run.accepted", { run_id: childRunId, session_id: childSessionId, agent: childProfile.name, parent_run_id: parentRunId });
-    appendEvent(parentRunId, "agent.started", { run_id: childRunId, session_id: childSessionId, agent: childProfile.name, task: input });
+    appendEvent(parentRunId, "agent.started", redactEventData({ run_id: childRunId, session_id: childSessionId, agent: childProfile.name, task: input }, config));
 
     const childTask = executeRun(
       childRunId, childSessionId, ownerId, input, undefined, childTimeoutMs,
