@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { HarnessConfig } from "../config.js";
 import type { HarnessDB } from "../db.js";
 import type { ChatMessage, RuntimeTool } from "../types.js";
-import { OpenAICompatibleProvider } from "../providers/openai-compatible.js";
+import type { ModelProvider } from "../providers/types.js";
 import { EmbeddingsProvider } from "../providers/embeddings.js";
 import { ContextManager } from "../context/manager.js";
 import { loadSkills, selectSkills } from "../skills/loader.js";
@@ -36,7 +36,7 @@ export class AgentRuntime {
   constructor(
     private readonly config: HarnessConfig,
     private readonly db: HarnessDB,
-    private readonly provider: OpenAICompatibleProvider,
+    private readonly provider: ModelProvider,
     private readonly mcp: MCPClientHub,
   ) {
     this.embeddings = new EmbeddingsProvider(config);
