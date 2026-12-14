@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"os"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -51,7 +52,9 @@ func New(db *store.Store, cfg config.Config) (*Server, error) {
 	if err := createPrivateDir(cfg.KnowledgeDir); err != nil {
 		return nil, err
 	}
-	vault, err := secretvault.NewVault(cfg.SecretMasterKey)
+	masterKey:=strings.TrimSpace(cfg.SecretMasterKey)
+	if masterKey=="" { masterKey=strings.TrimSpace(os.Getenv("HARNESS_SECRET_MASTER_KEY")) }
+	vault, err := secretvault.NewVault(masterKey)
 	if err != nil {
 		return nil, err
 	}
