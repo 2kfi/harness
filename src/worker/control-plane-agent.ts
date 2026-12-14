@@ -73,16 +73,16 @@ export async function startWorkerControlPlaneAgent(
   getActiveRuns:()=>number,
 ):Promise<WorkerControlPlaneAgent> {
   const settings=config.controlPlane;
+  // Never allow an enrollment token to survive into Worker child processes,
+  // even when fleet reporting is disabled or the configured URL is invalid.
+  let enrollmentToken=process.env["HARNESS_SERVER_ENROLLMENT_TOKEN"]?.trim() ?? "";
+  delete process.env["HARNESS_SERVER_ENROLLMENT_TOKEN"];
   if(!settings?.enabled) return {close:async()=>undefined};
   const transport=new HttpWorkerControlPlaneTransport(settings.serverUrl);
   const identityPath=getWorkerControlPlaneIdentityPath();
   const statePath=identityPath+".state.json";
   const synchronizer=new WorkerControlPlaneSynchronizer(transport,config.paths.workspace,identityPath);
   let identity=synchronizer.loadIdentity();
-  // Remove the one-time enrollment token from the inherited process environment
-  // before the Worker can execute agent-provided child processes.
-  let enrollmentToken=process.env["HARNESS_SERVER_ENROLLMENT_TOKEN"]?.trim() ?? "";
-  delete process.env["HARNESS_SERVER_ENROLLMENT_TOKEN"];
   let state=await readSyncState(statePath);
   let inventory:NodeInventory|undefined;
   let lastInventoryRefresh=0;
