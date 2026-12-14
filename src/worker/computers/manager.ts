@@ -233,6 +233,7 @@ export class ManagedComputerManager implements ComputerManager,ComputerCommandEx
 
   async inspect(id:string):Promise<ComputerRecord> {
     const record=await this.readRecord(id);
+    if(record.state==="removed") return record;
     const runtime=await this.runtime.inspect("harness-"+id);
     record.state=runtime.running?"running":"stopped";
     record.updatedAt=new Date().toISOString();
@@ -277,10 +278,16 @@ export class ManagedComputerManager implements ComputerManager,ComputerCommandEx
     const record=await this.readRecord(id);
     try { await this.runtime.stop("harness-"+id,5); } catch {}
     try { await this.runtime.remove("harness-"+id,true); } catch {}
-    await fs.rm(this.metadataPath(id),{force:true});
-    if(record.kind==="ephemeral_task" || options.purgePersistentState===true) {
-      await fs.rm(record.workspacePath,{recursive:true,force:true});
+    if(record.kind==="persistent_agent" && options.purgePersistentState!==true) {
+      // Keep the identity/home record recoverable. A later start/rebuild recreates
+      // only the container while preserving the separately managed home.
+      record.state="removed";
+      record.updatedAt=new Date().toISOString();
+      await this.writeRecord(record);
+      return;
     }
+    await fs.rm(this.metadataPath(id),{force:true});
+    await fs.rm(record.workspacePath,{recursive:true,force:true});
   }
 
   async list():Promise<ComputerRecord[]> {
