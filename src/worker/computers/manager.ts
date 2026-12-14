@@ -265,8 +265,10 @@ export class ManagedComputerManager implements ComputerManager,ComputerCommandEx
 
   async rebuild(id:string):Promise<ComputerRecord> {
     const record=await this.readRecord(id);
-    try { await this.runtime.stop("harness-"+id,5); } catch {}
-    try { await this.runtime.remove("harness-"+id,true); } catch {}
+    try { await this.runtime.stop("harness-"+id,5); } catch {
+      // Force removal below determines whether the old container is gone.
+    }
+    await this.runtime.remove("harness-"+id,true);
     const newID=await this.createContainer(record);
     await this.runtime.start(newID);
     record.state="running";record.updatedAt=new Date().toISOString();
@@ -276,8 +278,11 @@ export class ManagedComputerManager implements ComputerManager,ComputerCommandEx
 
   async remove(id:string,options:{purgePersistentState?:boolean}={}):Promise<void> {
     const record=await this.readRecord(id);
-    try { await this.runtime.stop("harness-"+id,5); } catch {}
-    try { await this.runtime.remove("harness-"+id,true); } catch {}
+    try { await this.runtime.stop("harness-"+id,5); } catch {
+      // Force-remove below is authoritative; if that also fails, preserve the
+      // metadata and persistent home so an operator can recover the Computer.
+    }
+    await this.runtime.remove("harness-"+id,true);
     if(record.kind==="persistent_agent" && options.purgePersistentState!==true) {
       // Keep the identity/home record recoverable. A later start/rebuild recreates
       // only the container while preserving the separately managed home.
@@ -305,7 +310,11 @@ export class ManagedComputerManager implements ComputerManager,ComputerCommandEx
     if(records.length!==1) throw new ComputerRuntimeError("COMPUTER_SELECTION_REQUIRED","A run must be bound to exactly one managed Computer before command execution.");
     const record=records[0]!;
     const cwd=input.cwd ?? "/workspace";
-    if(!cwd.startsWith("/workspace") || cwd.includes("..")) throw new ComputerRuntimeError("COMPUTER_PATH_DENIED","Computer command working directory must remain inside /workspace.");
+    const normalized=path.posix.normalize(cwd);
+    if((normalized!=="/workspace" && !normalized.startsWith("/workspace/")) ||
+      normalized!==cwd || cwd.includes("\0")) {
+      throw new ComputerRuntimeError("COMPUTER_PATH_DENIED","Computer command working directory must remain inside /workspace.");
+    }
     return this.runtime.exec("harness-"+record.id,["sh","-lc",input.command],{
       cwd,timeoutMs:Math.max(1000,Math.min(input.timeoutMs ?? record.resources.timeoutMs,record.resources.timeoutMs)),
       ...(input.signal?{signal:input.signal}:{}),
@@ -316,7 +325,11 @@ export class ManagedComputerManager implements ComputerManager,ComputerCommandEx
     const record=await this.readRecord(id);
     if(record.state!=="running") throw new ComputerRuntimeError("COMPUTER_NOT_RUNNING","Managed Computer is not running.");
     const cwd=input.cwd ?? "/workspace";
-    if(!cwd.startsWith("/workspace") || cwd.includes("..")) throw new ComputerRuntimeError("COMPUTER_PATH_DENIED","Computer command working directory must remain inside /workspace.");
+    const normalized=path.posix.normalize(cwd);
+    if((normalized!=="/workspace" && !normalized.startsWith("/workspace/")) ||
+      normalized!==cwd || cwd.includes("\0")) {
+      throw new ComputerRuntimeError("COMPUTER_PATH_DENIED","Computer command working directory must remain inside /workspace.");
+    }
     return this.runtime.exec("harness-"+record.id,["sh","-lc",input.command],{
       cwd,timeoutMs:Math.max(1000,Math.min(input.timeoutMs ?? record.resources.timeoutMs,record.resources.timeoutMs)),
       ...(input.signal?{signal:input.signal}:{}),
