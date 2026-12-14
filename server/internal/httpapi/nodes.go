@@ -2,7 +2,9 @@ package httpapi
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -171,6 +173,11 @@ func (s *Server) loadNodeView(ctx context.Context,nodeID string) (map[string]any
 		"telemetry":telemetry,"telemetry_sampled_at":nullString(sampledAt),"telemetry_received_at":nullString(receivedAt),"telemetry_stale":telemetryStale,
 		"created_at":created,"updated_at":updated,
 	},nil
+}
+
+func hashBytes(value []byte) string {
+	sum:=sha256.Sum256(value)
+	return hex.EncodeToString(sum[:])
 }
 
 func domainError(message string) error { return fmt.Errorf("%s",strings.TrimSpace(message)) }
