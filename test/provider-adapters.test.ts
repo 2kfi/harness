@@ -209,12 +209,12 @@ test("assigned provider pins model ID and enforces declared output limits",async
 });
 
 test("secret-backed assignment fails closed without a scoped resolver and never accepts plaintext",async()=>{
-  const assignment={...localAssignment,secret_ref_id:"secret_ref_provider"};
+  const assignment={...localAssignment,secret_ref_id:"sec_provider_ref"};
   await assert.rejects(()=>createAssignedModelProvider(assignment),/protected secret resolver/);
   let scope:unknown;
   const provider=await createAssignedModelProvider(assignment,{
     async resolve(ref,requestScope) {
-      assert.equal(ref,"secret_ref_provider");
+      assert.equal(ref,"sec_provider_ref");
       scope=requestScope;
       return "credential-only-in-memory";
     },
