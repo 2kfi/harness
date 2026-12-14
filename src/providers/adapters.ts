@@ -481,7 +481,7 @@ export async function createAssignedModelProvider(
     if(!secretResolver) throw new Error("Assigned model requires a protected secret resolver; refusing to use an unresolved credential.");
     credential=await secretResolver.resolve(assignment.secret_ref_id,{
       workerId:assignment.worker_id,modelProfileId:assignment.profile_id,purpose:"model_provider",
-    });
+    },signal);
     if(!credential) throw new Error("Protected provider credential resolution returned an empty value.");
   }
   const provenance:ModelRunProvenance={
