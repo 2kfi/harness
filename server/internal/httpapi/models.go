@@ -94,11 +94,17 @@ func (s *Server) createProviderConnection(w http.ResponseWriter,r *http.Request)
 	id,err:=randomID("prv")
 	if err!=nil { writeError(w,500,"internal_error","Could not create provider connection.",true); return }
 	now:=time.Now().UTC().Format(time.RFC3339Nano)
-	_,err=s.db.DB.ExecContext(r.Context(),
+	tx,err:=s.db.DB.BeginTx(r.Context(),nil)
+	if err!=nil { writeError(w,500,"internal_error","Could not begin provider connection transaction.",true);return }
+	defer tx.Rollback()
+	_,err=tx.ExecContext(r.Context(),
 		"INSERT INTO provider_connections(id,name,provider_family,dialect,base_url,api_version,secret_ref_id,health_status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,'unknown',?,?)",
 		id,strings.TrimSpace(input.Name),input.ProviderFamily,input.Dialect,baseURL.String(),strings.TrimSpace(input.APIVersion),input.SecretRefID,now,now)
 	if err!=nil { writeError(w,409,"provider_connection_conflict","A provider connection with that name may already exist.",false); return }
-	_,_=s.bumpControlVersion()
+	if _,err=tx.ExecContext(r.Context(),"UPDATE control_state SET version=version+1 WHERE id=1");err!=nil {
+		writeError(w,500,"internal_error","Could not publish provider connection revision.",true);return
+	}
+	if err=tx.Commit();err!=nil { writeError(w,500,"internal_error","Could not commit provider connection.",true);return }
 	user:=userFromContext(r)
 	s.recordAudit("user",user.ID,"provider_connection.created",id,map[string]any{
 		"provider_family":input.ProviderFamily,"dialect":input.Dialect,"credential_configured":input.SecretRefID!="",
@@ -187,7 +193,10 @@ func (s *Server) createModelProfile(w http.ResponseWriter,r *http.Request) {
 	if err!=nil { writeError(w,500,"internal_error","Could not create model profile.",true);return }
 	defaults,_:=json.Marshal(input.GenerationDefaults)
 	now:=time.Now().UTC().Format(time.RFC3339Nano)
-	_,err=s.db.DB.ExecContext(r.Context(),`INSERT INTO model_profiles(
+	tx,err:=s.db.DB.BeginTx(r.Context(),nil)
+	if err!=nil { writeError(w,500,"internal_error","Could not begin model profile transaction.",true);return }
+	defer tx.Rollback()
+	_,err=tx.ExecContext(r.Context(),`INSERT INTO model_profiles(
 		id,name,provider_connection_id,provider_model_id,dialect,context_window_tokens,output_limit_tokens,
 		tool_calling,structured_output,streaming,timeout_seconds,retry_limit,generation_defaults_json,revision,created_at,updated_at
 	) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,1,?,?)`,
@@ -195,7 +204,10 @@ func (s *Server) createModelProfile(w http.ResponseWriter,r *http.Request) {
 		input.ContextWindowTokens,input.OutputLimitTokens,input.ToolCalling,boolInt(input.StructuredOutput),boolInt(input.Streaming),
 		input.TimeoutSeconds,input.RetryLimit,string(defaults),now,now)
 	if err!=nil { writeError(w,409,"model_profile_conflict","A model profile with that name may already exist.",false);return }
-	_,_=s.bumpControlVersion()
+	if _,err=tx.ExecContext(r.Context(),"UPDATE control_state SET version=version+1 WHERE id=1");err!=nil {
+		writeError(w,500,"internal_error","Could not publish model profile revision.",true);return
+	}
+	if err=tx.Commit();err!=nil { writeError(w,500,"internal_error","Could not commit model profile.",true);return }
 	user:=userFromContext(r)
 	s.recordAudit("user",user.ID,"model_profile.created",id,map[string]any{
 		"provider_connection_id":input.ProviderConnectionID,"dialect":input.Dialect,"provider_model_id":input.ProviderModelID,
@@ -250,7 +262,10 @@ func (s *Server) updateModelProfile(w http.ResponseWriter,r *http.Request) {
 	defaults,_:=json.Marshal(input.GenerationDefaults)
 	now:=time.Now().UTC().Format(time.RFC3339Nano)
 	id:=r.PathValue("id")
-	result,err:=s.db.DB.ExecContext(r.Context(),`UPDATE model_profiles SET
+	tx,err:=s.db.DB.BeginTx(r.Context(),nil)
+	if err!=nil { writeError(w,500,"internal_error","Could not begin model profile update.",true);return }
+	defer tx.Rollback()
+	result,err:=tx.ExecContext(r.Context(),`UPDATE model_profiles SET
 		name=?,provider_connection_id=?,provider_model_id=?,dialect=?,context_window_tokens=?,output_limit_tokens=?,
 		tool_calling=?,structured_output=?,streaming=?,timeout_seconds=?,retry_limit=?,generation_defaults_json=?,
 		revision=revision+1,updated_at=? WHERE id=?`,
@@ -260,7 +275,10 @@ func (s *Server) updateModelProfile(w http.ResponseWriter,r *http.Request) {
 	if err!=nil { writeError(w,409,"model_profile_conflict","Could not update model profile.",false);return }
 	changed,_:=result.RowsAffected()
 	if changed!=1 { writeError(w,404,"model_profile_not_found","Model profile was not found.",false);return }
-	_,_=s.bumpControlVersion()
+	if _,err=tx.ExecContext(r.Context(),"UPDATE control_state SET version=version+1 WHERE id=1");err!=nil {
+		writeError(w,500,"internal_error","Could not publish model profile revision.",true);return
+	}
+	if err=tx.Commit();err!=nil { writeError(w,500,"internal_error","Could not commit model profile update.",true);return }
 	user:=userFromContext(r)
 	s.recordAudit("user",user.ID,"model_profile.updated",id,map[string]any{"provider_connection_id":input.ProviderConnectionID,"dialect":input.Dialect})
 	writeJSON(w,200,map[string]any{"ok":true,"revision":s.modelProfileRevision(id)})
@@ -290,11 +308,17 @@ func (s *Server) assignWorkerModel(w http.ResponseWriter,r *http.Request) {
 	}
 	user:=userFromContext(r)
 	now:=time.Now().UTC().Format(time.RFC3339Nano)
-	_,err:=s.db.DB.ExecContext(r.Context(),`INSERT INTO worker_model_assignments(worker_id,model_profile_id,assigned_by,created_at,updated_at)
+	tx,err:=s.db.DB.BeginTx(r.Context(),nil)
+	if err!=nil { writeError(w,500,"internal_error","Could not begin model assignment transaction.",true);return }
+	defer tx.Rollback()
+	_,err=tx.ExecContext(r.Context(),`INSERT INTO worker_model_assignments(worker_id,model_profile_id,assigned_by,created_at,updated_at)
 		VALUES(?,?,?,?,?) ON CONFLICT(worker_id) DO UPDATE SET model_profile_id=excluded.model_profile_id,assigned_by=excluded.assigned_by,updated_at=excluded.updated_at`,
 		workerID,input.ModelProfileID,user.ID,now,now)
 	if err!=nil { writeError(w,500,"internal_error","Could not assign model profile.",true);return }
-	_,_=s.bumpControlVersion()
+	if _,err=tx.ExecContext(r.Context(),"UPDATE control_state SET version=version+1 WHERE id=1");err!=nil {
+		writeError(w,500,"internal_error","Could not publish model assignment revision.",true);return
+	}
+	if err=tx.Commit();err!=nil { writeError(w,500,"internal_error","Could not commit model assignment.",true);return }
 	s.recordAudit("user",user.ID,"worker.model_profile_assigned",workerID,map[string]any{"model_profile_id":input.ModelProfileID})
 	revision:=s.modelProfileRevision(input.ModelProfileID)
 	writeJSON(w,200,map[string]any{"ok":true,"worker_id":workerID,"model_profile_id":input.ModelProfileID,"profile_revision":revision})
@@ -324,11 +348,17 @@ func (s *Server) getWorkerModelAssignment(w http.ResponseWriter,r *http.Request)
 
 func (s *Server) removeWorkerModelAssignment(w http.ResponseWriter,r *http.Request) {
 	workerID:=r.PathValue("id")
-	result,err:=s.db.DB.ExecContext(r.Context(),"DELETE FROM worker_model_assignments WHERE worker_id=?",workerID)
+	tx,err:=s.db.DB.BeginTx(r.Context(),nil)
+	if err!=nil { writeError(w,500,"internal_error","Could not begin model assignment removal.",true);return }
+	defer tx.Rollback()
+	result,err:=tx.ExecContext(r.Context(),"DELETE FROM worker_model_assignments WHERE worker_id=?",workerID)
 	if err!=nil { writeError(w,500,"internal_error","Could not remove Worker model assignment.",true);return }
 	changed,_:=result.RowsAffected()
 	if changed!=1 { writeError(w,404,"model_assignment_not_found","Worker model assignment was not found.",false);return }
-	_,_=s.bumpControlVersion()
+	if _,err=tx.ExecContext(r.Context(),"UPDATE control_state SET version=version+1 WHERE id=1");err!=nil {
+		writeError(w,500,"internal_error","Could not publish model assignment removal.",true);return
+	}
+	if err=tx.Commit();err!=nil { writeError(w,500,"internal_error","Could not commit model assignment removal.",true);return }
 	user:=userFromContext(r)
 	s.recordAudit("user",user.ID,"worker.model_profile_unassigned",workerID,nil)
 	writeJSON(w,200,map[string]any{"ok":true,"removed":true})
