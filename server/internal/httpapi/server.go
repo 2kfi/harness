@@ -62,6 +62,20 @@ func New(db *store.Store, cfg config.Config) (*Server, error) {
 	if storedSecrets > 0 && !vault.Available() {
 		return nil, errors.New("secret records exist but HARNESS_SECRET_MASTER_KEY is unavailable; refusing to start without decrypting or overwriting secrets")
 	}
+	if storedSecrets > 0 {
+		var secretID string
+		var version uint64
+		var nonce,ciphertext []byte
+		if err:=db.DB.QueryRow(`SELECT s.id,s.current_version,v.nonce,v.ciphertext
+			FROM secrets s JOIN secret_versions v ON v.secret_id=s.id AND v.version=s.current_version
+			WHERE s.revoked_at='' LIMIT 1`).Scan(&secretID,&version,&nonce,&ciphertext);err==nil {
+			plaintext,err:=vault.Decrypt(secretID,version,nonce,ciphertext)
+			if err!=nil { return nil,fmt.Errorf("HARNESS_SECRET_MASTER_KEY cannot decrypt existing secret records: %w",err) }
+			for i:=range plaintext { plaintext[i]=0 }
+		} else if err!=sql.ErrNoRows {
+			return nil,fmt.Errorf("validate configured secret vault key: %w",err)
+		}
+	}
 	dummy, err := auth.HashPassword("invalid-account-dummy-password")
 	if err != nil {
 		return nil, err
