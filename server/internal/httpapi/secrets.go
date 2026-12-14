@@ -194,6 +194,7 @@ func (s *Server) resolveWorkerSecret(w http.ResponseWriter,r *http.Request) {
 		SecretRefID string `json:"secret_ref_id"`
 		ModelProfileID string `json:"model_profile_id"`
 		Purpose string `json:"purpose"`
+		ValidateOnly bool `json:"validate_only"`
 	}
 	if decodeJSON(r,&input,16*1024)!=nil || !strings.HasPrefix(input.SecretRefID,"sec_") ||
 		len(input.SecretRefID)>128 || requireText(input.ModelProfileID,128,"model_profile_id")!=nil ||
@@ -230,6 +231,10 @@ func (s *Server) resolveWorkerSecret(w http.ResponseWriter,r *http.Request) {
 		FROM secrets s JOIN secret_versions v ON v.secret_id=s.id AND v.version=s.current_version
 		WHERE s.id=?`,input.SecretRefID).Scan(&version,&revoked,&nonce,&ciphertext);err!=nil || revoked!="" {
 		writeError(w,404,"secret_not_found","Secret Reference is unavailable.",false);return
+	}
+	if input.ValidateOnly {
+		writeJSON(w,200,map[string]any{"authorized":true,"version":strconv.FormatUint(version,10)})
+		return
 	}
 	value,err:=s.vault.Decrypt(input.SecretRefID,version,nonce,ciphertext)
 	if err!=nil {
