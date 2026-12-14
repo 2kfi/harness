@@ -489,6 +489,15 @@ func TestCentralModelRegistryAssignsAndTracksWorkerProfile(t *testing.T) {
 	response,payload=requestJSON(t,client,server.URL+"/v1/worker/desired-state",http.MethodGet,map[string]any{},nil,"",credential)
 	if response.StatusCode!=http.StatusOK { t.Fatalf("get Worker desired state: status=%d body=%v",response.StatusCode,payload) }
 	desiredRevision,_:=payload["revision"].(string)
+	// A Worker cannot claim the overall desired revision while omitting the
+	// centrally assigned model profile from its applied-state report.
+	response,payload=requestJSON(t,client,server.URL+"/v1/worker/applied-state",http.MethodPost,map[string]any{
+		"observed_at":time.Now().UTC().Format(time.RFC3339Nano),"applied_revision":desiredRevision,
+		"inventory":map[string]any{"worker_version":"0.3.0","capabilities":[]string{"worker-api-v1"},"mcp_servers":[]any{},"skills":[]any{}},
+	},nil,"",credential)
+	if response.StatusCode!=http.StatusConflict {
+		t.Fatalf("applied-state without model provenance must be rejected: status=%d body=%v",response.StatusCode,payload)
+	}
 	assignment,ok:=payload["model_assignment"].(map[string]any)
 	if !ok { t.Fatalf("model assignment missing from desired state: %v",payload) }
 	if assignment["profile_id"]!=profileID || assignment["profile_revision"]!="1" ||
