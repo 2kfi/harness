@@ -360,3 +360,39 @@ type workerModelAppliedState struct {
 	ProviderDialect string `json:"provider_dialect,omitempty"`
 	ProviderModelID string `json:"provider_model_id,omitempty"`
 }
+
+func (s *Server) validateAppliedModelAssignment(ctx context.Context,workerID string,reported *workerModelAppliedState) error {
+	if reported==nil { return nil }
+	desired,err:=s.loadWorkerModelAssignment(ctx,workerID)
+	if reported.Cleared {
+		if err==sql.ErrNoRows { return nil }
+		if err!=nil { return err }
+		return fmt.Errorf("Worker cannot clear a model profile while a profile remains assigned")
+	}
+	if err==sql.ErrNoRows { return fmt.Errorf("Worker reported a model profile but the Server has no assignment") }
+	if err!=nil { return err }
+	for key,value:=range map[string]string{
+		"profile_id":reported.ProfileID,
+		"profile_revision":reported.ProfileRevision,
+		"provider_dialect":reported.ProviderDialect,
+		"provider_model_id":reported.ProviderModelID,
+	} {
+		if desired[key]!=value { return fmt.Errorf("Worker model assignment report does not match current Server desired state") }
+	}
+	return nil
+}
+
+func (s *Server) persistAppliedModelAssignment(ctx context.Context,workerID string,reported *workerModelAppliedState) error {
+	if reported==nil { return nil }
+	profileID,revision,dialect,modelID:="","","",""
+	if !reported.Cleared {
+		profileID=reported.ProfileID
+		revision=reported.ProfileRevision
+		dialect=reported.ProviderDialect
+		modelID=reported.ProviderModelID
+	}
+	_,err:=s.db.DB.ExecContext(ctx,`UPDATE workers SET
+		applied_model_profile_id=?,applied_model_profile_revision=?,applied_provider_dialect=?,applied_provider_model_id=?
+		WHERE id=?`,profileID,revision,dialect,modelID,workerID)
+	return err
+}
