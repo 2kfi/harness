@@ -1,6 +1,5 @@
 import type { ChatRequest, ChatResponse } from "../types.js";
 import type { ModelProvider, ProviderChatRequest } from "./types.js";
-import { OpenAIChatCompletionsAdapter } from "./adapters.js";
 
 export class OpenAICompatibleProvider implements ModelProvider {
   readonly dialect = "openai_compatible" as const;
@@ -56,10 +55,6 @@ export class OpenAICompatibleProvider implements ModelProvider {
         ...(data.usage.total_tokens !== undefined ? { totalTokens: data.usage.total_tokens } : {}),
       } } : {}),
     };
-  }
-
-  async streamChat(input:ProviderChatRequest,onTextDelta:(delta:string)=>void):Promise<ChatResponse> {
-    return new OpenAIChatCompletionsAdapter(this.model,this.baseUrl,this.apiKey).streamChat(input,onTextDelta);
   }
 
   async embed(texts: string[]): Promise<number[][] | undefined> {
