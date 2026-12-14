@@ -236,7 +236,10 @@ INSERT OR IGNORE INTO schema_migrations(version,applied_at) VALUES(1,datetime('n
 INSERT OR IGNORE INTO config_revisions(version,config_json,created_by,created_at) VALUES(1,'{}','system',datetime('now'));
 `
 	if _, err := db.Exec(schema); err != nil {
-		return fmt.Errorf("apply database migrations: %w", err)
+		return fmt.Errorf("apply initial database schema: %w", err)
+	}
+	if err := applyMigrations(db); err != nil {
+		return err
 	}
 	return nil
 }
