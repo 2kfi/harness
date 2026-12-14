@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"testing"
+	"time"
 )
 
 func TestOpenRestrictsDatabaseAndWALSidecarPermissions(t *testing.T) {
