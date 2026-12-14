@@ -3,6 +3,7 @@ package store
 import (
 	"database/sql"
 	"fmt"
+	"strings"
 )
 
 // migration is an append-only database change. Never edit a migration after it
@@ -68,9 +69,15 @@ func applyMigrations(db *sql.DB) error {
 		if err != nil {
 			return fmt.Errorf("begin migration %d (%s): %w", item.version, item.name, err)
 		}
-		if _, err = tx.Exec(item.sql); err != nil {
-			_ = tx.Rollback()
-			return fmt.Errorf("apply migration %d (%s): %w", item.version, item.name, err)
+		for _, statement := range strings.Split(item.sql, ";") {
+			statement = strings.TrimSpace(statement)
+			if statement == "" {
+				continue
+			}
+			if _, err = tx.Exec(statement); err != nil {
+				_ = tx.Rollback()
+				return fmt.Errorf("apply migration %d (%s): %w", item.version, item.name, err)
+			}
 		}
 		if _, err = tx.Exec("INSERT INTO schema_migrations(version,applied_at) VALUES(?,datetime('now'))", item.version); err != nil {
 			_ = tx.Rollback()
