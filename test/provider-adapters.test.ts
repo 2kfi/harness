@@ -184,7 +184,7 @@ const localAssignment:WorkerModelAssignment={
   base_url:"http://127.0.0.1:11434/v1",
   context_window_tokens:8192,
   output_limit_tokens:512,
-  capabilities:{streaming:false,toolCalling:"native",structuredOutput:true,maxContextTokens:8192,maxOutputTokens:512},
+  capabilities:{streaming:false,tool_calling:"native",structured_output:true,max_context_tokens:8192,max_output_tokens:512},
   timeout_seconds:90,
   retry_limit:1,
   generation_defaults:{temperature:0.1},
