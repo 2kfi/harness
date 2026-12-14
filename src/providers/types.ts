@@ -41,6 +41,8 @@ export interface SecretResolutionScope {
 }
 
 export interface ProviderSecretResolver {
+  /** Validates a grant without returning the secret value. */
+  validate?(secretRefId:string,scope:SecretResolutionScope,signal?:AbortSignal):Promise<void>;
   /** Returns a credential only to the Worker process that is authorized to use it. */
   resolve(secretRefId:string,scope:SecretResolutionScope,signal?:AbortSignal):Promise<string>;
 }
