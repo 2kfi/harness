@@ -33,31 +33,44 @@ func (s *Server) recordNodeObservation(ctx context.Context, workerID string, inv
 			return err
 		}
 	}
+	if err := validateNodeTelemetry(telemetry); err != nil { return err }
 	if telemetry != nil {
 		sample := *telemetry
 		sample.NodeID = domain.ID(nodeID)
 		if sample.SampledAt.IsZero() { sample.SampledAt = time.Now().UTC() }
 		if sample.WorkerHealth == "" { sample.WorkerHealth = "unknown" }
-		if len(sample.WorkerHealth) > 64 || len(sample.GPUs) > 16 || len(sample.LoadAverage) > 16 {
-			return domainError("telemetry fields exceed their bounds")
-		}
-		if sample.CPUUtilization != nil && (*sample.CPUUtilization < 0 || *sample.CPUUtilization > 100 || math.IsNaN(*sample.CPUUtilization) || math.IsInf(*sample.CPUUtilization,0)) {
-			return domainError("cpu_utilization must be between 0 and 100")
-		}
-		for _, value := range sample.LoadAverage {
-			if value < 0 || math.IsNaN(value) || math.IsInf(value,0) || value > 1_000_000 {
-				return domainError("load_average contains an invalid value")
-			}
-		}
-		for _, gpu := range sample.GPUs {
-			if gpu.Utilization != nil && (*gpu.Utilization < 0 || *gpu.Utilization > 100 || math.IsNaN(*gpu.Utilization) || math.IsInf(*gpu.Utilization,0)) {
-				return domainError("GPU utilization must be between 0 and 100")
-			}
-		}
 		payload, err := json.Marshal(sample)
 		if err != nil { return err }
 		if err := s.db.SaveNodeTelemetry(ctx,workerID,sample.SampledAt,time.Now().UTC(),payload); err != nil {
 			return err
+		}
+	}
+	return nil
+}
+
+
+func validateNodeTelemetry(telemetry *domain.NodeTelemetry) error {
+	if telemetry == nil { return nil }
+	if len(telemetry.WorkerHealth) > 64 || len(telemetry.GPUs) > 16 || len(telemetry.LoadAverage) > 16 {
+		return domainError("telemetry fields exceed their bounds")
+	}
+	if telemetry.SampleIntervalMS > 24*60*60*1000 {
+		return domainError("sample_interval_ms exceeds 24 hours")
+	}
+	if telemetry.CPUUtilization != nil && (*telemetry.CPUUtilization < 0 || *telemetry.CPUUtilization > 100 || math.IsNaN(*telemetry.CPUUtilization) || math.IsInf(*telemetry.CPUUtilization,0)) {
+		return domainError("cpu_utilization must be between 0 and 100")
+	}
+	for _, value := range telemetry.LoadAverage {
+		if value < 0 || math.IsNaN(value) || math.IsInf(value,0) || value > 1_000_000 {
+			return domainError("load_average contains an invalid value")
+		}
+	}
+	for _, gpu := range telemetry.GPUs {
+		if gpu.Index < 0 || gpu.Index > 255 {
+			return domainError("GPU index is outside the supported range")
+		}
+		if gpu.Utilization != nil && (*gpu.Utilization < 0 || *gpu.Utilization > 100 || math.IsNaN(*gpu.Utilization) || math.IsInf(*gpu.Utilization,0)) {
+			return domainError("GPU utilization must be between 0 and 100")
 		}
 	}
 	return nil
@@ -102,6 +115,7 @@ func (s *Server) listNodes(w http.ResponseWriter,r *http.Request) {
 	ids:=[]string{}
 	for rows.Next() { var id string; if rows.Scan(&id)==nil { ids=append(ids,id) } }
 	if err:=rows.Err(); err!=nil { writeError(w,500,"internal_error","Could not read Node list.",true); return }
+	if err:=rows.Close(); err!=nil { writeError(w,500,"internal_error","Could not close Node list query.",true); return }
 	nodes:=make([]map[string]any,0,len(ids))
 	for _,id:=range ids {
 		item,err:=s.loadNodeView(r.Context(),id)
