@@ -100,3 +100,19 @@ func TestNodeObservationPersistenceAndSnapshotDeduplication(t *testing.T) {
 	if err := db.DB.QueryRow("SELECT COUNT(*) FROM node_telemetry WHERE worker_id='wrk_1'").Scan(&samples); err != nil { t.Fatal(err) }
 	if samples != 5 { t.Fatalf("telemetry samples stored = %d, want 5", samples) }
 }
+
+func TestModelRegistryMigrationCreatesVersionedTables(t *testing.T) {
+	db, err := Open(filepath.Join(t.TempDir(),"models.sqlite"))
+	if err != nil { t.Fatal(err) }
+	defer db.Close()
+	for _, table := range []string{"provider_connections","model_profiles","worker_model_assignments"} {
+		var name string
+		if err := db.DB.QueryRow("SELECT name FROM sqlite_master WHERE type='table' AND name=?",table).Scan(&name); err != nil || name!=table {
+			t.Fatalf("migration table %q missing: name=%q err=%v",table,name,err)
+		}
+	}
+	var version int
+	if err:=db.DB.QueryRow("SELECT MAX(version) FROM schema_migrations").Scan(&version);err!=nil || version!=3 {
+		t.Fatalf("schema version=%d err=%v, want 3",version,err)
+	}
+}
