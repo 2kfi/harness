@@ -238,8 +238,10 @@ test("OpenAI Responses streaming assembles multiple independent function calls",
     {type:"response.completed",response:{status:"completed"}},
   ];
   await withFetch(async()=>{
+    const newline=String.fromCharCode(10);
     const body=frames.map(frame=>
-      "event: "+String(frame["type"])+"\\ndata: "+JSON.stringify(frame)+"\\n\\n",
+      "event: "+String(frame["type"])+newline+
+      "data: "+JSON.stringify(frame)+newline+newline,
     ).join("");
     return new Response(body,{status:200,headers:{"content-type":"text/event-stream"}});
   },async()=>{
