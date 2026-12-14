@@ -183,6 +183,9 @@ function loadDotEnv(root: string): void {
     const match = line.match(/^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$/);
     if (!match) continue;
     const key = match[1]!;
+    // One-time enrollment credentials must be injected by the service manager,
+    // never loaded from .env inside the agent-readable workspace.
+    if (key === "HARNESS_SERVER_ENROLLMENT_TOKEN") continue;
     if (process.env[key] !== undefined) continue;
     let value = match[2]!.trim();
     if (value.startsWith('"') && value.endsWith('"')) {
