@@ -79,6 +79,10 @@ export async function startWorkerControlPlaneAgent(
   const statePath=identityPath+".state.json";
   const synchronizer=new WorkerControlPlaneSynchronizer(transport,config.paths.workspace,identityPath);
   let identity=synchronizer.loadIdentity();
+  // Remove the one-time enrollment token from the inherited process environment
+  // before the Worker can execute agent-provided child processes.
+  let enrollmentToken=process.env["HARNESS_SERVER_ENROLLMENT_TOKEN"]?.trim() ?? "";
+  delete process.env["HARNESS_SERVER_ENROLLMENT_TOKEN"];
   let state=await readSyncState(statePath);
   let inventory:NodeInventory|undefined;
   let lastInventoryRefresh=0;
@@ -88,11 +92,10 @@ export async function startWorkerControlPlaneAgent(
   const syncOnce=async():Promise<void>=>{
     if(closed) return;
     if(!identity) {
-      const token=process.env["HARNESS_SERVER_ENROLLMENT_TOKEN"]?.trim();
-      if(!token || !settings.displayName.trim()) return;
+      if(!enrollmentToken || !settings.displayName.trim()) return;
       inventory=await collectStaticNodeInventory(config.paths.workspace);
-      identity=await synchronizer.enroll(token,settings.displayName,createWorkerInventory(inventory));
-      delete process.env["HARNESS_SERVER_ENROLLMENT_TOKEN"];
+      identity=await synchronizer.enroll(enrollmentToken,settings.displayName,createWorkerInventory(inventory));
+      enrollmentToken="";
     }
     const now=Date.now();
     if(!inventory || now-lastInventoryRefresh>60*60*1000) {
