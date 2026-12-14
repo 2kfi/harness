@@ -529,9 +529,9 @@ export async function createAssignedModelProvider(
   return {
     model:assignment.provider_model_id,
     provenance,
-    chat:(input)=>adapter.chat(withProfileDefaults(input)),
+    chat:async(input)=>adapter.chat(withProfileDefaults(input)),
     ...(assignment.capabilities.streaming && adapter.streamChat ? {
-      streamChat:(input,onDelta)=>adapter.streamChat!(withProfileDefaults(input),onDelta),
+      streamChat:async(input,onDelta)=>adapter.streamChat!(withProfileDefaults(input),onDelta),
     } : {}),
   };
 }
