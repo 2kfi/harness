@@ -3,6 +3,8 @@ package httpapi
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
+	"strings"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -441,4 +443,110 @@ func TestControlPlaneEnrollmentDesiredStateAndRevocation(t *testing.T) {
 	response, _ = requestJSON(t, client, server.URL+"/v1/worker/heartbeat", http.MethodPost,
 		map[string]any{}, nil, "", credential)
 	if response.StatusCode != http.StatusUnauthorized { t.Fatalf("revoked Worker heartbeat: got %d, want 401", response.StatusCode) }
+}
+
+
+func TestCentralModelRegistryAssignsAndTracksWorkerProfile(t *testing.T) {
+	server, _, admin := newTestServer(t)
+	client := server.Client()
+	adminRequest:=func(path,method string,body any)(*http.Response,map[string]any){
+		return requestJSON(t,client,server.URL+path,method,body,admin.cookie,admin.csrf,"")
+	}
+	response,payload:=adminRequest("/v1/admin/provider-connections",http.MethodPost,map[string]any{
+		"name":"Local Ollama","provider_family":"openai_compatible","dialect":"openai_compatible",
+		"base_url":"http://127.0.0.1:11434/v1",
+	})
+	if response.StatusCode!=http.StatusCreated { t.Fatalf("create local provider: status=%d body=%v",response.StatusCode,payload) }
+	connectionID,_:=payload["id"].(string)
+	if connectionID=="" { t.Fatalf("provider response missing ID: %v",payload) }
+
+	response,payload=adminRequest("/v1/admin/model-profiles",http.MethodPost,map[string]any{
+		"name":"Qwen Local","provider_connection_id":connectionID,"provider_model_id":"qwen3.5",
+		"dialect":"openai_compatible","context_window_tokens":32768,"output_limit_tokens":4096,
+		"tool_calling":"native","structured_output":true,"streaming":true,
+		"timeout_seconds":120,"retry_limit":2,"generation_defaults":map[string]float64{"temperature":0.2},
+	})
+	if response.StatusCode!=http.StatusCreated { t.Fatalf("create model profile: status=%d body=%v",response.StatusCode,payload) }
+	profileID,_:=payload["id"].(string)
+	if profileID=="" || payload["revision"]!="1" { t.Fatalf("invalid model profile response: %v",payload) }
+
+	response,payload=adminRequest("/v1/admin/enrollment-tokens",http.MethodPost,map[string]any{})
+	if response.StatusCode!=http.StatusCreated { t.Fatalf("create Worker enrollment token: status=%d body=%v",response.StatusCode,payload) }
+	enrollmentToken,_:=payload["token"].(string)
+	response,payload=requestJSON(t,client,server.URL+"/v1/workers/enroll",http.MethodPost,map[string]any{
+		"enrollment_token":enrollmentToken,"display_name":"Model Test Worker",
+		"inventory":map[string]any{"worker_version":"0.3.0","capabilities":[]string{"worker-api-v1"},"mcp_servers":[]any{},"skills":[]any{}},
+	},nil,"","")
+	if response.StatusCode!=http.StatusCreated { t.Fatalf("enroll Worker: status=%d body=%v",response.StatusCode,payload) }
+	workerID,_:=payload["worker_id"].(string)
+	credential,_:=payload["credential"].(string)
+	if workerID=="" || credential=="" { t.Fatalf("Worker enrollment incomplete: %v",payload) }
+
+	response,payload=adminRequest("/v1/admin/workers/"+workerID+"/model-assignment",http.MethodPut,map[string]any{"model_profile_id":profileID})
+	if response.StatusCode!=http.StatusOK || payload["model_profile_id"]!=profileID {
+		t.Fatalf("assign model profile: status=%d body=%v",response.StatusCode,payload)
+	}
+	response,payload=requestJSON(t,client,server.URL+"/v1/worker/desired-state",http.MethodGet,map[string]any{},nil,"",credential)
+	if response.StatusCode!=http.StatusOK { t.Fatalf("get Worker desired state: status=%d body=%v",response.StatusCode,payload) }
+	desiredRevision,_:=payload["revision"].(string)
+	assignment,ok:=payload["model_assignment"].(map[string]any)
+	if !ok { t.Fatalf("model assignment missing from desired state: %v",payload) }
+	if assignment["profile_id"]!=profileID || assignment["profile_revision"]!="1" ||
+		assignment["provider_model_id"]!="qwen3.5" || assignment["base_url"]!="http://127.0.0.1:11434/v1" {
+		t.Fatalf("incorrect desired model assignment: %#v",assignment)
+	}
+	if _,exists:=assignment["api_key"];exists { t.Fatalf("raw API credential field found in desired state: %#v",assignment) }
+
+	inventory:=map[string]any{"worker_version":"0.3.0","capabilities":[]string{"worker-api-v1"},"mcp_servers":[]any{},"skills":[]any{}}
+	response,payload=requestJSON(t,client,server.URL+"/v1/worker/applied-state",http.MethodPost,map[string]any{
+		"observed_at":time.Now().UTC().Format(time.RFC3339Nano),"applied_revision":desiredRevision,
+		"inventory":inventory,
+		"model_assignment_applied":map[string]any{
+			"profile_id":profileID,"profile_revision":"1","provider_dialect":"openai_compatible","provider_model_id":"qwen3.5",
+		},
+	},nil,"",credential)
+	if response.StatusCode!=http.StatusOK { t.Fatalf("report applied model profile: status=%d body=%v",response.StatusCode,payload) }
+
+	response,payload=adminRequest("/v1/admin/workers/"+workerID+"/model-assignment",http.MethodGet,map[string]any{})
+	if response.StatusCode!=http.StatusOK { t.Fatalf("get Worker model assignment: status=%d body=%v",response.StatusCode,payload) }
+	applied,ok:=payload["applied"].(map[string]any)
+	if !ok || applied["matches_desired"]!=true || applied["profile_revision"]!="1" {
+		t.Fatalf("Server did not record applied model profile: %#v",payload)
+	}
+
+	response,payload=adminRequest("/v1/admin/model-profiles/"+profileID,http.MethodPut,map[string]any{
+		"name":"Qwen Local","provider_connection_id":connectionID,"provider_model_id":"qwen3.5-updated",
+		"dialect":"openai_compatible","context_window_tokens":32768,"output_limit_tokens":4096,
+		"tool_calling":"native","structured_output":true,"streaming":true,
+		"timeout_seconds":120,"retry_limit":2,"generation_defaults":map[string]float64{"temperature":0.15},
+	})
+	if response.StatusCode!=http.StatusOK || payload["revision"]!="2" {
+		t.Fatalf("update model profile revision: status=%d body=%v",response.StatusCode,payload)
+	}
+	response,payload=requestJSON(t,client,server.URL+"/v1/worker/desired-state?current_revision="+desiredRevision,http.MethodGet,map[string]any{},nil,"",credential)
+	if response.StatusCode!=http.StatusOK { t.Fatalf("poll updated profile: status=%d body=%v",response.StatusCode,payload) }
+	updated,ok:=payload["model_assignment"].(map[string]any)
+	if !ok || updated["profile_revision"]!="2" || updated["provider_model_id"]!="qwen3.5-updated" {
+		t.Fatalf("Worker did not receive the new immutable profile revision: %#v",payload)
+	}
+
+	response,payload=adminRequest("/v1/admin/provider-connections",http.MethodPost,map[string]any{
+		"name":"Remote API","provider_family":"openai","dialect":"openai_chat_completions",
+		"base_url":"https://api.example/v1",
+	})
+	if response.StatusCode!=http.StatusBadRequest {
+		t.Fatalf("remote provider without Secret Reference should fail closed: status=%d body=%v",response.StatusCode,payload)
+	}
+	response,payload=adminRequest("/v1/admin/provider-connections",http.MethodPost,map[string]any{
+		"name":"Remote API Secured","provider_family":"openai","dialect":"openai_chat_completions",
+		"base_url":"https://api.example/v1","secret_ref_id":"secret_ref_opaque",
+	})
+	if response.StatusCode!=http.StatusCreated { t.Fatalf("create reference-backed provider: status=%d body=%v",response.StatusCode,payload) }
+	if strings.Contains(fmt.Sprint(payload),"secret_ref_opaque") || payload["credential_configured"]!=true {
+		t.Fatalf("admin provider response leaked the reference or did not redact it: %v",payload)
+	}
+	response,payload=adminRequest("/v1/admin/provider-connections",http.MethodGet,map[string]any{})
+	if response.StatusCode!=http.StatusOK || strings.Contains(fmt.Sprint(payload),"secret_ref_opaque") {
+		t.Fatalf("provider registry list exposed secret references: status=%d body=%v",response.StatusCode,payload)
+	}
 }
