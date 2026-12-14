@@ -85,9 +85,17 @@ export async function startWorkerService(
   const runtimeFactory:WorkerRuntimeFactory = options.runtimeFactory ?? (async () => {
     let assignment:WorkerModelAssignment|undefined;
     try {
-      const parsed:unknown=JSON.parse(await fs.readFile(getWorkerModelAssignmentPath(),"utf8"));
-      if(parsed && typeof parsed==="object") assignment=parsed as WorkerModelAssignment;
-    } catch { /* No centrally assigned profile: preserve standalone/local configuration. */ }
+      const raw=await fs.readFile(getWorkerModelAssignmentPath(),"utf8");
+      const parsed:unknown=JSON.parse(raw);
+      if(!parsed || typeof parsed!=="object" ||
+         typeof (parsed as Record<string,unknown>)["profile_id"]!=="string" ||
+         typeof (parsed as Record<string,unknown>)["profile_revision"]!=="string") {
+        throw new Error("Stored model assignment is malformed; refusing to use an alternate model.");
+      }
+      assignment=parsed as WorkerModelAssignment;
+    } catch(error) {
+      if((error as NodeJS.ErrnoException).code!=="ENOENT") throw error;
+    }
     if(!assignment) return new (requireAgentRuntime())(config,db,provider,mcp);
     const assignedProvider=await createAssignedModelProvider(assignment,options.secretResolver);
     const modelConfig:HarnessConfig={
