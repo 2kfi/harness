@@ -311,6 +311,17 @@ func (s *Server) getWorkerModelAssignment(w http.ResponseWriter,r *http.Request)
 	// the reference token itself or a secret value.
 	delete(item,"secret_ref_id")
 	item["credential_configured"]=item["credential_configured"]==true
+	var appliedID,appliedRevision,appliedDialect,appliedModel string
+	if err:=s.db.DB.QueryRowContext(r.Context(),`SELECT applied_model_profile_id,applied_model_profile_revision,
+		applied_provider_dialect,applied_provider_model_id FROM workers WHERE id=?`,r.PathValue("id")).
+		Scan(&appliedID,&appliedRevision,&appliedDialect,&appliedModel);err!=nil {
+		writeError(w,500,"internal_error","Could not read applied model profile state.",true);return
+	}
+	item["applied"] = map[string]any{
+		"profile_id":appliedID,"profile_revision":appliedRevision,
+		"provider_dialect":appliedDialect,"provider_model_id":appliedModel,
+		"matches_desired":appliedID==item["profile_id"] && appliedRevision==item["profile_revision"],
+	}
 	writeJSON(w,200,item)
 }
 
