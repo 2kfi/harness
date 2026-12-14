@@ -16,7 +16,6 @@ import (
 	"github.com/2kfi/harness/server/internal/auth"
 	"github.com/2kfi/harness/server/internal/config"
 	"github.com/2kfi/harness/server/internal/store"
-	secretvault "github.com/2kfi/harness/server/internal/secrets"
 )
 
 type testSession struct {
@@ -567,10 +566,8 @@ func TestCentralModelRegistryAssignsAndTracksWorkerProfile(t *testing.T) {
 
 
 func TestSecretVaultScopedResolutionRotationAndRevocation(t *testing.T) {
+	t.Setenv("HARNESS_SECRET_MASTER_KEY","AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
 	server,_,admin:=newTestServer(t)
-	vault,err:=secretvault.NewVault("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
-	if err!=nil { t.Fatal(err) }
-	server.vault=vault
 	client:=server.Client()
 	adminRequest:=func(path,method string,body any)(*http.Response,map[string]any){
 		return requestJSON(t,client,server.URL+path,method,body,admin.cookie,admin.csrf,"")
