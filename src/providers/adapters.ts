@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import type { ChatMessage, ChatResponse, ToolCall, ToolDefinition } from "../types.js";
 import type {
   ModelProvider, ProviderChatRequest, ProviderDialect, ModelRunProvenance,
@@ -60,7 +61,7 @@ function normalizeOpenAIResponse(data:JsonRecord):ChatResponse {
     const fn=(raw["function"] && typeof raw["function"]==="object") ? raw["function"] as JsonRecord : {};
     if(typeof fn["name"]!=="string") return [];
     return [{
-      id:typeof raw["id"]==="string" ? raw["id"] : "call_"+Math.random().toString(36).slice(2),
+      id:typeof raw["id"]==="string" ? raw["id"] : "call_"+randomUUID(),
       type:"function" as const,
       function:{name:fn["name"],arguments:parseToolArguments(fn["arguments"])},
     }];
@@ -469,7 +470,7 @@ export async function createAssignedModelProvider(
       max_tokens:Math.min(input.max_tokens ?? assignment.output_limit_tokens,assignment.output_limit_tokens),
       temperature:input.temperature ?? assignment.generation_defaults?.["temperature"],
     }),
-    ...(adapter.streamChat ? {
+    ...(assignment.capabilities.streaming && adapter.streamChat ? {
       streamChat:(input,onDelta)=>adapter.streamChat!({
         ...input,model:assignment.provider_model_id,
         max_tokens:Math.min(input.max_tokens ?? assignment.output_limit_tokens,assignment.output_limit_tokens),
