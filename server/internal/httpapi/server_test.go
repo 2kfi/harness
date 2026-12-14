@@ -498,6 +498,10 @@ func TestCentralModelRegistryAssignsAndTracksWorkerProfile(t *testing.T) {
 	if response.StatusCode!=http.StatusConflict {
 		t.Fatalf("applied-state without model provenance must be rejected: status=%d body=%v",response.StatusCode,payload)
 	}
+	response,payload=requestJSON(t,client,server.URL+"/v1/worker/desired-state",http.MethodGet,map[string]any{},nil,"",credential)
+	if response.StatusCode!=http.StatusOK {
+		t.Fatalf("re-fetch desired state after rejected report: status=%d body=%v",response.StatusCode,payload)
+	}
 	assignment,ok:=payload["model_assignment"].(map[string]any)
 	if !ok { t.Fatalf("model assignment missing from desired state: %v",payload) }
 	if assignment["profile_id"]!=profileID || assignment["profile_revision"]!="1" ||
