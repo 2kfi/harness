@@ -30,7 +30,11 @@ export class DockerCLIRuntime implements ContainerRuntime {
       const candidate=error as NodeJS.ErrnoException & {stderr?:string;code?:string|number};
       if(candidate.code==="ENOENT") throw new ComputerRuntimeError("CONTAINER_RUNTIME_UNAVAILABLE","Docker CLI is not installed or is not on PATH.");
       if(candidate.code==="ETIMEDOUT") throw new ComputerRuntimeError("CONTAINER_RUNTIME_TIMEOUT","Container runtime operation timed out.");
-      const stderr=String(candidate.stderr ?? "").slice(0,600);
+      const rawStderr=String(candidate.stderr ?? "");
+      if(/no such (container|object)|container .* not found/i.test(rawStderr)) {
+        throw new ComputerRuntimeError("COMPUTER_CONTAINER_NOT_FOUND","Managed Computer container does not exist.");
+      }
+      const stderr=rawStderr.slice(0,600);
       throw new ComputerRuntimeError("CONTAINER_RUNTIME_FAILED",stderr || "Container runtime operation failed.");
     }
   }
@@ -93,6 +97,10 @@ export class DockerCLIRuntime implements ContainerRuntime {
       return {stdout:stdout.slice(0,256*1024),stderr:stderr.slice(0,64*1024),exitCode:numericCode,truncated:stdout.length>256*1024||stderr.length>64*1024};
     }
   }
+}
+
+function isMissingContainer(error:unknown):boolean {
+  return error instanceof ComputerRuntimeError && error.code==="COMPUTER_CONTAINER_NOT_FOUND";
 }
 
 function validateResourceLimits(input:Partial<ComputerRecord["resources"]>|undefined,options:ComputerManagerOptions):ComputerRecord["resources"] {
@@ -265,10 +273,11 @@ export class ManagedComputerManager implements ComputerManager,ComputerCommandEx
 
   async rebuild(id:string):Promise<ComputerRecord> {
     const record=await this.readRecord(id);
-    try { await this.runtime.stop("harness-"+id,5); } catch {
-      // Force removal below determines whether the old container is gone.
+    try { await this.runtime.stop("harness-"+id,5); } catch(error) {
+      if(!isMissingContainer(error)) { /* force removal below remains authoritative */ }
     }
-    await this.runtime.remove("harness-"+id,true);
+    try { await this.runtime.remove("harness-"+id,true); }
+    catch(error) { if(!isMissingContainer(error)) throw error; }
     const newID=await this.createContainer(record);
     await this.runtime.start(newID);
     record.state="running";record.updatedAt=new Date().toISOString();
@@ -278,11 +287,13 @@ export class ManagedComputerManager implements ComputerManager,ComputerCommandEx
 
   async remove(id:string,options:{purgePersistentState?:boolean}={}):Promise<void> {
     const record=await this.readRecord(id);
-    try { await this.runtime.stop("harness-"+id,5); } catch {
-      // Force-remove below is authoritative; if that also fails, preserve the
-      // metadata and persistent home so an operator can recover the Computer.
+    try { await this.runtime.stop("harness-"+id,5); } catch(error) {
+      if(!isMissingContainer(error)) {
+        // Force-remove below may still succeed after a stopped/failed container.
+      }
     }
-    await this.runtime.remove("harness-"+id,true);
+    try { await this.runtime.remove("harness-"+id,true); }
+    catch(error) { if(!isMissingContainer(error)) throw error; }
     if(record.kind==="persistent_agent" && options.purgePersistentState!==true) {
       // Keep the identity/home record recoverable. A later start/rebuild recreates
       // only the container while preserving the separately managed home.
