@@ -221,8 +221,6 @@ func (s *Server) createModelProfile(w http.ResponseWriter,r *http.Request) {
 	writeJSON(w,201,map[string]any{"id":id,"name":input.Name,"revision":"1","provider_model_id":input.ProviderModelID})
 }
 
-func boolInt(value bool) int { if value { return 1 };return 0 }
-
 func (s *Server) listModelProfiles(w http.ResponseWriter,r *http.Request) {
 	rows,err:=s.db.DB.QueryContext(r.Context(),`SELECT m.id,m.name,m.provider_connection_id,p.name,m.provider_model_id,m.dialect,
 		m.context_window_tokens,m.output_limit_tokens,m.tool_calling,m.structured_output,m.streaming,m.timeout_seconds,
