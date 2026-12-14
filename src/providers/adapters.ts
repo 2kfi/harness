@@ -194,7 +194,19 @@ async function readSSE(response:Response,onEvent:(event:string,data:string)=>voi
       if(data.length) onEvent(event,data.join("\n"));
       boundary=buffer.indexOf("\n\n");
     }
-    if(part.done) break;
+    if(part.done) {
+      if(buffer.trim()) {
+        const packet=buffer.replace(/\r/g,"");
+        let event="message";
+        const data:string[]=[];
+        for(const line of packet.split("\n")) {
+          if(line.startsWith("event:")) event=line.slice(6).trim();
+          if(line.startsWith("data:")) data.push(line.slice(5).trimStart());
+        }
+        if(data.length) onEvent(event,data.join("\n"));
+      }
+      break;
+    }
   }
 }
 
@@ -235,8 +247,8 @@ abstract class BaseProvider implements ModelProvider {
         if(attempt===this.retryLimit) break;
       }
       await new Promise<void>((resolve,reject)=>{
-        const timer=setTimeout(resolve,Math.min(2000,250*(2**attempt)));
-        const onAbort=()=>{clearTimeout(timer);reject(signal.reason ?? new Error("Provider request cancelled."));};
+        const timer=setTimeout(()=>{signal.removeEventListener("abort",onAbort);resolve();},Math.min(2000,250*(2**attempt)));
+        const onAbort=()=>{clearTimeout(timer);signal.removeEventListener("abort",onAbort);reject(signal.reason ?? new Error("Provider request cancelled."));};
         signal.addEventListener("abort",onAbort,{once:true});
         timer.unref?.();
       });
@@ -344,7 +356,8 @@ export class OpenAIResponsesAdapter extends BaseProvider {
   protected async stream(input:ProviderChatRequest,onTextDelta:(delta:string)=>void):Promise<ChatResponse> {
     const response=await this.fetchResponse(input,true);
     if(!response.ok) { await response.body?.cancel().catch(()=>undefined);throw new Error("Model stream failed with HTTP "+response.status+"."); }
-    let content="",callId="",callName="",callArgs="",status:string|null=null;
+    let content="",status:string|null=null;
+    const calls=new Map<number,{callId:string;name:string;arguments:string}>();
     let usage:JsonRecord|undefined;
     await readSSE(response,(_event,data)=>{
       let item:JsonRecord;
@@ -353,20 +366,38 @@ export class OpenAIResponsesAdapter extends BaseProvider {
       if(type==="response.output_text.delta" && typeof item["delta"]==="string") { content+=item["delta"];onTextDelta(item["delta"]); }
       if(type==="response.output_item.added" && item["item"]&&typeof item["item"]==="object") {
         const output=item["item"] as JsonRecord;
-        if(output["type"]==="function_call") { callId=String(output["call_id"]??output["id"]??"");callName=String(output["name"]??""); }
+        if(output["type"]==="function_call") {
+          const index=typeof item["output_index"]==="number"?item["output_index"]:calls.size;
+          calls.set(index,{
+            callId:String(output["call_id"]??output["id"]??""),
+            name:String(output["name"]??""),
+            arguments:typeof output["arguments"]==="string"?output["arguments"]:"",
+          });
+        }
       }
-      if(type==="response.function_call_arguments.delta" && typeof item["delta"]==="string") callArgs+=item["delta"];
+      if(type==="response.function_call_arguments.delta" && typeof item["delta"]==="string") {
+        const index=typeof item["output_index"]==="number"?item["output_index"]:0;
+        const call=calls.get(index);
+        if(call) call.arguments+=item["delta"];
+      }
+      if(type==="response.function_call_arguments.done" && typeof item["arguments"]==="string") {
+        const index=typeof item["output_index"]==="number"?item["output_index"]:0;
+        const call=calls.get(index);
+        if(call) call.arguments=item["arguments"];
+      }
       if(type==="response.completed" && item["response"]&&typeof item["response"]==="object") {
         const result=item["response"] as JsonRecord;
         status=typeof result["status"]==="string"?result["status"]:null;
         if(result["usage"]&&typeof result["usage"]==="object") usage=result["usage"] as JsonRecord;
       }
     });
-    const calls:ToolCall[]=callName?[{id:callId||"call_response",type:"function",function:{name:callName,arguments:callArgs||"{}"}}]:[];
+    const toolCalls:ToolCall[]=[...calls.values()].filter(call=>call.name).map(call=>({
+      id:call.callId||"call_response",type:"function",function:{name:call.name,arguments:call.arguments||"{}"},
+    }));
     return parseResponseOutput({
       output:[
         {type:"message",content:[{type:"output_text",text:content}]},
-        ...calls.map(call=>({type:"function_call",call_id:call.id,name:call.function.name,arguments:call.function.arguments})),
+        ...toolCalls.map(call=>({type:"function_call",call_id:call.id,name:call.function.name,arguments:call.function.arguments})),
       ],status,...(usage?{usage}:{}),
     });
   }
@@ -397,7 +428,7 @@ export class AnthropicMessagesAdapter extends BaseProvider {
     if(!response.ok) { await response.body?.cancel().catch(()=>undefined);throw new Error("Model stream failed with HTTP "+response.status+"."); }
     let text="",stopReason:string|null=null;
     const blocks=new Map<number,{id:string;name:string;json:string}>();
-    let usage:JsonRecord|undefined;
+    let usage:JsonRecord={};
     await readSSE(response,(event,data)=>{
       let item:JsonRecord;
       try { item=JSON.parse(data) as JsonRecord; } catch { return; }
@@ -418,10 +449,11 @@ export class AnthropicMessagesAdapter extends BaseProvider {
       if(type==="message_delta" && item["delta"]&&typeof item["delta"]==="object") {
         const delta=item["delta"] as JsonRecord;
         if(typeof delta["stop_reason"]==="string") stopReason=delta["stop_reason"];
+        if(item["usage"]&&typeof item["usage"]==="object") usage={...usage,...item["usage"] as JsonRecord};
       }
       if(type==="message_start" && item["message"]&&typeof item["message"]==="object") {
         const message=item["message"] as JsonRecord;
-        if(message["usage"]&&typeof message["usage"]==="object") usage=message["usage"] as JsonRecord;
+        if(message["usage"]&&typeof message["usage"]==="object") usage={...usage,...message["usage"] as JsonRecord};
       }
     });
     const calls:ToolCall[]=[...blocks.values()].filter(block=>block.name).map(block=>({
@@ -432,7 +464,7 @@ export class AnthropicMessagesAdapter extends BaseProvider {
         type:"tool_use",id:call.id,name:call.function.name,
         input:(()=>{try{return JSON.parse(call.function.arguments);}catch{return {};}})(),
       }))],
-      stop_reason:stopReason,...(usage?{usage}:{}),
+      stop_reason:stopReason,...(Object.keys(usage).length?{usage}:{}),
     });
   }
 }
