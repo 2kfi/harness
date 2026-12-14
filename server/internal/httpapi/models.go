@@ -352,3 +352,11 @@ func (s *Server) loadWorkerModelAssignment(ctx context.Context,workerID string)(
 		"timeout_seconds":timeout,"retry_limit":retries,"generation_defaults":generation,
 	},nil
 }
+
+type workerModelAppliedState struct {
+	Cleared bool `json:"cleared,omitempty"`
+	ProfileID string `json:"profile_id,omitempty"`
+	ProfileRevision string `json:"profile_revision,omitempty"`
+	ProviderDialect string `json:"provider_dialect,omitempty"`
+	ProviderModelID string `json:"provider_model_id,omitempty"`
+}
