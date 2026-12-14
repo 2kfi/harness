@@ -440,6 +440,15 @@ export async function createAssignedModelProvider(
     provider_model_id:assignment.provider_model_id,
   };
   const timeout=Math.max(1000,Math.min(assignment.timeout_seconds*1000,600000));
+  const withProfileDefaults=(input:ProviderChatRequest):ProviderChatRequest=>{
+    const temperature=input.temperature ?? assignment.generation_defaults?.["temperature"];
+    return {
+      ...input,
+      model:assignment.provider_model_id,
+      max_tokens:Math.min(input.max_tokens ?? assignment.output_limit_tokens,assignment.output_limit_tokens),
+      ...(temperature!==undefined?{temperature}:{}),
+    };
+  };
   let adapter:ModelProvider;
   switch(assignment.provider_dialect) {
     case "openai_chat_completions":
@@ -465,17 +474,9 @@ export async function createAssignedModelProvider(
   return {
     model:assignment.provider_model_id,
     provenance,
-    chat:(input)=>adapter.chat({
-      ...input,model:assignment.provider_model_id,
-      max_tokens:Math.min(input.max_tokens ?? assignment.output_limit_tokens,assignment.output_limit_tokens),
-      temperature:input.temperature ?? assignment.generation_defaults?.["temperature"],
-    }),
+    chat:(input)=>adapter.chat(withProfileDefaults(input)),
     ...(assignment.capabilities.streaming && adapter.streamChat ? {
-      streamChat:(input,onDelta)=>adapter.streamChat!({
-        ...input,model:assignment.provider_model_id,
-        max_tokens:Math.min(input.max_tokens ?? assignment.output_limit_tokens,assignment.output_limit_tokens),
-        temperature:input.temperature ?? assignment.generation_defaults?.["temperature"],
-      },onDelta),
+      streamChat:(input,onDelta)=>adapter.streamChat!(withProfileDefaults(input),onDelta),
     } : {}),
   };
 }
