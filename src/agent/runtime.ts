@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { HarnessConfig } from "../config.js";
 import type { HarnessDB } from "../db.js";
 import type { ChatMessage, RuntimeTool } from "../types.js";
-import type { ModelProvider } from "../providers/types.js";
+import type { ModelProvider, ModelRunProvenance } from "../providers/types.js";
 import { EmbeddingsProvider } from "../providers/embeddings.js";
 import { ContextManager } from "../context/manager.js";
 import { loadSkills, selectSkills } from "../skills/loader.js";
@@ -16,6 +16,7 @@ export interface AgentRunResult {
   toolCalls: number;
   promptTokens?: number;
   completionTokens?: number;
+  modelProvenance?: ModelRunProvenance;
 }
 
 export interface AgentRuntimeEvent {
@@ -41,6 +42,10 @@ export class AgentRuntime {
   ) {
     this.embeddings = new EmbeddingsProvider(config);
     this.context = new ContextManager(config, db, this.embeddings);
+  }
+
+  get modelProvenance(): ModelRunProvenance | undefined {
+    return this.provider.provenance;
   }
 
   async run(task: string, sessionId = randomUUID().slice(0, 12), options: AgentRunOptions = {}): Promise<AgentRunResult> {
@@ -87,17 +92,27 @@ export class AgentRuntime {
         temperature: this.config.model.temperature,
         ...(options.signal ? { signal: options.signal } : {}),
       };
+      let streamedText = false;
+      const onTextDelta = (delta:string) => {
+        streamedText = true;
+        options.onEvent?.({type:"message.delta",data:{delta}});
+      };
       let response;
       try {
-        response = await this.provider.chat(request);
+        response = this.provider.streamChat
+          ? await this.provider.streamChat(request,onTextDelta)
+          : await this.provider.chat(request);
       } catch (error) {
         if (this.config.agent.toolMode !== "auto" || !isToolCompatibilityError(error)) throw error;
         process.stderr.write("[harness] Provider rejected native tool definitions; retrying with the JSON action protocol.\n");
-        response = await this.provider.chat({
+        const fallbackRequest = {
           messages: boundedMessages, max_tokens: this.config.model.maxOutputTokens,
           temperature: this.config.model.temperature,
           ...(options.signal ? { signal: options.signal } : {}),
-        });
+        };
+        response = this.provider.streamChat
+          ? await this.provider.streamChat(fallbackRequest,onTextDelta)
+          : await this.provider.chat(fallbackRequest);
       }
       promptTokens = (promptTokens ?? 0) + (response.usage?.promptTokens ?? 0);
       completionTokens = (completionTokens ?? 0) + (response.usage?.completionTokens ?? 0);
@@ -114,7 +129,7 @@ export class AgentRuntime {
       messages.push(assistantMessage);
       if (!calls.length) {
         finalText = textAction?.action === "final" ? textAction.answer : response.content ?? "The model returned an empty response.";
-        options.onEvent?.({ type: "message.delta", data: { delta: finalText } });
+        if (!streamedText) options.onEvent?.({ type: "message.delta", data: { delta: finalText } });
         break;
       }
       if (round === this.config.agent.maxToolRounds) {
@@ -153,6 +168,7 @@ export class AgentRuntime {
       toolCalls: totalToolCalls,
       ...(promptTokens !== undefined ? { promptTokens } : {}),
       ...(completionTokens !== undefined ? { completionTokens } : {}),
+      ...(this.provider.provenance ? {modelProvenance:this.provider.provenance} : {}),
     };
   }
 }
