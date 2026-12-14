@@ -62,7 +62,7 @@ export class EnvironmentProfileService {
   }
 
   get(id:string):EnvironmentProfile {
-    if(!(id in profiles)) throw new Error("Unsupported Environment Profile.");
+    if(!Object.prototype.hasOwnProperty.call(profiles,id)) throw new Error("Unsupported Environment Profile.");
     const profile=profiles[id as EnvironmentProfileID];
     return {
       id:profile.id,version:profile.version,description:profile.description,
