@@ -228,3 +228,64 @@ test("secret-backed assignment fails closed without a scoped resolver and never 
     });
   },async()=>{await provider.chat(request);});
 });
+
+test("OpenAI Responses streaming assembles multiple independent function calls",async()=>{
+  await withFetch(async()=>{
+    return new Response([
+      'event: response.output_item.added\ndata: {"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc_a","call_id":"call_a","name":"lookup"}}',
+      "",
+      'event: response.output_item.added\ndata: {"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","id":"fc_b","call_id":"call_b","name":"read_file"}}',
+      "",
+      'event: response.function_call_arguments.delta\ndata: {"type":"response.function_call_arguments.delta","output_index":0,"delta":"{\\"q\\":\\"one\\"}"}',
+      "",
+      'event: response.function_call_arguments.delta\ndata: {"type":"response.function_call_arguments.delta","output_index":1,"delta":"{\\"path\\":\\"README.md\\"}"}',
+      "",
+      'event: response.completed\ndata: {"type":"response.completed","response":{"status":"completed"}}',
+    ].join("\\n"),{status:200,headers:{"content-type":"text/event-stream"}});
+  },async()=>{
+    const adapter=new OpenAIResponsesAdapter("m","https://provider.example/v1","");
+    const response=await adapter.streamChat(request,()=>undefined);
+    assert.equal(response.toolCalls.length,2);
+    assert.deepEqual(response.toolCalls.map(call=>call.function.name),["lookup","read_file"]);
+    assert.deepEqual(response.toolCalls.map(call=>JSON.parse(call.function.arguments)),[
+      {q:"one"},{path:"README.md"},
+    ]);
+  });
+});
+
+test("provider retries transient responses only up to the profile limit",async()=>{
+  let attempts=0;
+  const provider=await createAssignedModelProvider({...localAssignment,retry_limit:2});
+  await withFetch(async()=>{
+    attempts++;
+    if(attempts<3) return new Response("temporary",{status:503});
+    return new Response(JSON.stringify({choices:[{message:{content:"recovered"},finish_reason:"stop"}]}),{
+      status:200,headers:{"content-type":"application/json"},
+    });
+  },async()=>{
+    const result=await provider.chat(request);
+    assert.equal(result.content,"recovered");
+  });
+  assert.equal(attempts,3);
+
+  attempts=0;
+  const noRetry=await createAssignedModelProvider({...localAssignment,retry_limit:0});
+  await withFetch(async()=>{
+    attempts++;
+    return new Response("unavailable",{status:503});
+  },async()=>{
+    await assert.rejects(()=>noRetry.chat(request),/HTTP 503/);
+  });
+  assert.equal(attempts,1);
+});
+
+test("profiles without native tool calling reject tools rather than pretending support",async()=>{
+  const provider=await createAssignedModelProvider({
+    ...localAssignment,
+    capabilities:{...localAssignment.capabilities,tool_calling:"none"},
+  });
+  await assert.rejects(()=>provider.chat({
+    ...request,
+    tools:[{type:"function",function:{name:"lookup",description:"Search",parameters:{type:"object"}}}],
+  }),/does not support native tool calling/);
+});
