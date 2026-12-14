@@ -39,6 +39,7 @@ export class AgentRuntime {
     private readonly db: HarnessDB,
     private readonly provider: ModelProvider,
     private readonly mcp: MCPClientHub,
+    computerExecutor?: ComputerCommandExecutor
   ) {
     this.embeddings = new EmbeddingsProvider(config);
     this.context = new ContextManager(config, db, this.embeddings);
