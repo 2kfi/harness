@@ -130,9 +130,13 @@ func (s *Server) createSecretGrant(w http.ResponseWriter,r *http.Request) {
 		writeError(w,400,"invalid_secret_grant","Grant scope kind, scope ID, or purpose is invalid.",false);return
 	}
 	if input.Purpose=="*" { writeError(w,400,"invalid_secret_grant","Wildcard secret purposes are not supported.",false);return }
+	expiresAt:=""
 	if input.ExpiresAt!="" {
-		expires,err:=time.Parse(time.RFC3339,input.ExpiresAt)
-		if err!=nil || !expires.After(time.Now()) { writeError(w,400,"invalid_secret_grant","expires_at must be a future RFC3339 timestamp.",false);return }
+		expires,err:=time.Parse(time.RFC3339Nano,input.ExpiresAt)
+		if err!=nil || !expires.After(time.Now()) {
+			writeError(w,400,"invalid_secret_grant","expires_at must be a future RFC3339 timestamp.",false);return
+		}
+		expiresAt=expires.UTC().Format(time.RFC3339Nano)
 	}
 	id:=r.PathValue("id")
 	var revoked string
@@ -157,13 +161,13 @@ func (s *Server) createSecretGrant(w http.ResponseWriter,r *http.Request) {
 	user:=userFromContext(r)
 	now:=time.Now().UTC().Format(time.RFC3339Nano)
 	_,err=s.db.DB.ExecContext(r.Context(),`INSERT INTO secret_grants(id,secret_id,scope_kind,scope_id,purpose,expires_at,created_by,created_at)
-		VALUES(?,?,?,?,?,?,?,?)`,grantID,id,input.ScopeKind,input.ScopeID,input.Purpose,input.ExpiresAt,user.ID,now)
+		VALUES(?,?,?,?,?,?,?,?)`,grantID,id,input.ScopeKind,input.ScopeID,input.Purpose,expiresAt,user.ID,now)
 	if err!=nil { writeError(w,409,"secret_grant_conflict","A matching grant could not be created.",false);return }
 	_,_=s.bumpControlVersion()
 	s.recordAudit("user",user.ID,"secret.grant_created",id,map[string]any{
-		"grant_id":grantID,"scope_kind":input.ScopeKind,"scope_id":input.ScopeID,"purpose":input.Purpose,"expires_at":input.ExpiresAt,
+		"grant_id":grantID,"scope_kind":input.ScopeKind,"scope_id":input.ScopeID,"purpose":input.Purpose,"expires_at":expiresAt,
 	})
-	writeJSON(w,201,map[string]any{"id":grantID,"secret_ref_id":id,"scope_kind":input.ScopeKind,"scope_id":input.ScopeID,"purpose":input.Purpose,"expires_at":input.ExpiresAt})
+	writeJSON(w,201,map[string]any{"id":grantID,"secret_ref_id":id,"scope_kind":input.ScopeKind,"scope_id":input.ScopeID,"purpose":input.Purpose,"expires_at":expiresAt})
 }
 
 func (s *Server) revokeSecretGrant(w http.ResponseWriter,r *http.Request) {
