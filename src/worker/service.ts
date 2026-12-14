@@ -6,13 +6,15 @@ import { isIP } from "node:net";
 import { randomUUID, createHash } from "node:crypto";
 import type { HarnessConfig } from "../config.js";
 import type { HarnessDB } from "../db.js";
-import type { ModelProvider } from "../providers/types.js";
+import type { ModelProvider, ModelRunProvenance, ProviderSecretResolver, WorkerModelAssignment } from "../providers/types.js";
+import { createAssignedModelProvider } from "../providers/adapters.js";
 import type { AgentRunOptions, AgentRunResult, AgentRuntime } from "../agent/runtime.js";
 import type { MCPClientHub } from "../mcp/client.js";
 import { loadSkills } from "../skills/loader.js";
 import { VERSION } from "../version.js";
 import { authenticateRequest, hasScope } from "./auth.js";
 import { startWorkerControlPlaneAgent, type WorkerControlPlaneAgent } from "./control-plane-agent.js";
+import { getWorkerModelAssignmentPath } from "./control-plane.js";
 import { WORKER_API_VERSION, type RunState, type WorkerCapabilities, type WorkerEvent, type WorkerPrincipal, type WorkerRun, type WorkerScope, type WorkerSession } from "./types.js";
 
 const MAX_BODY_BYTES = 1_048_576;
@@ -26,12 +28,14 @@ const MAX_RUN_SUBMISSIONS_PER_MINUTE = 10;
 const RUN_SUBMISSION_WINDOW_MS = 60_000;
 const TERMINAL_STATES = new Set<RunState>(["completed", "failed", "cancelled"]);
 
-type RuntimeRunner = Pick<AgentRuntime, "run">;
-export type WorkerRuntimeFactory = () => RuntimeRunner;
+type RuntimeRunner = Pick<AgentRuntime, "run"> & { modelProvenance?: ModelRunProvenance };
+export type WorkerRuntimeFactory = () => RuntimeRunner | Promise<RuntimeRunner>;
 
 export interface WorkerServiceOptions {
   runtimeFactory?: WorkerRuntimeFactory;
   workerVersion?: string;
+  /** Supplied by PR 4's local Secret Service adapter; absence fails closed for secret-backed profiles. */
+  secretResolver?: ProviderSecretResolver;
 }
 
 export interface WorkerService {
@@ -78,7 +82,30 @@ export async function startWorkerService(
   const runSubmissionTimes = new Map<string, number[]>();
   let shuttingDown = false;
   const startedAt = new Date().toISOString();
-  const runtimeFactory = options.runtimeFactory ?? (() => new (requireAgentRuntime())(config, db, provider, mcp));
+  const runtimeFactory:WorkerRuntimeFactory = options.runtimeFactory ?? (async () => {
+    let assignment:WorkerModelAssignment|undefined;
+    try {
+      const parsed:unknown=JSON.parse(await fs.readFile(getWorkerModelAssignmentPath(),"utf8"));
+      if(parsed && typeof parsed==="object") assignment=parsed as WorkerModelAssignment;
+    } catch { /* No centrally assigned profile: preserve standalone/local configuration. */ }
+    if(!assignment) return new (requireAgentRuntime())(config,db,provider,mcp);
+    const assignedProvider=await createAssignedModelProvider(assignment,options.secretResolver);
+    const modelConfig:HarnessConfig={
+      ...config,
+      model:{
+        ...config.model,
+        name:assignment.provider_model_id,
+        maxOutputTokens:Math.min(config.model.maxOutputTokens,assignment.output_limit_tokens),
+        temperature:assignment.generation_defaults?.["temperature"] ?? config.model.temperature,
+      },
+      context:{
+        ...config.context,
+        maxTokens:Math.min(config.context.maxTokens,assignment.context_window_tokens),
+        reserveOutputTokens:Math.min(config.context.reserveOutputTokens,Math.max(1,assignment.output_limit_tokens)),
+      },
+    };
+    return new (requireAgentRuntime())(modelConfig,db,assignedProvider,mcp);
+  });
 
   const appendEvent = (runId: string, type: string, data: Record<string, unknown>) => {
     db.appendWorkerRunEvent(runId, type, data);
@@ -141,11 +168,11 @@ export async function startWorkerService(
       controller.abort(new Error("Run deadline exceeded."));
     }, timeoutMs);
     try {
-      const runtime = runtimeFactory();
+      const runtime = await runtimeFactory();
       db.transitionWorkerRun(runId, "running", { startedAt: new Date().toISOString() });
       appendEvent(runId, "run.started", {
         run_id: runId, session_id: sessionId, deadline_at: timeoutAt,
-        ...(runtime instanceof AgentRuntime && runtime.modelProvenance ? {
+        ...(runtime.modelProvenance ? {
           model_profile_id:runtime.modelProvenance.model_profile_id,
           model_profile_revision:runtime.modelProvenance.model_profile_revision,
           provider_connection_id:runtime.modelProvenance.provider_connection_id,
