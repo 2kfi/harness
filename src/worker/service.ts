@@ -6,13 +6,15 @@ import { isIP } from "node:net";
 import { randomUUID, createHash } from "node:crypto";
 import type { HarnessConfig } from "../config.js";
 import type { HarnessDB } from "../db.js";
-import type { OpenAICompatibleProvider } from "../providers/openai-compatible.js";
+import type { ModelProvider, ModelRunProvenance, ProviderSecretResolver, WorkerModelAssignment } from "../providers/types.js";
+import { createAssignedModelProvider } from "../providers/adapters.js";
 import type { AgentRunOptions, AgentRunResult, AgentRuntime } from "../agent/runtime.js";
 import type { MCPClientHub } from "../mcp/client.js";
 import { loadSkills } from "../skills/loader.js";
 import { VERSION } from "../version.js";
 import { authenticateRequest, hasScope } from "./auth.js";
 import { startWorkerControlPlaneAgent, type WorkerControlPlaneAgent } from "./control-plane-agent.js";
+import { getWorkerModelAssignmentPath } from "./control-plane.js";
 import { WORKER_API_VERSION, type RunState, type WorkerCapabilities, type WorkerEvent, type WorkerPrincipal, type WorkerRun, type WorkerScope, type WorkerSession } from "./types.js";
 
 const MAX_BODY_BYTES = 1_048_576;
@@ -26,12 +28,14 @@ const MAX_RUN_SUBMISSIONS_PER_MINUTE = 10;
 const RUN_SUBMISSION_WINDOW_MS = 60_000;
 const TERMINAL_STATES = new Set<RunState>(["completed", "failed", "cancelled"]);
 
-type RuntimeRunner = Pick<AgentRuntime, "run">;
-export type WorkerRuntimeFactory = () => RuntimeRunner;
+type RuntimeRunner = Pick<AgentRuntime, "run"> & { modelProvenance?: ModelRunProvenance | undefined };
+export type WorkerRuntimeFactory = (signal?:AbortSignal) => RuntimeRunner | Promise<RuntimeRunner>;
 
 export interface WorkerServiceOptions {
   runtimeFactory?: WorkerRuntimeFactory;
   workerVersion?: string;
+  /** Supplied by PR 4's local Secret Service adapter; absence fails closed for secret-backed profiles. */
+  secretResolver?: ProviderSecretResolver;
 }
 
 export interface WorkerService {
@@ -52,7 +56,7 @@ class ApiFailure extends Error {
 export async function startWorkerService(
   config: HarnessConfig,
   db: HarnessDB,
-  provider: OpenAICompatibleProvider,
+  provider: ModelProvider,
   mcp: MCPClientHub,
   options: WorkerServiceOptions = {},
 ): Promise<WorkerService> {
@@ -78,7 +82,38 @@ export async function startWorkerService(
   const runSubmissionTimes = new Map<string, number[]>();
   let shuttingDown = false;
   const startedAt = new Date().toISOString();
-  const runtimeFactory = options.runtimeFactory ?? (() => new (requireAgentRuntime())(config, db, provider, mcp));
+  const runtimeFactory:WorkerRuntimeFactory = options.runtimeFactory ?? (async (signal) => {
+    let assignment:WorkerModelAssignment|undefined;
+    try {
+      const raw=await fs.readFile(getWorkerModelAssignmentPath(),"utf8");
+      const parsed:unknown=JSON.parse(raw);
+      if(!parsed || typeof parsed!=="object" ||
+         typeof (parsed as Record<string,unknown>)["profile_id"]!=="string" ||
+         typeof (parsed as Record<string,unknown>)["profile_revision"]!=="string") {
+        throw new Error("Stored model assignment is malformed; refusing to use an alternate model.");
+      }
+      assignment=parsed as WorkerModelAssignment;
+    } catch(error) {
+      if((error as NodeJS.ErrnoException).code!=="ENOENT") throw error;
+    }
+    if(!assignment) return new (requireAgentRuntime())(config,db,provider,mcp);
+    const assignedProvider=await createAssignedModelProvider(assignment,options.secretResolver,signal);
+    const modelConfig:HarnessConfig={
+      ...config,
+      model:{
+        ...config.model,
+        name:assignment.provider_model_id,
+        maxOutputTokens:Math.min(config.model.maxOutputTokens,assignment.output_limit_tokens),
+        temperature:assignment.generation_defaults?.["temperature"] ?? config.model.temperature,
+      },
+      context:{
+        ...config.context,
+        maxTokens:Math.min(config.context.maxTokens,assignment.context_window_tokens),
+        reserveOutputTokens:Math.min(config.context.reserveOutputTokens,Math.max(1,assignment.output_limit_tokens)),
+      },
+    };
+    return new (requireAgentRuntime())(modelConfig,db,assignedProvider,mcp);
+  });
 
   const appendEvent = (runId: string, type: string, data: Record<string, unknown>) => {
     db.appendWorkerRunEvent(runId, type, data);
@@ -141,9 +176,18 @@ export async function startWorkerService(
       controller.abort(new Error("Run deadline exceeded."));
     }, timeoutMs);
     try {
+      const runtime = await runtimeFactory(controller.signal);
       db.transitionWorkerRun(runId, "running", { startedAt: new Date().toISOString() });
-      appendEvent(runId, "run.started", { run_id: runId, session_id: sessionId, deadline_at: timeoutAt });
-      const runtime = runtimeFactory();
+      appendEvent(runId, "run.started", {
+        run_id: runId, session_id: sessionId, deadline_at: timeoutAt,
+        ...(runtime.modelProvenance ? {
+          model_profile_id:runtime.modelProvenance.model_profile_id,
+          model_profile_revision:runtime.modelProvenance.model_profile_revision,
+          provider_connection_id:runtime.modelProvenance.provider_connection_id,
+          provider_dialect:runtime.modelProvenance.provider_dialect,
+          provider_model_id:runtime.modelProvenance.provider_model_id,
+        } : {}),
+      });
       const runOptions: AgentRunOptions = {
         signal: controller.signal,
         ...(clientInstructions ? { clientInstructions } : {}),
@@ -157,12 +201,28 @@ export async function startWorkerService(
         tool_calls: result.toolCalls,
         ...(result.promptTokens !== undefined ? { prompt_tokens: result.promptTokens } : {}),
         ...(result.completionTokens !== undefined ? { completion_tokens: result.completionTokens } : {}),
+        ...(result.modelProvenance ? {
+          model_provenance:{
+            model_profile_id:result.modelProvenance.model_profile_id,
+            model_profile_revision:result.modelProvenance.model_profile_revision,
+            provider_connection_id:result.modelProvenance.provider_connection_id,
+            provider_dialect:result.modelProvenance.provider_dialect,
+            provider_model_id:result.modelProvenance.provider_model_id,
+          },
+        } : {}),
       };
       db.transitionWorkerRun(runId, "completed", { finishedAt: new Date().toISOString(), result: resultPayload, error: null });
       appendEvent(runId, "run.completed", {
         run_id: runId, tool_calls: result.toolCalls,
         ...(result.promptTokens !== undefined ? { prompt_tokens: result.promptTokens } : {}),
         ...(result.completionTokens !== undefined ? { completion_tokens: result.completionTokens } : {}),
+        ...(result.modelProvenance ? {
+          model_profile_id:result.modelProvenance.model_profile_id,
+          model_profile_revision:result.modelProvenance.model_profile_revision,
+          provider_connection_id:result.modelProvenance.provider_connection_id,
+          provider_dialect:result.modelProvenance.provider_dialect,
+          provider_model_id:result.modelProvenance.provider_model_id,
+        } : {}),
       });
     } catch (error) {
       const finishedAt = new Date().toISOString();

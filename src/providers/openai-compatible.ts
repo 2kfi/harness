@@ -1,6 +1,8 @@
 import type { ChatRequest, ChatResponse } from "../types.js";
+import type { ModelProvider, ProviderChatRequest } from "./types.js";
 
-export class OpenAICompatibleProvider {
+export class OpenAICompatibleProvider implements ModelProvider {
+  readonly dialect = "openai_compatible" as const;
   constructor(
     private readonly baseUrl: string,
     private readonly apiKey: string,
@@ -9,7 +11,7 @@ export class OpenAICompatibleProvider {
     private readonly defaultMaxTokens = 1024,
   ) {}
 
-  async chat(input: Omit<ChatRequest, "model"> & { model?: string; signal?: AbortSignal }): Promise<ChatResponse> {
+  async chat(input: ProviderChatRequest): Promise<ChatResponse> {
     const endpoint = `${this.baseUrl.replace(/\/$/, "")}/chat/completions`;
     const response = await fetch(endpoint, {
       method: "POST",

@@ -2,7 +2,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import type { HarnessConfig } from "../config.js";
 import type { HarnessDB } from "../db.js";
-import type { OpenAICompatibleProvider } from "../providers/openai-compatible.js";
+import type { ModelProvider } from "../providers/types.js";
 import type { ChatMessage, SearchResult } from "../types.js";
 import { estimateTokens, messageTokens, clipText } from "../utils/tokens.js";
 import { searchKnowledge } from "../knowledge/search.js";
@@ -46,7 +46,7 @@ export class ContextManager {
     private readonly embeddings?: EmbeddingsProvider,
   ) {}
 
-  async compactIfNeeded(sessionId: string, provider: OpenAICompatibleProvider, signal?: AbortSignal): Promise<void> {
+  async compactIfNeeded(sessionId: string, provider: ModelProvider, signal?: AbortSignal): Promise<void> {
     const all = this.db.getMessages(sessionId);
     const lastSummary = this.db.latestSummary(sessionId);
     const pending = all.filter(row => !lastSummary || row.id > lastSummary.through_message_id);

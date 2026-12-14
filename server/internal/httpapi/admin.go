@@ -54,6 +54,7 @@ type workerActualState struct {
 	AppliedRevision *string `json:"applied_revision"`
 	Inventory workerInventory `json:"inventory"`
 	Telemetry *domain.NodeTelemetry `json:"telemetry,omitempty"`
+	ModelAssignmentApplied *workerModelAppliedState `json:"model_assignment_applied,omitempty"`
 	SyncError *workerSyncError `json:"sync_error"`
 }
 
@@ -301,6 +302,10 @@ func (s *Server) desiredState(w http.ResponseWriter, r *http.Request) {
 		if item.kind == "skill" { entry["content"] = content }
 		resources[item.kind] = append(resources[item.kind], entry)
 	}
+	modelAssignment, modelAssignmentErr := s.loadWorkerModelAssignment(r.Context(),workerID)
+	if modelAssignmentErr != nil && modelAssignmentErr != sql.ErrNoRows {
+		writeError(w,500,"internal_error","Could not calculate Worker model assignment.",true);return
+	}
 	knowledge := []map[string]any{}
 	rows, err = s.db.DB.QueryContext(r.Context(), "SELECT namespace,project_id,can_read,can_propose FROM knowledge_access WHERE worker_id=?", workerID)
 	if err == nil {
@@ -318,6 +323,7 @@ func (s *Server) desiredState(w http.ResponseWriter, r *http.Request) {
 		"mcp_assignments": resources["mcp"],
 		"skill_assignments": resources["skill"],
 		"shared_knowledge_assignments": knowledge,
+		"model_assignment": modelAssignment,
 		// Extra metadata is additive to WorkerDesiredState v1 and can be consumed by adapters.
 		"version": currentVersion,
 		"unchanged": false,
@@ -363,12 +369,15 @@ func (s *Server) appliedState(w http.ResponseWriter, r *http.Request) {
 	if appliedVersion > currentVersion {
 		writeError(w, 400, "revision_ahead", "applied_revision cannot be greater than the current Server revision.", false); return
 	}
+	workerID := workerIDFromContext(r)
+	if err:=s.validateAppliedModelAssignment(r.Context(),workerID,input.ModelAssignmentApplied);err!=nil {
+		writeError(w,409,"model_assignment_mismatch","Reported applied model profile does not match current Server desired state.",false);return
+	}
 	if input.SyncError != nil {
 		syncStatus = "failed"
 		syncError = truncate(input.SyncError.Code+": "+input.SyncError.Message, 2048)
 	}
 	capabilities, installed, metadata := encodeWorkerInventory(input.Inventory)
-	workerID := workerIDFromContext(r)
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	result, err := s.db.DB.ExecContext(r.Context(),
 		"UPDATE workers SET last_seen_at=?,applied_version=?,sync_status=?,sync_error=?,capabilities_json=?,installed_json=?,metadata_json=? WHERE id=? AND status='active'",
@@ -376,6 +385,9 @@ func (s *Server) appliedState(w http.ResponseWriter, r *http.Request) {
 	if err != nil { writeError(w,500,"internal_error","Could not store actual Worker state.",true); return }
 	changed,_:=result.RowsAffected()
 	if changed!=1 { writeError(w,401,"worker_revoked","Worker is no longer active.",false); return }
+	if err:=s.persistAppliedModelAssignment(r.Context(),workerID,input.ModelAssignmentApplied);err!=nil {
+		writeError(w,500,"internal_error","Could not store applied model profile provenance.",true);return
+	}
 	if err := s.recordNodeObservation(r.Context(),workerID,input.Inventory.Node,input.Telemetry); err != nil {
 		writeError(w,500,"internal_error","Could not persist Node inventory or telemetry.",true); return
 	}
