@@ -505,20 +505,9 @@ export async function startWorkerService(
         cert: await fs.readFile(workerConfig.tlsCertFile),
         key: await fs.readFile(workerConfig.tlsKeyFile),
       }, httpHandler);
-  await listen(unixServer, socketPath);
-  let boundHttpAddress = (isLoopback ? "http://" : "https://") + host + ":" + workerConfig.httpPort;
-  try {
-    await fs.chmod(socketPath, 0o600);
-    await listen(httpServer, workerConfig.httpPort, host);
-    const address = httpServer.address();
-    if (address && typeof address === "object") boundHttpAddress = (isLoopback ? "http://" : "https://") + host + ":" + address.port;
-  } catch (error) {
-    await closeServer(unixServer);
-    await fs.rm(socketPath, { force: true });
-    throw error;
-  }
 
-  let closed = false;
+  // Consume the one-time enrollment token before either Worker API listener can
+  // accept a run whose child processes would inherit the parent environment.
   let controlPlaneAgent: WorkerControlPlaneAgent | undefined;
   if (config.controlPlane?.enabled) {
     try {
@@ -529,6 +518,21 @@ export async function startWorkerService(
       console.warn("[harness-worker] Control-plane agent could not start; local Worker service remains available.");
     }
   }
+  await listen(unixServer, socketPath);
+  let boundHttpAddress = (isLoopback ? "http://" : "https://") + host + ":" + workerConfig.httpPort;
+  try {
+    await fs.chmod(socketPath, 0o600);
+    await listen(httpServer, workerConfig.httpPort, host);
+    const address = httpServer.address();
+    if (address && typeof address === "object") boundHttpAddress = (isLoopback ? "http://" : "https://") + host + ":" + address.port;
+  } catch (error) {
+    if (controlPlaneAgent) await controlPlaneAgent.close();
+    await closeServer(unixServer);
+    await fs.rm(socketPath, { force: true });
+    throw error;
+  }
+
+  let closed = false;
   return {
     socketPath,
     httpAddress: boundHttpAddress,
