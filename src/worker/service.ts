@@ -141,9 +141,18 @@ export async function startWorkerService(
       controller.abort(new Error("Run deadline exceeded."));
     }, timeoutMs);
     try {
-      db.transitionWorkerRun(runId, "running", { startedAt: new Date().toISOString() });
-      appendEvent(runId, "run.started", { run_id: runId, session_id: sessionId, deadline_at: timeoutAt });
       const runtime = runtimeFactory();
+      db.transitionWorkerRun(runId, "running", { startedAt: new Date().toISOString() });
+      appendEvent(runId, "run.started", {
+        run_id: runId, session_id: sessionId, deadline_at: timeoutAt,
+        ...(runtime instanceof AgentRuntime && runtime.modelProvenance ? {
+          model_profile_id:runtime.modelProvenance.model_profile_id,
+          model_profile_revision:runtime.modelProvenance.model_profile_revision,
+          provider_connection_id:runtime.modelProvenance.provider_connection_id,
+          provider_dialect:runtime.modelProvenance.provider_dialect,
+          provider_model_id:runtime.modelProvenance.provider_model_id,
+        } : {}),
+      });
       const runOptions: AgentRunOptions = {
         signal: controller.signal,
         ...(clientInstructions ? { clientInstructions } : {}),
