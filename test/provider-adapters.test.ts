@@ -241,7 +241,7 @@ test("OpenAI Responses streaming assembles multiple independent function calls",
       'event: response.function_call_arguments.delta\ndata: {"type":"response.function_call_arguments.delta","output_index":1,"delta":"{\\"path\\":\\"README.md\\"}"}',
       "",
       'event: response.completed\ndata: {"type":"response.completed","response":{"status":"completed"}}',
-    ].join("\\n"),{status:200,headers:{"content-type":"text/event-stream"}});
+    ].join("\n"),{status:200,headers:{"content-type":"text/event-stream"}});
   },async()=>{
     const adapter=new OpenAIResponsesAdapter("m","https://provider.example/v1","");
     const response=await adapter.streamChat(request,()=>undefined);
