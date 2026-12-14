@@ -663,9 +663,11 @@ func TestSecretVaultScopedResolutionRotationAndRevocation(t *testing.T) {
 	if response.StatusCode!=http.StatusOK || payload["value"]!="rotated-test-secret" {
 		t.Fatalf("resolve rotated secret: status=%d body=%v",response.StatusCode,payload)
 	}
-	if err:=server.db.DB.QueryRow("SELECT COUNT(*) FROM secret_versions WHERE secret_id=?",secretID).Scan(new(int));err!=nil {
+	var versionCount int
+	if err:=server.db.DB.QueryRow("SELECT COUNT(*) FROM secret_versions WHERE secret_id=?",secretID).Scan(&versionCount);err!=nil {
 		t.Fatalf("read secret version history: %v",err)
 	}
+	if versionCount!=2 { t.Fatalf("secret versions=%d, want original and rotated versions",versionCount) }
 
 	response,payload=adminRequest("/v1/admin/secrets/"+secretID+"/grants/"+grantID,http.MethodDelete,map[string]any{})
 	if response.StatusCode!=http.StatusOK { t.Fatalf("revoke Worker grant: status=%d body=%v",response.StatusCode,payload) }
