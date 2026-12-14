@@ -35,6 +35,15 @@ export interface HarnessConfig {
     displayName: string;
     syncIntervalMs: number;
   };
+  computers: {
+    enabled: boolean;
+    rootDirectory: string;
+    requireRootless: boolean;
+    defaultImage: string;
+    maxCpuCores: number;
+    maxMemoryBytes: number;
+    maxPids: number;
+  };
 }
 
 export interface MCPServerConfig {
@@ -105,6 +114,15 @@ export function defaultConfig(root = getHarnessHome()): HarnessConfig {
       displayName: process.env["HARNESS_SERVER_DISPLAY_NAME"] ?? "",
       syncIntervalMs: number(process.env["HARNESS_CONTROL_PLANE_INTERVAL_MS"], 30000),
     },
+    computers: {
+      enabled: bool(process.env["HARNESS_MANAGED_COMPUTERS_ENABLED"], false),
+      rootDirectory: path.resolve(root,process.env["HARNESS_COMPUTER_ROOT"] ?? "computers"),
+      requireRootless: bool(process.env["HARNESS_COMPUTER_REQUIRE_ROOTLESS"], true),
+      defaultImage: process.env["HARNESS_COMPUTER_DEFAULT_IMAGE"] ?? "python:3.12-slim",
+      maxCpuCores: number(process.env["HARNESS_COMPUTER_MAX_CPU"], 4),
+      maxMemoryBytes: number(process.env["HARNESS_COMPUTER_MAX_MEMORY_BYTES"], 8*1024*1024*1024),
+      maxPids: number(process.env["HARNESS_COMPUTER_MAX_PIDS"], 256),
+    },
   };
 }
 
@@ -144,6 +162,13 @@ export function loadConfig(root = getHarnessHome()): HarnessConfig {
       tlsKeyFile: relativeOrAbsolute(user.worker?.tlsKeyFile, base.worker.tlsKeyFile),
     },
     controlPlane: { ...base.controlPlane, ...user.controlPlane },
+    computers: {
+      ...base.computers,
+      ...user.computers,
+      rootDirectory: user.computers?.rootDirectory
+        ? relativeOrAbsolute(user.computers.rootDirectory,base.computers.rootDirectory)
+        : base.computers.rootDirectory,
+    },
   };
 }
 
