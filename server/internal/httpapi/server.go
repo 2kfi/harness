@@ -21,6 +21,7 @@ import (
 	"github.com/2kfi/harness/server/internal/auth"
 	"github.com/2kfi/harness/server/internal/config"
 	"github.com/2kfi/harness/server/internal/store"
+	secretvault "github.com/2kfi/harness/server/internal/secrets"
 )
 
 const sessionCookie = "harness_server_session"
@@ -28,6 +29,7 @@ const sessionCookie = "harness_server_session"
 type Server struct {
 	db        *store.Store
 	cfg       config.Config
+	vault     *secretvault.Vault
 	mux       *http.ServeMux
 	dummyHash string
 	loginMu   sync.Mutex
@@ -49,12 +51,23 @@ func New(db *store.Store, cfg config.Config) (*Server, error) {
 	if err := createPrivateDir(cfg.KnowledgeDir); err != nil {
 		return nil, err
 	}
+	vault, err := secretvault.NewVault(cfg.SecretMasterKey)
+	if err != nil {
+		return nil, err
+	}
+	var storedSecrets int
+	if err := db.DB.QueryRow("SELECT COUNT(*) FROM secrets").Scan(&storedSecrets); err != nil {
+		return nil, fmt.Errorf("check secret vault state: %w", err)
+	}
+	if storedSecrets > 0 && !vault.Available() {
+		return nil, errors.New("secret records exist but HARNESS_SECRET_MASTER_KEY is unavailable; refusing to start without decrypting or overwriting secrets")
+	}
 	dummy, err := auth.HashPassword("invalid-account-dummy-password")
 	if err != nil {
 		return nil, err
 	}
 	s := &Server{
-		db: db, cfg: cfg, mux: http.NewServeMux(), dummyHash: dummy,
+		db: db, cfg: cfg, vault: vault, mux: http.NewServeMux(), dummyHash: dummy,
 		loginHits: make(map[string][]time.Time),
 	}
 	s.routes()
@@ -81,6 +94,7 @@ func (s *Server) routes() {
 	s.mux.Handle("POST /v1/worker/heartbeat", s.workerAPI(http.HandlerFunc(s.heartbeat)))
 	s.mux.Handle("GET /v1/worker/desired-state", s.workerAPI(http.HandlerFunc(s.desiredState)))
 	s.mux.Handle("POST /v1/worker/applied-state", s.workerAPI(http.HandlerFunc(s.appliedState)))
+	s.mux.Handle("POST /v1/worker/secrets/resolve", s.workerAPI(http.HandlerFunc(s.resolveWorkerSecret)))
 	s.mux.Handle("GET /v1/worker/knowledge", s.workerAPI(http.HandlerFunc(s.workerKnowledgeList)))
 	s.mux.Handle("GET /v1/worker/knowledge/file", s.workerAPI(http.HandlerFunc(s.workerKnowledgeRead)))
 	s.mux.Handle("POST /v1/worker/knowledge/proposals", s.workerAPI(http.HandlerFunc(s.workerKnowledgeProposal)))
@@ -96,6 +110,12 @@ func (s *Server) routes() {
 	admin("GET /v1/admin/provider-connections", s.listProviderConnections)
 	admin("POST /v1/admin/provider-connections", s.createProviderConnection)
 	admin("GET /v1/admin/model-profiles", s.listModelProfiles)
+	admin("GET /v1/admin/secrets", s.listSecrets)
+	admin("POST /v1/admin/secrets", s.createSecret)
+	admin("PUT /v1/admin/secrets/{id}", s.rotateSecret)
+	admin("POST /v1/admin/secrets/{id}/grants", s.createSecretGrant)
+	admin("DELETE /v1/admin/secrets/{id}/grants/{grantID}", s.revokeSecretGrant)
+	admin("POST /v1/admin/secrets/{id}/revoke", s.revokeSecret)
 	admin("POST /v1/admin/model-profiles", s.createModelProfile)
 	admin("PUT /v1/admin/model-profiles/{id}", s.updateModelProfile)
 	admin("GET /v1/admin/workers/{id}/model-assignment", s.getWorkerModelAssignment)
