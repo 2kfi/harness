@@ -91,6 +91,8 @@ func (s *Server) routes() {
 	admin("POST /v1/admin/enrollment-tokens", s.createEnrollmentToken)
 	admin("GET /v1/admin/workers", s.listWorkers)
 	admin("GET /v1/admin/workers/{id}", s.getWorker)
+	admin("GET /v1/admin/nodes", s.listNodes)
+	admin("GET /v1/admin/nodes/{id}", s.getNode)
 	admin("GET /v1/admin/workers/{id}/labels", s.getWorkerLabels)
 	admin("PUT /v1/admin/workers/{id}/labels", s.setWorkerLabels)
 	admin("POST /v1/admin/workers/{id}/projects", s.updateWorkerProject)
