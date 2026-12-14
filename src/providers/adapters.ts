@@ -439,20 +439,42 @@ export async function createAssignedModelProvider(
     provider_model_id:assignment.provider_model_id,
   };
   const timeout=Math.max(1000,Math.min(assignment.timeout_seconds*1000,600000));
+  let adapter:ModelProvider;
   switch(assignment.provider_dialect) {
     case "openai_chat_completions":
-      return new OpenAIChatCompletionsAdapter(assignment.provider_model_id,assignment.base_url,credential,provenance,timeout);
+      adapter=new OpenAIChatCompletionsAdapter(assignment.provider_model_id,assignment.base_url,credential,provenance,timeout);
+      break;
     case "openai_responses":
-      return new OpenAIResponsesAdapter(assignment.provider_model_id,assignment.base_url,credential,provenance,timeout);
+      adapter=new OpenAIResponsesAdapter(assignment.provider_model_id,assignment.base_url,credential,provenance,timeout);
+      break;
     case "anthropic_messages":
-      return new AnthropicMessagesAdapter(assignment.provider_model_id,assignment.base_url,credential,assignment.api_version ?? "2023-06-01",provenance,timeout);
+      adapter=new AnthropicMessagesAdapter(assignment.provider_model_id,assignment.base_url,credential,assignment.api_version ?? "2023-06-01",provenance,timeout);
+      break;
     case "openai_compatible":
-      return new OpenAIChatCompletionsAdapter(assignment.provider_model_id,assignment.base_url,credential,{
+      adapter=new OpenAIChatCompletionsAdapter(assignment.provider_model_id,assignment.base_url,credential,{
         ...provenance,provider_dialect:"openai_compatible",
       },timeout);
+      break;
     default: {
       const exhaustive:never=assignment.provider_dialect;
       throw new Error("Unsupported provider dialect: "+String(exhaustive));
     }
   }
+  // Enforce profile limits at the provider boundary. Runs pin this immutable wrapper.
+  return {
+    model:assignment.provider_model_id,
+    provenance,
+    chat:(input)=>adapter.chat({
+      ...input,model:assignment.provider_model_id,
+      max_tokens:Math.min(input.max_tokens ?? assignment.output_limit_tokens,assignment.output_limit_tokens),
+      temperature:input.temperature ?? assignment.generation_defaults?.["temperature"],
+    }),
+    ...(adapter.streamChat ? {
+      streamChat:(input,onDelta)=>adapter.streamChat!({
+        ...input,model:assignment.provider_model_id,
+        max_tokens:Math.min(input.max_tokens ?? assignment.output_limit_tokens,assignment.output_limit_tokens),
+        temperature:input.temperature ?? assignment.generation_defaults?.["temperature"],
+      },onDelta),
+    } : {}),
+  };
 }
