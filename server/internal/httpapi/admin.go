@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/2kfi/harness/server/internal/auth"
+	"github.com/2kfi/harness/server/internal/domain"
 )
 
 func (s *Server) createEnrollmentToken(w http.ResponseWriter, r *http.Request) {
@@ -40,6 +41,7 @@ type workerInventory struct {
 	Capabilities []string `json:"capabilities"`
 	MCPServers []map[string]any `json:"mcp_servers"`
 	Skills []map[string]any `json:"skills"`
+	Node *domain.NodeInventory `json:"node,omitempty"`
 }
 
 type workerSyncError struct {
@@ -51,6 +53,7 @@ type workerActualState struct {
 	ObservedAt string `json:"observed_at"`
 	AppliedRevision *string `json:"applied_revision"`
 	Inventory workerInventory `json:"inventory"`
+	Telemetry *domain.NodeTelemetry `json:"telemetry,omitempty"`
 	SyncError *workerSyncError `json:"sync_error"`
 }
 
@@ -85,6 +88,8 @@ func (s *Server) enrollWorker(w http.ResponseWriter, r *http.Request) {
 	}
 	id, err := randomID("wrk")
 	if err != nil { writeError(w, 500, "internal_error", "Could not enroll Worker.", true); return }
+	nodeID, err := randomID("node")
+	if err != nil { writeError(w, 500, "internal_error", "Could not enroll Worker.", true); return }
 	credential, err := randomSecret()
 	if err != nil { writeError(w, 500, "internal_error", "Could not enroll Worker.", true); return }
 	capabilities, installed, metadata := encodeWorkerInventory(input.Inventory)
@@ -112,12 +117,32 @@ func (s *Server) enrollWorker(w http.ResponseWriter, r *http.Request) {
 		"INSERT INTO workers(id,name,credential_hash,capabilities_json,installed_json,metadata_json,created_at) VALUES(?,?,?,?,?,?,?)",
 		id, strings.TrimSpace(input.DisplayName), hashSecret(credential), capabilities, installed, metadata, now.Format(time.RFC3339Nano))
 	if err != nil { writeError(w, 409, "worker_name_conflict", "Could not register Worker with that identity.", false); return }
+	_, err = tx.ExecContext(r.Context(), "INSERT INTO nodes(id,worker_id,name,created_at,updated_at) VALUES(?,?,?,?,?)",
+		nodeID,id,strings.TrimSpace(input.DisplayName),now.Format(time.RFC3339Nano),now.Format(time.RFC3339Nano))
+	if err != nil { writeError(w, 500, "internal_error", "Could not create Node inventory record.", true); return }
+	if input.Inventory.Node != nil {
+		inventory := *input.Inventory.Node
+		if inventory.CollectedAt.IsZero() { inventory.CollectedAt = now }
+		payload, marshalErr := json.Marshal(inventory)
+		fingerprintInventory := inventory
+		fingerprintInventory.CollectedAt = time.Time{}
+		fingerprintPayload, fingerprintErr := json.Marshal(fingerprintInventory)
+		if marshalErr != nil || fingerprintErr != nil {
+			writeError(w,400,"invalid_inventory","Node inventory could not be serialized.",false); return
+		}
+		fingerprint := sha256.Sum256(fingerprintPayload)
+		_, err = tx.ExecContext(r.Context(),
+			"INSERT INTO node_inventory_snapshots(worker_id,collected_at,inventory_json,inventory_hash) VALUES(?,?,?,?)",
+			id,inventory.CollectedAt.UTC().Format(time.RFC3339Nano),string(payload),hex.EncodeToString(fingerprint[:]))
+		if err != nil { writeError(w,500,"internal_error","Could not store Node inventory.",true); return }
+	}
 	_, err = tx.ExecContext(r.Context(), "UPDATE control_state SET version=version+1 WHERE id=1")
 	if err != nil { writeError(w, 500, "internal_error", "Could not enroll Worker.", true); return }
 	if err := tx.Commit(); err != nil { writeError(w, 500, "internal_error", "Could not enroll Worker.", true); return }
 	s.recordAudit("worker", id, "worker.enrolled", id, map[string]any{"name": strings.TrimSpace(input.DisplayName), "worker_version": input.Inventory.WorkerVersion})
 	writeJSON(w, 201, map[string]any{
 		"worker_id": id,
+		"node_id": nodeID,
 		"credential": credential,
 		"credential_expires_at": nil,
 	})
@@ -169,6 +194,9 @@ func (s *Server) heartbeat(w http.ResponseWriter, r *http.Request) {
 	if err != nil { writeError(w, 500, "internal_error", "Could not record heartbeat.", true); return }
 	changed, _ := result.RowsAffected()
 	if changed != 1 { writeError(w, 401, "worker_revoked", "Worker is no longer active.", false); return }
+	if err := s.recordNodeObservation(r.Context(),workerID,input.Inventory.Node,input.Telemetry); err != nil {
+		writeError(w,500,"internal_error","Could not persist Node inventory or telemetry.",true); return
+	}
 	var version int64
 	_ = s.db.DB.QueryRowContext(r.Context(), "SELECT version FROM control_state WHERE id=1").Scan(&version)
 	writeJSON(w, 200, map[string]any{"ok": true, "server_revision": strconv.FormatInt(version, 10), "received_at": time.Now().UTC()})
@@ -322,6 +350,9 @@ func (s *Server) appliedState(w http.ResponseWriter, r *http.Request) {
 	if err != nil { writeError(w,500,"internal_error","Could not store actual Worker state.",true); return }
 	changed,_:=result.RowsAffected()
 	if changed!=1 { writeError(w,401,"worker_revoked","Worker is no longer active.",false); return }
+	if err := s.recordNodeObservation(r.Context(),workerID,input.Inventory.Node,input.Telemetry); err != nil {
+		writeError(w,500,"internal_error","Could not persist Node inventory or telemetry.",true); return
+	}
 	s.recordAudit("worker",workerID,"worker.applied_state_reported",workerID,map[string]any{"applied_revision":input.AppliedRevision,"sync_status":syncStatus})
 	writeJSON(w,200,map[string]any{"ok":true,"revision":strconv.FormatInt(currentVersion,10)})
 }
