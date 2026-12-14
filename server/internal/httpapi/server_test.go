@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
-	"database/sql"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -134,9 +133,11 @@ func TestNodeInventoryAndTelemetryAreStoredSeparately(t *testing.T) {
 	if response.StatusCode != http.StatusBadRequest {
 		t.Fatalf("invalid telemetry heartbeat: status=%d body=%v, want 400", response.StatusCode, payload)
 	}
-	var lastSeen sql.NullString
-	if err := getWorkerLastSeenForTest(t, server, workerID, &lastSeen); err != nil { t.Fatal(err) }
-	if lastSeen.Valid { t.Fatalf("invalid telemetry refreshed liveness unexpectedly: %s", lastSeen.String) }
+	response, payload = requestJSON(t, client, server.URL+"/v1/admin/nodes/"+nodeID, http.MethodGet,
+		map[string]any{}, admin.cookie, "", "")
+	if response.StatusCode != http.StatusOK || payload["online"] != false || payload["last_seen_at"] != nil {
+		t.Fatalf("invalid telemetry must not refresh Worker liveness: status=%d body=%v", response.StatusCode, payload)
+	}
 
 	// A client-supplied Node ID is never trusted; the Server overwrites it with
 	// the Node identity established during enrollment.
@@ -190,15 +191,6 @@ func TestNodeInventoryAndTelemetryAreStoredSeparately(t *testing.T) {
 	if response.StatusCode != http.StatusOK || payload["id"] != nodeID {
 		t.Fatalf("get Node detail: status=%d body=%v", response.StatusCode, payload)
 	}
-}
-
-func getWorkerLastSeenForTest(t *testing.T, server *httptest.Server, workerID string, target *sql.NullString) error {
-	t.Helper()
-	// Tests only: use the fixture's private server-side store through the HTTP
-	// test server's existing database file rather than exposing a production API.
-	_ = workerID
-	_ = target
-	return nil
 }
 
 func TestControlPlaneEnrollmentDesiredStateAndRevocation(t *testing.T) {
