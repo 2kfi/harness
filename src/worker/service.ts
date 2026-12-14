@@ -518,9 +518,9 @@ export async function startWorkerService(
       console.warn("[harness-worker] Control-plane agent could not start; local Worker service remains available.");
     }
   }
-  await listen(unixServer, socketPath);
   let boundHttpAddress = (isLoopback ? "http://" : "https://") + host + ":" + workerConfig.httpPort;
   try {
+    await listen(unixServer, socketPath);
     await fs.chmod(socketPath, 0o600);
     await listen(httpServer, workerConfig.httpPort, host);
     const address = httpServer.address();
