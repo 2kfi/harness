@@ -12,6 +12,7 @@ import type { MCPClientHub } from "../mcp/client.js";
 import { loadSkills } from "../skills/loader.js";
 import { VERSION } from "../version.js";
 import { authenticateRequest, hasScope } from "./auth.js";
+import { startWorkerControlPlaneAgent, type WorkerControlPlaneAgent } from "./control-plane-agent.js";
 import { WORKER_API_VERSION, type RunState, type WorkerCapabilities, type WorkerEvent, type WorkerPrincipal, type WorkerRun, type WorkerScope, type WorkerSession } from "./types.js";
 
 const MAX_BODY_BYTES = 1_048_576;
@@ -518,6 +519,16 @@ export async function startWorkerService(
   }
 
   let closed = false;
+  let controlPlaneAgent: WorkerControlPlaneAgent | undefined;
+  if (config.controlPlane?.enabled) {
+    try {
+      controlPlaneAgent = await startWorkerControlPlaneAgent(config,()=>activeRuns.size);
+    } catch {
+      // A fleet-control-plane outage or optional probe failure must not stop
+      // the local Worker from serving its existing API.
+      console.warn("[harness-worker] Control-plane agent could not start; local Worker service remains available.");
+    }
+  }
   return {
     socketPath,
     httpAddress: boundHttpAddress,
@@ -525,6 +536,7 @@ export async function startWorkerService(
       if (closed) return;
       closed = true;
       shuttingDown = true;
+      if (controlPlaneAgent) await controlPlaneAgent.close();
       for (const controller of activeRuns.values()) controller.abort(new Error("Worker is shutting down."));
       // Let abort-aware model/shell work settle before the CLI closes SQLite and MCP.
       await Promise.allSettled([...activeRunTasks]);
