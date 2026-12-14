@@ -68,7 +68,7 @@ export class HttpWorkerControlPlaneTransport implements WorkerControlPlaneTransp
   }):Promise<T> {
     const headers:Record<string,string>={accept:"application/json"};
     if(options.body!==undefined) headers["content-type"]="application/json";
-    if(options.identity) headers.authorization="Bearer "+options.identity.credential;
+    if(options.identity) headers["authorization"]="Bearer "+options.identity.credential;
     let response:Response;
     try {
       response=await this.fetcher(url,{
