@@ -3,7 +3,7 @@ import { stdin, stdout } from "node:process";
 import { randomUUID } from "node:crypto";
 import type { HarnessConfig } from "./config.js";
 import type { HarnessDB } from "./db.js";
-import type { OpenAICompatibleProvider } from "./providers/openai-compatible.js";
+import type { ModelProvider } from "./providers/types.js";
 import type { ChatMessage } from "./types.js";
 import { AgentRuntime } from "./agent/runtime.js";
 import { MCPClientHub } from "./mcp/client.js";
@@ -36,7 +36,7 @@ const HELP = [
 export async function startTUI(
   config: HarnessConfig,
   db: HarnessDB,
-  provider: OpenAICompatibleProvider,
+  provider: ModelProvider,
   mcp: MCPClientHub,
   options: { sessionId?: string } = {},
 ): Promise<void> {
