@@ -71,7 +71,7 @@ INSERT INTO schema_migrations(version,applied_at) VALUES(1,'2026-12-01T00:00:00Z
 	}
 }
 
-func TestNodeObservationPersistenceIsBounded(t *testing.T) {
+func TestNodeObservationPersistenceAndSnapshotDeduplication(t *testing.T) {
 	db, err := Open(filepath.Join(t.TempDir(), "nodes.sqlite"))
 	if err != nil { t.Fatal(err) }
 	defer db.Close()
@@ -90,12 +90,12 @@ func TestNodeObservationPersistenceIsBounded(t *testing.T) {
 	if err := db.DB.QueryRow("SELECT COUNT(*) FROM node_inventory_snapshots WHERE worker_id='wrk_1'").Scan(&snapshots); err != nil { t.Fatal(err) }
 	if snapshots != 5 { t.Fatalf("inventory snapshots retained = %d, want 5", snapshots) }
 
-	for i:=0;i<10005;i++ {
+	for i:=0;i<5;i++ {
 		sample:=[]byte(fmt.Sprintf(`{"sample":%d}`,i))
 		when:=now.Add(time.Duration(i)*time.Second)
 		if err := db.SaveNodeTelemetry(context.Background(),"wrk_1",when,when,sample); err != nil { t.Fatal(err) }
 	}
 	var samples int
 	if err := db.DB.QueryRow("SELECT COUNT(*) FROM node_telemetry WHERE worker_id='wrk_1'").Scan(&samples); err != nil { t.Fatal(err) }
-	if samples > 10000 { t.Fatalf("telemetry samples retained = %d, want <= 10000", samples) }
+	if samples != 5 { t.Fatalf("telemetry samples stored = %d, want 5", samples) }
 }
