@@ -16,6 +16,7 @@ import (
 	"github.com/2kfi/harness/server/internal/auth"
 	"github.com/2kfi/harness/server/internal/config"
 	"github.com/2kfi/harness/server/internal/store"
+	secretvault "github.com/2kfi/harness/server/internal/secrets"
 )
 
 type testSession struct {
@@ -561,5 +562,113 @@ func TestCentralModelRegistryAssignsAndTracksWorkerProfile(t *testing.T) {
 	response,payload=adminRequest("/v1/admin/provider-connections",http.MethodGet,map[string]any{})
 	if response.StatusCode!=http.StatusOK || strings.Contains(fmt.Sprint(payload),"sec_test_opaque") {
 		t.Fatalf("provider registry list exposed secret references: status=%d body=%v",response.StatusCode,payload)
+	}
+}
+
+
+func TestSecretVaultScopedResolutionRotationAndRevocation(t *testing.T) {
+	server,_,admin:=newTestServer(t)
+	vault,err:=secretvault.NewVault("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
+	if err!=nil { t.Fatal(err) }
+	server.vault=vault
+	client:=server.Client()
+	adminRequest:=func(path,method string,body any)(*http.Response,map[string]any){
+		return requestJSON(t,client,server.URL+path,method,body,admin.cookie,admin.csrf,"")
+	}
+
+	response,payload:=adminRequest("/v1/admin/secrets",http.MethodPost,map[string]any{
+		"name":"Provider credential","description":"test-only","value":"never-return-this-secret",
+	})
+	if response.StatusCode!=http.StatusCreated { t.Fatalf("create Secret Reference: status=%d body=%v",response.StatusCode,payload) }
+	secretID,_:=payload["id"].(string)
+	if !strings.HasPrefix(secretID,"sec_") || strings.Contains(fmt.Sprint(payload),"never-return-this-secret") {
+		t.Fatalf("secret response leaked value or had invalid ID: %v",payload)
+	}
+
+	response,payload=adminRequest("/v1/admin/provider-connections",http.MethodPost,map[string]any{
+		"name":"Remote API","provider_family":"openai","dialect":"openai_chat_completions",
+		"base_url":"https://api.example/v1","secret_ref_id":secretID,
+	})
+	if response.StatusCode!=http.StatusCreated { t.Fatalf("create secret-backed provider connection: status=%d body=%v",response.StatusCode,payload) }
+	connectionID,_:=payload["id"].(string)
+	response,payload=adminRequest("/v1/admin/model-profiles",http.MethodPost,map[string]any{
+		"name":"Secured Model","provider_connection_id":connectionID,"provider_model_id":"gpt-test",
+		"dialect":"openai_chat_completions","context_window_tokens":16384,"output_limit_tokens":2048,
+		"tool_calling":"native","streaming":true,"timeout_seconds":60,"retry_limit":1,
+		"generation_defaults":map[string]float64{"temperature":0.1},
+	})
+	if response.StatusCode!=http.StatusCreated { t.Fatalf("create model profile: status=%d body=%v",response.StatusCode,payload) }
+	profileID,_:=payload["id"].(string)
+
+	response,payload=adminRequest("/v1/admin/enrollment-tokens",http.MethodPost,map[string]any{})
+	if response.StatusCode!=http.StatusCreated { t.Fatalf("create enrollment token: status=%d body=%v",response.StatusCode,payload) }
+	enrollmentToken,_:=payload["token"].(string)
+	response,payload=requestJSON(t,client,server.URL+"/v1/workers/enroll",http.MethodPost,map[string]any{
+		"enrollment_token":enrollmentToken,"display_name":"Secret Test Worker",
+		"inventory":map[string]any{"worker_version":"0.3.0","capabilities":[]string{"worker-api-v1"},"mcp_servers":[]any{},"skills":[]any{}},
+	},nil,"","")
+	if response.StatusCode!=http.StatusCreated { t.Fatalf("enroll Worker: status=%d body=%v",response.StatusCode,payload) }
+	workerID,_:=payload["worker_id"].(string)
+	credential,_:=payload["credential"].(string)
+
+	response,payload=adminRequest("/v1/admin/workers/"+workerID+"/model-assignment",http.MethodPut,map[string]any{"model_profile_id":profileID})
+	if response.StatusCode!=http.StatusOK { t.Fatalf("assign model: status=%d body=%v",response.StatusCode,payload) }
+
+	resolve:=func()(*http.Response,map[string]any) {
+		return requestJSON(t,client,server.URL+"/v1/worker/secrets/resolve",http.MethodPost,map[string]any{
+			"secret_ref_id":secretID,"model_profile_id":profileID,"purpose":"model_provider",
+		},nil,"",credential)
+	}
+	response,payload=resolve()
+	if response.StatusCode!=http.StatusForbidden || payload["error"]==nil {
+		t.Fatalf("global eligibility must not deliver a secret without Worker grant: status=%d body=%v",response.StatusCode,payload)
+	}
+
+	response,payload=adminRequest("/v1/admin/secrets/"+secretID+"/grants",http.MethodPost,map[string]any{
+		"scope_kind":"global","scope_id":"","purpose":"model_provider",
+	})
+	if response.StatusCode!=http.StatusCreated { t.Fatalf("create global eligibility grant: status=%d body=%v",response.StatusCode,payload) }
+	response,payload=resolve()
+	if response.StatusCode!=http.StatusForbidden {
+		t.Fatalf("global grant must not authorize automatic injection: status=%d body=%v",response.StatusCode,payload)
+	}
+
+	response,payload=adminRequest("/v1/admin/secrets/"+secretID+"/grants",http.MethodPost,map[string]any{
+		"scope_kind":"worker","scope_id":workerID,"purpose":"model_provider",
+	})
+	if response.StatusCode!=http.StatusCreated { t.Fatalf("create Worker grant: status=%d body=%v",response.StatusCode,payload) }
+	grantID,_:=payload["id"].(string)
+	response,payload=resolve()
+	if response.StatusCode!=http.StatusOK || payload["value"]!="never-return-this-secret" {
+		t.Fatalf("resolve authorized provider secret: status=%d body=%v",response.StatusCode,payload)
+	}
+
+	response,payload=adminRequest("/v1/admin/secrets",http.MethodGet,map[string]any{})
+	if response.StatusCode!=http.StatusOK || strings.Contains(fmt.Sprint(payload),"never-return-this-secret") {
+		t.Fatalf("secret list exposed a value: status=%d body=%v",response.StatusCode,payload)
+	}
+
+	response,payload=adminRequest("/v1/admin/secrets/"+secretID,http.MethodPut,map[string]any{"value":"rotated-test-secret"})
+	if response.StatusCode!=http.StatusOK { t.Fatalf("rotate secret: status=%d body=%v",response.StatusCode,payload) }
+	response,payload=resolve()
+	if response.StatusCode!=http.StatusOK || payload["value"]!="rotated-test-secret" {
+		t.Fatalf("resolve rotated secret: status=%d body=%v",response.StatusCode,payload)
+	}
+	if err:=server.db.DB.QueryRow("SELECT COUNT(*) FROM secret_versions WHERE secret_id=?",secretID).Scan(new(int));err!=nil {
+		t.Fatalf("read secret version history: %v",err)
+	}
+
+	response,payload=adminRequest("/v1/admin/secrets/"+secretID+"/grants/"+grantID,http.MethodDelete,map[string]any{})
+	if response.StatusCode!=http.StatusOK { t.Fatalf("revoke Worker grant: status=%d body=%v",response.StatusCode,payload) }
+	response,payload=resolve()
+	if response.StatusCode!=http.StatusForbidden {
+		t.Fatalf("revoked grant still resolved a secret: status=%d body=%v",response.StatusCode,payload)
+	}
+
+	response,payload=adminRequest("/v1/admin/secrets/"+secretID+"/revoke",http.MethodPost,map[string]any{})
+	if response.StatusCode!=http.StatusOK { t.Fatalf("revoke Secret Reference: status=%d body=%v",response.StatusCode,payload) }
+	response,payload=adminRequest("/v1/admin/secrets",http.MethodGet,map[string]any{})
+	if strings.Contains(fmt.Sprint(payload),"rotated-test-secret") {
+		t.Fatalf("secret value leaked from audit/list response: %v",payload)
 	}
 }
