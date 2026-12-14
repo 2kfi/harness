@@ -201,12 +201,28 @@ export async function startWorkerService(
         tool_calls: result.toolCalls,
         ...(result.promptTokens !== undefined ? { prompt_tokens: result.promptTokens } : {}),
         ...(result.completionTokens !== undefined ? { completion_tokens: result.completionTokens } : {}),
+        ...(result.modelProvenance ? {
+          model_provenance:{
+            model_profile_id:result.modelProvenance.model_profile_id,
+            model_profile_revision:result.modelProvenance.model_profile_revision,
+            provider_connection_id:result.modelProvenance.provider_connection_id,
+            provider_dialect:result.modelProvenance.provider_dialect,
+            provider_model_id:result.modelProvenance.provider_model_id,
+          },
+        } : {}),
       };
       db.transitionWorkerRun(runId, "completed", { finishedAt: new Date().toISOString(), result: resultPayload, error: null });
       appendEvent(runId, "run.completed", {
         run_id: runId, tool_calls: result.toolCalls,
         ...(result.promptTokens !== undefined ? { prompt_tokens: result.promptTokens } : {}),
         ...(result.completionTokens !== undefined ? { completion_tokens: result.completionTokens } : {}),
+        ...(result.modelProvenance ? {
+          model_profile_id:result.modelProvenance.model_profile_id,
+          model_profile_revision:result.modelProvenance.model_profile_revision,
+          provider_connection_id:result.modelProvenance.provider_connection_id,
+          provider_dialect:result.modelProvenance.provider_dialect,
+          provider_model_id:result.modelProvenance.provider_model_id,
+        } : {}),
       });
     } catch (error) {
       const finishedAt = new Date().toISOString();
