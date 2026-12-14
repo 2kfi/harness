@@ -112,7 +112,7 @@ func TestModelRegistryMigrationCreatesVersionedTables(t *testing.T) {
 		}
 	}
 	var version int
-	if err:=db.DB.QueryRow("SELECT MAX(version) FROM schema_migrations").Scan(&version);err!=nil || version!=3 {
+	if err:=db.DB.QueryRow("SELECT MAX(version) FROM schema_migrations").Scan(&version);err!=nil || version != 4 {
 		t.Fatalf("schema version=%d err=%v, want 3",version,err)
 	}
 }
