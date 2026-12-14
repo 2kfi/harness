@@ -230,18 +230,18 @@ test("secret-backed assignment fails closed without a scoped resolver and never 
 });
 
 test("OpenAI Responses streaming assembles multiple independent function calls",async()=>{
+  const frames:Record<string,unknown>[]=[
+    {type:"response.output_item.added",output_index:0,item:{type:"function_call",id:"fc_a",call_id:"call_a",name:"lookup"}},
+    {type:"response.output_item.added",output_index:1,item:{type:"function_call",id:"fc_b",call_id:"call_b",name:"read_file"}},
+    {type:"response.function_call_arguments.delta",output_index:0,delta:'{"q":"one"}'},
+    {type:"response.function_call_arguments.delta",output_index:1,delta:'{"path":"README.md"}'},
+    {type:"response.completed",response:{status:"completed"}},
+  ];
   await withFetch(async()=>{
-    return new Response([
-      'event: response.output_item.added\ndata: {"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc_a","call_id":"call_a","name":"lookup"}}',
-      "",
-      'event: response.output_item.added\ndata: {"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","id":"fc_b","call_id":"call_b","name":"read_file"}}',
-      "",
-      'event: response.function_call_arguments.delta\ndata: {"type":"response.function_call_arguments.delta","output_index":0,"delta":"{\\"q\\":\\"one\\"}"}',
-      "",
-      'event: response.function_call_arguments.delta\ndata: {"type":"response.function_call_arguments.delta","output_index":1,"delta":"{\\"path\\":\\"README.md\\"}"}',
-      "",
-      'event: response.completed\ndata: {"type":"response.completed","response":{"status":"completed"}}',
-    ].join("\n"),{status:200,headers:{"content-type":"text/event-stream"}});
+    const body=frames.map(frame=>
+      "event: "+String(frame["type"])+"\\ndata: "+JSON.stringify(frame)+"\\n\\n",
+    ).join("");
+    return new Response(body,{status:200,headers:{"content-type":"text/event-stream"}});
   },async()=>{
     const adapter=new OpenAIResponsesAdapter("m","https://provider.example/v1","");
     const response=await adapter.streamChat(request,()=>undefined);
