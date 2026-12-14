@@ -14,7 +14,11 @@ import {
 import { HttpWorkerControlPlaneTransport } from "./control-plane-http.js";
 import type { WorkerModelAssignment } from "../providers/types.js";
 
-interface LocalSyncState { applied_revision: string | null }
+interface LocalSyncState {
+  applied_revision: string | null;
+  model_profile_id?: string | null;
+  model_profile_revision?: string | null;
+}
 
 export interface WorkerControlPlaneAgent {
   close(): Promise<void>;
@@ -73,7 +77,12 @@ async function readSyncState(file:string):Promise<LocalSyncState> {
   try {
     const parsed:unknown=JSON.parse(await fs.readFile(file,"utf8"));
     if(parsed && typeof parsed==="object" && typeof (parsed as Record<string,unknown>)["applied_revision"]==="string") {
-      return {applied_revision:(parsed as Record<string,string>)["applied_revision"]!};
+      const record=parsed as Record<string,unknown>;
+      return {
+        applied_revision:record["applied_revision"] as string,
+        ...(record["model_profile_id"]===null || typeof record["model_profile_id"]==="string" ? {model_profile_id:record["model_profile_id"] as string|null} : {}),
+        ...(typeof record["model_profile_revision"]==="string" ? {model_profile_revision:record["model_profile_revision"]} : {}),
+      };
     }
   } catch { /* First enrollment or a missing/corrupt state file starts unsynced. */ }
   return {applied_revision:null};
@@ -146,7 +155,21 @@ export async function startWorkerControlPlaneAgent(
       telemetry,
     };
     await transport.heartbeat(identity,actual);
-    const desired=await transport.getDesiredState(identity,state.applied_revision);
+    let currentRevision=state.applied_revision;
+    try {
+      const raw=JSON.parse(await fs.readFile(modelAssignmentPath,"utf8")) as Record<string,unknown>;
+      if(!state.model_profile_id ||
+         raw["profile_id"]!==state.model_profile_id ||
+         raw["profile_revision"]!==state.model_profile_revision) currentRevision=null;
+    } catch(error) {
+      const code=(error as NodeJS.ErrnoException).code;
+      if(code==="ENOENT") {
+        if(state.model_profile_id) currentRevision=null;
+      } else {
+        throw new Error("Stored model assignment could not be verified; refusing to claim the desired revision is applied.");
+      }
+    }
+    const desired=await transport.getDesiredState(identity,currentRevision);
     const validation=supportsDesiredState(desired,identity.worker_id);
     // Telemetry was already persisted with the heartbeat; do not write the same
     // sample a second time when reporting the applied revision.
@@ -165,11 +188,16 @@ export async function startWorkerControlPlaneAgent(
             provider_dialect:desired.model_assignment.provider_dialect,
             provider_model_id:desired.model_assignment.provider_model_id,
           };
+          state={
+            applied_revision:desired.revision,
+            model_profile_id:desired.model_assignment.profile_id,
+            model_profile_revision:desired.model_assignment.profile_revision,
+          };
         } else {
           await fs.rm(modelAssignmentPath,{force:true});
           report.model_assignment_applied={cleared:true};
+          state={applied_revision:desired.revision,model_profile_id:null,model_profile_revision:null};
         }
-        state={applied_revision:desired.revision};
         await writeSyncState(statePath,state);
       }
       report.applied_revision=state.applied_revision;
