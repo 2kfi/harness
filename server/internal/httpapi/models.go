@@ -84,12 +84,9 @@ func (s *Server) createProviderConnection(w http.ResponseWriter,r *http.Request)
 		writeError(w,400,"invalid_provider_url",err.Error(),false)
 		return
 	}
-	local:=baseURL.Scheme=="http"
-	if local && input.SecretRefID!="" {
-		// Local endpoints may use a secret, but the Worker still resolves it
-		// through the scoped Secret Service when PR 4 is available.
-		local=true
-	}
+	host:=strings.ToLower(baseURL.Hostname())
+	ip:=net.ParseIP(host)
+	local:=host=="localhost" || strings.HasSuffix(host,".localhost") || ip!=nil&&ip.IsLoopback()
 	if !local && input.SecretRefID=="" {
 		writeError(w,400,"provider_secret_required","Remote provider connections must reference a Secret Service entry; plaintext credentials are not accepted.",false)
 		return
