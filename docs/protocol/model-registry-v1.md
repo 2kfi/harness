@@ -36,7 +36,7 @@ Profiles are distinct from provider connections and contain:
 - Context/output token limits.
 - Native tool-call capability, structured-output capability, and streaming capability.
 - Request timeout, bounded retry count, and generation defaults.
-- A monotonically increasing profile revision, serialized as a decimal string.
+- A monotonically increasing profile revision, serialized as a decimal string. The initial provider-neutral runtime accepts the `temperature` default (0–2); unsupported provider-specific generation keys are rejected instead of being stored but ignored.
 
 The Server validates token bounds, enum values, generation defaults, endpoint/dialect compatibility, and retry/timeout ranges. Updating an existing profile increments its revision. A model change increments the Server control revision in the same database transaction, so Workers polling with the old revision receive the new desired assignment.
 
