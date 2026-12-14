@@ -159,6 +159,7 @@ export async function collectStaticNodeInventory(workspaceDirectory: string, per
   ]);
   const release=parseOSRelease(osRelease);
   const cpu=parseCPUInfo(cpuInfo);
+  const cpuModel=cpu.model || cpuList[0]?.model;
   const memory=parseMemInfo(memInfo);
   const runtimes: NonNullable<NodeInventory["runtimes"]> = [
     {name:"node",version:process.version,available:true},
@@ -179,7 +180,7 @@ export async function collectStaticNodeInventory(workspaceDirectory: string, per
       ...(os.release() ? {kernel:os.release().slice(0,128)} : {}),
     },
     cpu:{
-      ...(cpu.model || cpuList[0]?.model ? {model:(cpu.model || cpuList[0]?.model).slice(0,256)} : {}),
+      ...(cpuModel ? {model:cpuModel.slice(0,256)} : {}),
       architecture,logical_cores:cpuList.length,
       ...(cpu.physicalCores ? {physical_cores:cpu.physicalCores} : {}),
       ...(cpu.features.length ? {features:cpu.features} : {}),
