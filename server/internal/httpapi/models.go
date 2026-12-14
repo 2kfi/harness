@@ -53,7 +53,7 @@ func validateProviderURL(raw string) (*url.URL,error) {
 }
 
 func validSecretReference(value string) bool {
-	return value=="" || len(value)<=128 && strings.TrimSpace(value)==value && !strings.ContainsAny(value,"\r\n\t ")
+	return value=="" || strings.HasPrefix(value,"sec_") && len(value)<=128 && len(value)>4 && !strings.ContainsAny(value,"\r\n\t ")
 }
 
 func (s *Server) createProviderConnection(w http.ResponseWriter,r *http.Request) {
@@ -335,7 +335,7 @@ func (s *Server) removeWorkerModelAssignment(w http.ResponseWriter,r *http.Reque
 }
 
 func (s *Server) loadWorkerModelAssignment(ctx context.Context,workerID string)(map[string]any,error) {
-	var profileID,profileName,connectionID,family,dialect,modelID,baseURL,apiVersion,secretRef,toolCalling,defaults string
+	var profileID,profileName,connectionID,family,providerDialect,modelDialect,modelID,baseURL,apiVersion,secretRef,toolCalling,defaults string
 	var contextTokens,outputTokens,timeout,retries,revision int64
 	var streaming,structured int
 	err:=s.db.DB.QueryRowContext(ctx,`SELECT m.id,m.name,p.id,p.provider_family,p.dialect,p.base_url,p.api_version,p.secret_ref_id,
@@ -343,14 +343,14 @@ func (s *Server) loadWorkerModelAssignment(ctx context.Context,workerID string)(
 		m.streaming,m.timeout_seconds,m.retry_limit,m.generation_defaults_json,m.revision
 		FROM worker_model_assignments a JOIN model_profiles m ON m.id=a.model_profile_id
 		JOIN provider_connections p ON p.id=m.provider_connection_id WHERE a.worker_id=?`,workerID).
-		Scan(&profileID,&profileName,&connectionID,&family,&dialect,&baseURL,&apiVersion,&secretRef,&modelID,&dialect,
+		Scan(&profileID,&profileName,&connectionID,&family,&providerDialect,&baseURL,&apiVersion,&secretRef,&modelID,&modelDialect,
 			&contextTokens,&outputTokens,&toolCalling,&structured,&streaming,&timeout,&retries,&defaults,&revision)
 	if err!=nil { return nil,err }
 	generation:=decodeObject(defaults)
 	return map[string]any{
 		"worker_id":workerID,"profile_id":profileID,"profile_revision":strconv.FormatInt(revision,10),
 		"profile_name":profileName,"provider_connection_id":connectionID,"provider_family":family,
-		"provider_dialect":dialect,"provider_model_id":modelID,"base_url":baseURL,
+		"provider_dialect":modelDialect,"provider_model_id":modelID,"base_url":baseURL,
 		"api_version":apiVersion,"secret_ref_id":secretRef,
 		"credential_configured":secretRef!="","context_window_tokens":contextTokens,"output_limit_tokens":outputTokens,
 		"capabilities":map[string]any{
