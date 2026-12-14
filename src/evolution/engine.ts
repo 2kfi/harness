@@ -3,14 +3,14 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import type { HarnessConfig } from "../config.js";
 import type { HarnessDB } from "../db.js";
-import type { OpenAICompatibleProvider } from "../providers/openai-compatible.js";
+import type { ModelProvider } from "../providers/types.js";
 import type { ChatMessage } from "../types.js";
 import { ensureDir } from "../utils/fs.js";
 
 interface CandidatePatch { instructions: string; hypothesis: string; probeCriteria: string[] }
 
 export class HarnessEvolution {
-  constructor(private readonly config: HarnessConfig, private readonly db: HarnessDB, private readonly provider: OpenAICompatibleProvider) {}
+  constructor(private readonly config: HarnessConfig, private readonly db: HarnessDB, private readonly provider: ModelProvider) {}
 
   async propose(task: string): Promise<string> {
     const recentEvents = this.db.raw.prepare("SELECT tool_name,output_excerpt FROM tool_events ORDER BY id DESC LIMIT 12")
