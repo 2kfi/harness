@@ -86,6 +86,12 @@ func (s *Server) enrollWorker(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 400, "invalid_enrollment", "A valid one-time enrollment token, display name, and inventory are required.", false)
 		return
 	}
+	if input.Inventory.Node != nil {
+		if err := validateNodeInventory(*input.Inventory.Node); err != nil {
+			writeError(w,400,"invalid_inventory","Node inventory contains unsupported or out-of-range values.",false)
+			return
+		}
+	}
 	id, err := randomID("wrk")
 	if err != nil { writeError(w, 500, "internal_error", "Could not enroll Worker.", true); return }
 	nodeID, err := randomID("node")
@@ -158,6 +164,16 @@ func (s *Server) heartbeat(w http.ResponseWriter, r *http.Request) {
 	var input workerActualState
 	if err := decodeJSON(r, &input, 512*1024); err != nil || input.Inventory.WorkerVersion == "" {
 		writeError(w, 400, "invalid_request", "Heartbeat requires a valid Worker inventory.", false)
+		return
+	}
+	if input.Inventory.Node != nil {
+		if err := validateNodeInventory(*input.Inventory.Node); err != nil {
+			writeError(w,400,"invalid_inventory","Node inventory contains unsupported or out-of-range values.",false)
+			return
+		}
+	}
+	if err := validateNodeTelemetry(input.Telemetry); err != nil {
+		writeError(w,400,"invalid_telemetry","Node telemetry contains unsupported or out-of-range values.",false)
 		return
 	}
 	capabilities, installed, metadata := encodeWorkerInventory(input.Inventory)
@@ -319,6 +335,16 @@ func (s *Server) appliedState(w http.ResponseWriter, r *http.Request) {
 	var input workerActualState
 	if err := decodeJSON(r, &input, 512*1024); err != nil || input.Inventory.WorkerVersion == "" {
 		writeError(w, 400, "invalid_request", "Invalid Worker actual-state report.", false); return
+	}
+	if input.Inventory.Node != nil {
+		if err := validateNodeInventory(*input.Inventory.Node); err != nil {
+			writeError(w,400,"invalid_inventory","Node inventory contains unsupported or out-of-range values.",false)
+			return
+		}
+	}
+	if err := validateNodeTelemetry(input.Telemetry); err != nil {
+		writeError(w,400,"invalid_telemetry","Node telemetry contains unsupported or out-of-range values.",false)
+		return
 	}
 	var appliedVersion int64
 	syncStatus, syncError := "unknown", ""
