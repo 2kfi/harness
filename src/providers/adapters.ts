@@ -206,6 +206,7 @@ abstract class BaseProvider implements ModelProvider {
     protected readonly apiKey:string,
     readonly provenance?:ModelRunProvenance,
     protected readonly timeoutMs=180000,
+  protected readonly retryLimit=2,
   ) {}
 
   protected abstract requestBody(input:ProviderChatRequest,stream:boolean):JsonRecord;
@@ -214,12 +215,37 @@ abstract class BaseProvider implements ModelProvider {
   protected abstract normalize(data:JsonRecord):ChatResponse;
   protected abstract stream(input:ProviderChatRequest,onTextDelta:(delta:string)=>void):Promise<ChatResponse>;
 
+  protected async fetchResponse(input:ProviderChatRequest,stream:boolean):Promise<Response> {
+    const signal=abortSignal(input,this.timeoutMs);
+    let lastError:unknown;
+    for(let attempt=0;attempt<=this.retryLimit;attempt++) {
+      if(signal.aborted) throw signal.reason ?? new Error("Model provider request was cancelled.");
+      try {
+        const response=await fetch(this.endpoint(),{
+          method:"POST",headers:this.headers(),
+          body:JSON.stringify(this.requestBody(input,stream)),
+          signal,redirect:"error",
+        });
+        if(response.ok || (response.status<500 && response.status!==429) || attempt===this.retryLimit) return response;
+        await response.body?.cancel().catch(()=>undefined);
+        lastError=new Error("Transient provider HTTP status "+response.status+".");
+      } catch(error) {
+        if(signal.aborted) throw signal.reason ?? error;
+        lastError=error;
+        if(attempt===this.retryLimit) break;
+      }
+      await new Promise<void>((resolve,reject)=>{
+        const timer=setTimeout(resolve,Math.min(2000,250*(2**attempt)));
+        const onAbort=()=>{clearTimeout(timer);reject(signal.reason ?? new Error("Provider request cancelled."));};
+        signal.addEventListener("abort",onAbort,{once:true});
+        timer.unref?.();
+      });
+    }
+    throw new Error("Model provider request failed after bounded retries: "+(lastError instanceof Error?lastError.message:"network error"));
+  }
+
   async chat(input:ProviderChatRequest):Promise<ChatResponse> {
-    const response=await fetch(this.endpoint(),{
-      method:"POST",headers:this.headers(),
-      body:JSON.stringify(this.requestBody(input,false)),
-      signal:abortSignal(input,this.timeoutMs),redirect:"error",
-    });
+    const response=await this.fetchResponse(input,false);
     if(!response.ok) {
       await response.body?.cancel().catch(()=>undefined);
       throw new Error("Model provider request failed with HTTP "+response.status+".");
@@ -235,8 +261,8 @@ abstract class BaseProvider implements ModelProvider {
 }
 
 export class OpenAIChatCompletionsAdapter extends BaseProvider {
-  constructor(model:string,baseUrl:string,apiKey:string,provenance?:ModelRunProvenance,timeoutMs=180000) {
-    super(model,"openai_chat_completions",baseUrl,apiKey,provenance,timeoutMs);
+  constructor(model:string,baseUrl:string,apiKey:string,provenance?:ModelRunProvenance,timeoutMs=180000,retryLimit=2) {
+    super(model,"openai_chat_completions",baseUrl,apiKey,provenance,timeoutMs,retryLimit);
   }
   protected endpoint():string { return this.baseUrl.replace(/\/$/,"")+"/chat/completions"; }
   protected headers():Record<string,string> {
@@ -253,10 +279,7 @@ export class OpenAIChatCompletionsAdapter extends BaseProvider {
   }
   protected normalize(data:JsonRecord):ChatResponse { return normalizeOpenAIResponse(data); }
   protected async stream(input:ProviderChatRequest,onTextDelta:(delta:string)=>void):Promise<ChatResponse> {
-    const response=await fetch(this.endpoint(),{
-      method:"POST",headers:this.headers(),body:JSON.stringify(this.requestBody(input,true)),
-      signal:abortSignal(input,this.timeoutMs),redirect:"error",
-    });
+    const response=await this.fetchResponse(input,true);
     if(!response.ok) { await response.body?.cancel().catch(()=>undefined);throw new Error("Model stream failed with HTTP "+response.status+"."); }
     let content="",finishReason:string|null=null;
     const calls=new Map<number,{id:string;name:string;arguments:string}>();
@@ -292,8 +315,8 @@ export class OpenAIChatCompletionsAdapter extends BaseProvider {
 }
 
 export class OpenAIResponsesAdapter extends BaseProvider {
-  constructor(model:string,baseUrl:string,apiKey:string,provenance?:ModelRunProvenance,timeoutMs=180000) {
-    super(model,"openai_responses",baseUrl,apiKey,provenance,timeoutMs);
+  constructor(model:string,baseUrl:string,apiKey:string,provenance?:ModelRunProvenance,timeoutMs=180000,retryLimit=2) {
+    super(model,"openai_responses",baseUrl,apiKey,provenance,timeoutMs,retryLimit);
   }
   protected endpoint():string { return this.baseUrl.replace(/\/$/,"")+"/responses"; }
   protected headers():Record<string,string> { return {"content-type":"application/json",...(this.apiKey?{authorization:"Bearer "+this.apiKey}:{})}; }
@@ -319,10 +342,7 @@ export class OpenAIResponsesAdapter extends BaseProvider {
   }
   protected normalize(data:JsonRecord):ChatResponse { return parseResponseOutput(data); }
   protected async stream(input:ProviderChatRequest,onTextDelta:(delta:string)=>void):Promise<ChatResponse> {
-    const response=await fetch(this.endpoint(),{
-      method:"POST",headers:this.headers(),body:JSON.stringify(this.requestBody(input,true)),
-      signal:abortSignal(input,this.timeoutMs),redirect:"error",
-    });
+    const response=await this.fetchResponse(input,true);
     if(!response.ok) { await response.body?.cancel().catch(()=>undefined);throw new Error("Model stream failed with HTTP "+response.status+"."); }
     let content="",callId="",callName="",callArgs="",status:string|null=null;
     let usage:JsonRecord|undefined;
@@ -353,8 +373,8 @@ export class OpenAIResponsesAdapter extends BaseProvider {
 }
 
 export class AnthropicMessagesAdapter extends BaseProvider {
-  constructor(model:string,baseUrl:string,apiKey:string,private readonly apiVersion="2023-06-01",provenance?:ModelRunProvenance,timeoutMs=180000) {
-    super(model,"anthropic_messages",baseUrl,apiKey,provenance,timeoutMs);
+  constructor(model:string,baseUrl:string,apiKey:string,private readonly apiVersion="2023-06-01",provenance?:ModelRunProvenance,timeoutMs=180000,retryLimit=2) {
+    super(model,"anthropic_messages",baseUrl,apiKey,provenance,timeoutMs,retryLimit);
   }
   protected endpoint():string { return this.baseUrl.replace(/\/$/,"")+"/messages"; }
   protected headers():Record<string,string> {
@@ -373,10 +393,7 @@ export class AnthropicMessagesAdapter extends BaseProvider {
   }
   protected normalize(data:JsonRecord):ChatResponse { return normalizeAnthropicResponse(data); }
   protected async stream(input:ProviderChatRequest,onTextDelta:(delta:string)=>void):Promise<ChatResponse> {
-    const response=await fetch(this.endpoint(),{
-      method:"POST",headers:this.headers(),body:JSON.stringify(this.requestBody(input,true)),
-      signal:abortSignal(input,this.timeoutMs),redirect:"error",
-    });
+    const response=await this.fetchResponse(input,true);
     if(!response.ok) { await response.body?.cancel().catch(()=>undefined);throw new Error("Model stream failed with HTTP "+response.status+"."); }
     let text="",stopReason:string|null=null;
     const blocks=new Map<number,{id:string;name:string;json:string}>();
@@ -441,6 +458,9 @@ export async function createAssignedModelProvider(
   };
   const timeout=Math.max(1000,Math.min(assignment.timeout_seconds*1000,600000));
   const withProfileDefaults=(input:ProviderChatRequest):ProviderChatRequest=>{
+    if(assignment.capabilities.tool_calling==="none" && input.tools?.length) {
+      throw new Error("Assigned model profile does not support native tool calling.");
+    }
     const temperature=input.temperature ?? assignment.generation_defaults?.["temperature"];
     return {
       ...input,
@@ -452,18 +472,18 @@ export async function createAssignedModelProvider(
   let adapter:ModelProvider;
   switch(assignment.provider_dialect) {
     case "openai_chat_completions":
-      adapter=new OpenAIChatCompletionsAdapter(assignment.provider_model_id,assignment.base_url,credential,provenance,timeout);
+      adapter=new OpenAIChatCompletionsAdapter(assignment.provider_model_id,assignment.base_url,credential,provenance,timeout,assignment.retry_limit);
       break;
     case "openai_responses":
-      adapter=new OpenAIResponsesAdapter(assignment.provider_model_id,assignment.base_url,credential,provenance,timeout);
+      adapter=new OpenAIResponsesAdapter(assignment.provider_model_id,assignment.base_url,credential,provenance,timeout,assignment.retry_limit);
       break;
     case "anthropic_messages":
-      adapter=new AnthropicMessagesAdapter(assignment.provider_model_id,assignment.base_url,credential,assignment.api_version ?? "2023-06-01",provenance,timeout);
+      adapter=new AnthropicMessagesAdapter(assignment.provider_model_id,assignment.base_url,credential,assignment.api_version ?? "2023-06-01",provenance,timeout,assignment.retry_limit);
       break;
     case "openai_compatible":
       adapter=new OpenAIChatCompletionsAdapter(assignment.provider_model_id,assignment.base_url,credential,{
         ...provenance,provider_dialect:"openai_compatible",
-      },timeout);
+      },timeout,assignment.retry_limit);
       break;
     default: {
       const exhaustive:never=assignment.provider_dialect;
