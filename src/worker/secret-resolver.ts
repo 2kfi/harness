@@ -22,7 +22,19 @@ export class HttpProviderSecretResolver implements ProviderSecretResolver {
     this.endpoint=new URL("v1/worker/secrets/resolve",base.toString().replace(/\/$/,"")+"/");
   }
 
+  async validate(secretRefId:string,scope:SecretResolutionScope,signal?:AbortSignal):Promise<void> {
+    const payload=await this.request(secretRefId,scope,signal,true);
+    if(payload["authorized"]!==true) throw new SecretResolutionError("SECRET_GRANT_VALIDATION_FAILED",403,"Secret Service did not authorize this workload.");
+  }
+
   async resolve(secretRefId:string,scope:SecretResolutionScope,signal?:AbortSignal):Promise<string> {
+    const payload=await this.request(secretRefId,scope,signal,false);
+    const value=payload["value"];
+    if(typeof value!=="string" || !value) throw new SecretResolutionError("INVALID_SECRET_RESPONSE",502,"Secret Service returned an empty credential.");
+    return value;
+  }
+
+  private async request(secretRefId:string,scope:SecretResolutionScope,signal:AbortSignal|undefined,validateOnly:boolean):Promise<Record<string,unknown>> {
     if(!/^sec_[A-Za-z0-9_-]{4,120}$/.test(secretRefId)) {
       throw new SecretResolutionError("INVALID_SECRET_REFERENCE",400,"Secret Reference ID is invalid.");
     }
@@ -60,6 +72,7 @@ export class HttpProviderSecretResolver implements ProviderSecretResolver {
           secret_ref_id:secretRefId,
           model_profile_id:scope.modelProfileId,
           purpose:scope.purpose,
+          validate_only:validateOnly,
         }),
         signal:combined,
         redirect:"error",
@@ -78,11 +91,9 @@ export class HttpProviderSecretResolver implements ProviderSecretResolver {
         "Secret Service denied credential resolution.",
       );
     }
-    if(!payload || typeof payload!=="object" || typeof (payload as Record<string,unknown>)["value"]!=="string") {
+    if(!payload || typeof payload!=="object") {
       throw new SecretResolutionError("INVALID_SECRET_RESPONSE",502,"Secret Service returned an invalid response.");
     }
-    const value=(payload as Record<string,unknown>)["value"] as string;
-    if(!value) throw new SecretResolutionError("EMPTY_SECRET_RESPONSE",502,"Secret Service returned an empty credential.");
-    return value;
+    return payload as Record<string,unknown>;
   }
 }
