@@ -203,7 +203,9 @@ async function cpuUtilization(sampleMs: number): Promise<number | undefined> {
   for (let i=0;i<Math.min(before.length,after.length);i++) {
     const first=before[i]!,last=after[i]!;
     const deltaIdle=last.idle-first.idle;
-    const deltaTotal=Object.keys(last).reduce((sum,key)=>sum+((last as Record<string,number>)[key]-(first as unknown as Record<string,number>)[key]),0);
+    const deltaTotal=
+      (last.user-first.user)+(last.nice-first.nice)+(last.sys-first.sys)+
+      (last.idle-first.idle)+(last.irq-first.irq);
     if (deltaIdle>=0 && deltaTotal>0) { idle+=deltaIdle; total+=deltaTotal; }
   }
   return total>0 ? Math.max(0,Math.min(100,100*(1-idle/total))) : undefined;
