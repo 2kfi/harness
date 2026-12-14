@@ -250,7 +250,6 @@ abstract class BaseProvider implements ModelProvider {
         const timer=setTimeout(()=>{signal.removeEventListener("abort",onAbort);resolve();},Math.min(2000,250*(2**attempt)));
         const onAbort=()=>{clearTimeout(timer);signal.removeEventListener("abort",onAbort);reject(signal.reason ?? new Error("Provider request cancelled."));};
         signal.addEventListener("abort",onAbort,{once:true});
-        timer.unref?.();
       });
     }
     throw new Error("Model provider request failed after bounded retries: "+(lastError instanceof Error?lastError.message:"network error"));
@@ -341,7 +340,10 @@ export class OpenAIResponsesAdapter extends BaseProvider {
       } else if(message.role==="tool") {
         items.push({type:"function_call_output",call_id:message.tool_call_id ?? "",output:message.content ?? ""});
       } else {
-        items.push({role:message.role,content:message.content ?? ""});
+        items.push({
+          role:message.role,
+          content:message.content ?? "",
+        });
       }
     }
     return {
@@ -510,7 +512,7 @@ export async function createAssignedModelProvider(
       adapter=new OpenAIResponsesAdapter(assignment.provider_model_id,assignment.base_url,credential,provenance,timeout,assignment.retry_limit);
       break;
     case "anthropic_messages":
-      adapter=new AnthropicMessagesAdapter(assignment.provider_model_id,assignment.base_url,credential,assignment.api_version ?? "2023-06-01",provenance,timeout,assignment.retry_limit);
+      adapter=new AnthropicMessagesAdapter(assignment.provider_model_id,assignment.base_url,credential,assignment.api_version?.trim() || "2023-06-01",provenance,timeout,assignment.retry_limit);
       break;
     case "openai_compatible":
       adapter=new OpenAIChatCompletionsAdapter(assignment.provider_model_id,assignment.base_url,credential,{
