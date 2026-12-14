@@ -6,7 +6,7 @@ import { isIP } from "node:net";
 import { randomUUID, createHash } from "node:crypto";
 import type { HarnessConfig } from "../config.js";
 import type { HarnessDB } from "../db.js";
-import type { OpenAICompatibleProvider } from "../providers/openai-compatible.js";
+import type { ModelProvider } from "../providers/types.js";
 import type { AgentRunOptions, AgentRunResult, AgentRuntime } from "../agent/runtime.js";
 import type { MCPClientHub } from "../mcp/client.js";
 import { loadSkills } from "../skills/loader.js";
@@ -52,7 +52,7 @@ class ApiFailure extends Error {
 export async function startWorkerService(
   config: HarnessConfig,
   db: HarnessDB,
-  provider: OpenAICompatibleProvider,
+  provider: ModelProvider,
   mcp: MCPClientHub,
   options: WorkerServiceOptions = {},
 ): Promise<WorkerService> {
