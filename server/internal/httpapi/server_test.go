@@ -614,6 +614,18 @@ func TestSecretVaultScopedResolutionRotationAndRevocation(t *testing.T) {
 	response,payload=adminRequest("/v1/admin/workers/"+workerID+"/model-assignment",http.MethodPut,map[string]any{"model_profile_id":profileID})
 	if response.StatusCode!=http.StatusOK { t.Fatalf("assign model: status=%d body=%v",response.StatusCode,payload) }
 
+	// A Worker without a matching grant must be able to report rejection
+	// without falsely advancing the desired revision or claiming the model.
+	response,payload=requestJSON(t,client,server.URL+"/v1/worker/applied-state",http.MethodPost,map[string]any{
+		"observed_at":time.Now().UTC().Format(time.RFC3339Nano),
+		"applied_revision":nil,
+		"inventory":map[string]any{"worker_version":"0.3.0","capabilities":[]string{"worker-api-v1"},"mcp_servers":[]any{},"skills":[]any{}},
+		"sync_error":map[string]any{"code":"SECRET_GRANT_NOT_AUTHORIZED","message":"A scoped secret grant is required."},
+	},nil,"",credential)
+	if response.StatusCode!=http.StatusOK {
+		t.Fatalf("Worker must be able to report rejected secret assignment: status=%d body=%v",response.StatusCode,payload)
+	}
+
 	resolve:=func()(*http.Response,map[string]any) {
 		return requestJSON(t,client,server.URL+"/v1/worker/secrets/resolve",http.MethodPost,map[string]any{
 			"secret_ref_id":secretID,"model_profile_id":profileID,"purpose":"model_provider",
