@@ -54,13 +54,13 @@ async function writeSyncState(file:string,state:LocalSyncState):Promise<void> {
   try { await fs.chmod(file,0o600); } catch { /* Windows ACLs supersede POSIX mode bits. */ }
 }
 
-function createWorkerInventory(node:NodeInventory):WorkerInventory {
+function createWorkerInventory(node?:NodeInventory):WorkerInventory {
   return {
     worker_version:VERSION,
     capabilities:["worker-api-v1","sessions","runs","node-inventory","node-telemetry"],
     mcp_servers:[],
     skills:[],
-    node,
+    ...(node ? {node} : {}),
   };
 }
 
@@ -112,7 +112,13 @@ export async function startWorkerControlPlaneAgent(
     await transport.heartbeat(identity,actual);
     const desired=await transport.getDesiredState(identity,state.applied_revision);
     const validation=supportsDesiredState(desired);
-    const report:WorkerActualState={...actual};
+    // Telemetry was already persisted with the heartbeat; do not write the same
+    // sample a second time when reporting the applied revision.
+    const report:WorkerActualState={
+      observed_at:actual.observed_at,
+      applied_revision:actual.applied_revision,
+      inventory:createWorkerInventory(),
+    };
     if(validation.ok) {
       if(!desired.unchanged) {
         state={applied_revision:desired.revision};
