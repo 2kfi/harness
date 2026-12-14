@@ -1,4 +1,5 @@
 import type { NodeInventory, NodeTelemetry } from "./inventory.js";
+import type { WorkerModelAssignment } from "../providers/types.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -79,6 +80,8 @@ export interface WorkerDesiredState {
   resources?: WorkerDesiredResources;
   /** Structured view of the exact knowledge namespace/project ACLs. */
   knowledge_access?: WorkerKnowledgeAssignment[];
+  /** Centrally selected model profile. Secret values are never sent in this payload. */
+  model_assignment?: WorkerModelAssignment | null;
   /** Documented behavior while the Server is unreachable. */
   offline_behavior?: "continue_with_last_valid_local_state" | string;
 }
@@ -88,7 +91,16 @@ export interface WorkerActualState {
   applied_revision: string | null;
   inventory: WorkerInventory;
   telemetry?: NodeTelemetry;
+  model_assignment_applied?: WorkerModelAppliedState;
   sync_error?: { code: string; message: string };
+}
+
+export interface WorkerModelAppliedState {
+  cleared?: boolean;
+  profile_id?: string;
+  profile_revision?: string;
+  provider_dialect?: string;
+  provider_model_id?: string;
 }
 
 /** Implemented by the separately owned Server adapter when its API is ready. */
@@ -108,6 +120,16 @@ function isPathWithinDirectory(parent: string, child: string): boolean {
  * Keep the Server credential under the user's private application config,
  * outside HARNESS_HOME (which is also the agent's default workspace).
  */
+export function getWorkerModelAssignmentPath(home = os.homedir()): string {
+  const identityPath=getWorkerControlPlaneIdentityPath(home);
+  const assignmentPath=path.join(path.dirname(identityPath),"model-assignment.json");
+  const workspace=process.env["HARNESS_HOME"]?.trim() || path.join(home,".harness");
+  if(isPathWithinDirectory(workspace,assignmentPath)) {
+    throw new Error("Model assignment storage must be outside the agent workspace.");
+  }
+  return assignmentPath;
+}
+
 export function getWorkerControlPlaneIdentityPath(home = os.homedir()): string {
   const directory = process.platform === "win32"
     ? path.join(home, "AppData", "Roaming", "Harness")
