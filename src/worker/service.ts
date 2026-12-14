@@ -28,7 +28,7 @@ const MAX_RUN_SUBMISSIONS_PER_MINUTE = 10;
 const RUN_SUBMISSION_WINDOW_MS = 60_000;
 const TERMINAL_STATES = new Set<RunState>(["completed", "failed", "cancelled"]);
 
-type RuntimeRunner = Pick<AgentRuntime, "run"> & { modelProvenance?: ModelRunProvenance };
+type RuntimeRunner = Pick<AgentRuntime, "run"> & { modelProvenance?: ModelRunProvenance | undefined };
 export type WorkerRuntimeFactory = () => RuntimeRunner | Promise<RuntimeRunner>;
 
 export interface WorkerServiceOptions {
