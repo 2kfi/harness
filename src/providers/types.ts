@@ -29,7 +29,7 @@ export interface ProviderChatRequest extends Omit<ChatRequest,"model"> {
 
 export interface ModelProvider {
   readonly model: string;
-  readonly provenance?: ModelRunProvenance;
+  readonly provenance?: ModelRunProvenance | undefined;
   chat(input: ProviderChatRequest): Promise<ChatResponse>;
   streamChat?(input: ProviderChatRequest,onTextDelta:(delta:string)=>void): Promise<ChatResponse>;
 }
