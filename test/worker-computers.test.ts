@@ -86,6 +86,9 @@ test("managed persistent Computer runs under rootless, capability-dropped isolat
     await manager.start(computer.id);
     assert.equal((await manager.inspect(computer.id)).state,"running");
     await manager.remove(computer.id);
+    assert.equal((await manager.inspect(computer.id)).state,"removed");
+    assert.equal(await fs.readFile(persistentFile,"utf8"),"persistent identity");
+    await manager.start(computer.id);
     assert.equal(await fs.readFile(persistentFile,"utf8"),"persistent identity");
   } finally {
     await fs.rm(root,{recursive:true,force:true});
