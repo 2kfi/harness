@@ -60,8 +60,8 @@ INSERT INTO schema_migrations(version,applied_at) VALUES(1,'2026-12-01T00:00:00Z
 	if err := applyMigrations(db); err != nil { t.Fatalf("reapply versioned migrations: %v", err) }
 
 	var version int
-	if err := db.QueryRow("SELECT MAX(version) FROM schema_migrations").Scan(&version); err != nil || version != 2 {
-		t.Fatalf("schema version = %d, err=%v; want version 2", version, err)
+	if err := db.QueryRow("SELECT MAX(version) FROM schema_migrations").Scan(&version); err != nil || version != 3 {
+		t.Fatalf("schema version = %d, err=%v; want version 3", version, err)
 	}
 	var nodeID, nodeName string
 	if err := db.QueryRow("SELECT id,name FROM nodes WHERE worker_id='wrk_existing'").Scan(&nodeID,&nodeName); err != nil {
