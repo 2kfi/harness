@@ -115,7 +115,7 @@ export function defaultConfig(root = getHarnessHome()): HarnessConfig {
       syncIntervalMs: number(process.env["HARNESS_CONTROL_PLANE_INTERVAL_MS"], 30000),
     },
     computers: {
-      enabled: bool(process.env["HARNESS_MANAGED_COMPUTERS_ENABLED"], false),
+      enabled: bool(process.env["HARNESS_MANAGED_COMPUTERS_ENABLED"], process.env["HARNESS_CONTROL_PLANE_ENABLED"] === "true"),
       rootDirectory: path.resolve(root,process.env["HARNESS_COMPUTER_ROOT"] ?? "computers"),
       requireRootless: bool(process.env["HARNESS_COMPUTER_REQUIRE_ROOTLESS"], true),
       defaultImage: process.env["HARNESS_COMPUTER_DEFAULT_IMAGE"] ?? "python:3.12-slim",
