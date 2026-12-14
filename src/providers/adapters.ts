@@ -474,6 +474,7 @@ export class AnthropicMessagesAdapter extends BaseProvider {
 export async function createAssignedModelProvider(
   assignment:WorkerModelAssignment,
   secretResolver?:ProviderSecretResolver,
+  signal?:AbortSignal,
 ):Promise<ModelProvider> {
   let credential="";
   if(assignment.secret_ref_id) {
