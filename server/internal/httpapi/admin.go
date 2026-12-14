@@ -54,6 +54,7 @@ type workerActualState struct {
 	AppliedRevision *string `json:"applied_revision"`
 	Inventory workerInventory `json:"inventory"`
 	Telemetry *domain.NodeTelemetry `json:"telemetry,omitempty"`
+	ModelAssignmentApplied *workerModelAppliedState `json:"model_assignment_applied,omitempty"`
 	SyncError *workerSyncError `json:"sync_error"`
 }
 
@@ -301,6 +302,10 @@ func (s *Server) desiredState(w http.ResponseWriter, r *http.Request) {
 		if item.kind == "skill" { entry["content"] = content }
 		resources[item.kind] = append(resources[item.kind], entry)
 	}
+	modelAssignment, modelAssignmentErr := s.loadWorkerModelAssignment(r.Context(),workerID)
+	if modelAssignmentErr != nil && modelAssignmentErr != sql.ErrNoRows {
+		writeError(w,500,"internal_error","Could not calculate Worker model assignment.",true);return
+	}
 	knowledge := []map[string]any{}
 	rows, err = s.db.DB.QueryContext(r.Context(), "SELECT namespace,project_id,can_read,can_propose FROM knowledge_access WHERE worker_id=?", workerID)
 	if err == nil {
@@ -318,6 +323,7 @@ func (s *Server) desiredState(w http.ResponseWriter, r *http.Request) {
 		"mcp_assignments": resources["mcp"],
 		"skill_assignments": resources["skill"],
 		"shared_knowledge_assignments": knowledge,
+		"model_assignment": modelAssignment,
 		// Extra metadata is additive to WorkerDesiredState v1 and can be consumed by adapters.
 		"version": currentVersion,
 		"unchanged": false,
