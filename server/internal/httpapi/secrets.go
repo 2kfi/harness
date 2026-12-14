@@ -90,6 +90,7 @@ func (s *Server) rotateSecret(w http.ResponseWriter,r *http.Request) {
 		writeError(w,500,"internal_error","Could not publish rotated secret version.",true);return
 	}
 	if err=tx.Commit();err!=nil { writeError(w,500,"internal_error","Could not commit secret rotation.",true);return }
+	_,_=s.bumpControlVersion()
 	s.recordAudit("user",user.ID,"secret.rotated",id,map[string]any{"version":version})
 	writeJSON(w,200,map[string]any{"id":id,"version":strconv.FormatUint(version,10),"rotated_at":now})
 }
@@ -158,6 +159,7 @@ func (s *Server) createSecretGrant(w http.ResponseWriter,r *http.Request) {
 	_,err=s.db.DB.ExecContext(r.Context(),`INSERT INTO secret_grants(id,secret_id,scope_kind,scope_id,purpose,expires_at,created_by,created_at)
 		VALUES(?,?,?,?,?,?,?,?)`,grantID,id,input.ScopeKind,input.ScopeID,input.Purpose,input.ExpiresAt,user.ID,now)
 	if err!=nil { writeError(w,409,"secret_grant_conflict","A matching grant could not be created.",false);return }
+	_,_=s.bumpControlVersion()
 	s.recordAudit("user",user.ID,"secret.grant_created",id,map[string]any{
 		"grant_id":grantID,"scope_kind":input.ScopeKind,"scope_id":input.ScopeID,"purpose":input.Purpose,"expires_at":input.ExpiresAt,
 	})
@@ -171,6 +173,7 @@ func (s *Server) revokeSecretGrant(w http.ResponseWriter,r *http.Request) {
 	if err!=nil { writeError(w,500,"internal_error","Could not revoke secret grant.",true);return }
 	changed,_:=result.RowsAffected()
 	if changed!=1 { writeError(w,404,"secret_grant_not_found","Secret grant was not found or already revoked.",false);return }
+	_,_=s.bumpControlVersion()
 	user:=userFromContext(r)
 	s.recordAudit("user",user.ID,"secret.grant_revoked",secretID,map[string]any{"grant_id":grantID})
 	writeJSON(w,200,map[string]any{"ok":true,"revoked":true})
@@ -183,6 +186,7 @@ func (s *Server) revokeSecret(w http.ResponseWriter,r *http.Request) {
 	if err!=nil { writeError(w,500,"internal_error","Could not revoke Secret Reference.",true);return }
 	changed,_:=result.RowsAffected()
 	if changed!=1 { writeError(w,404,"secret_not_found","Secret Reference was not found or already revoked.",false);return }
+	_,_=s.bumpControlVersion()
 	user:=userFromContext(r)
 	s.recordAudit("user",user.ID,"secret.revoked",id,nil)
 	writeJSON(w,200,map[string]any{"ok":true,"revoked":true})
