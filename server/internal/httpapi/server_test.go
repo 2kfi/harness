@@ -539,14 +539,14 @@ func TestCentralModelRegistryAssignsAndTracksWorkerProfile(t *testing.T) {
 	}
 	response,payload=adminRequest("/v1/admin/provider-connections",http.MethodPost,map[string]any{
 		"name":"Remote API Secured","provider_family":"openai","dialect":"openai_chat_completions",
-		"base_url":"https://api.example/v1","secret_ref_id":"secret_ref_opaque",
+		"base_url":"https://api.example/v1","secret_ref_id":"sec_test_opaque",
 	})
 	if response.StatusCode!=http.StatusCreated { t.Fatalf("create reference-backed provider: status=%d body=%v",response.StatusCode,payload) }
-	if strings.Contains(fmt.Sprint(payload),"secret_ref_opaque") || payload["credential_configured"]!=true {
+	if strings.Contains(fmt.Sprint(payload),"sec_test_opaque") || payload["credential_configured"]!=true {
 		t.Fatalf("admin provider response leaked the reference or did not redact it: %v",payload)
 	}
 	response,payload=adminRequest("/v1/admin/provider-connections",http.MethodGet,map[string]any{})
-	if response.StatusCode!=http.StatusOK || strings.Contains(fmt.Sprint(payload),"secret_ref_opaque") {
+	if response.StatusCode!=http.StatusOK || strings.Contains(fmt.Sprint(payload),"sec_test_opaque") {
 		t.Fatalf("provider registry list exposed secret references: status=%d body=%v",response.StatusCode,payload)
 	}
 }
