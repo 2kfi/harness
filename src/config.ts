@@ -29,6 +29,12 @@ export interface HarnessConfig {
     tlsCertFile: string;
     tlsKeyFile: string;
   };
+  controlPlane: {
+    enabled: boolean;
+    serverUrl: string;
+    displayName: string;
+    syncIntervalMs: number;
+  };
 }
 
 export interface MCPServerConfig {
@@ -93,6 +99,12 @@ export function defaultConfig(root = getHarnessHome()): HarnessConfig {
       tlsCertFile: process.env["HARNESS_WORKER_TLS_CERT"] ? path.resolve(root, process.env["HARNESS_WORKER_TLS_CERT"]) : "",
       tlsKeyFile: process.env["HARNESS_WORKER_TLS_KEY"] ? path.resolve(root, process.env["HARNESS_WORKER_TLS_KEY"]) : "",
     },
+    controlPlane: {
+      enabled: bool(process.env["HARNESS_CONTROL_PLANE_ENABLED"], false),
+      serverUrl: process.env["HARNESS_SERVER_URL"] ?? "",
+      displayName: process.env["HARNESS_SERVER_DISPLAY_NAME"] ?? "",
+      syncIntervalMs: number(process.env["HARNESS_CONTROL_PLANE_INTERVAL_MS"], 30000),
+    },
   };
 }
 
@@ -131,6 +143,7 @@ export function loadConfig(root = getHarnessHome()): HarnessConfig {
       tlsCertFile: relativeOrAbsolute(user.worker?.tlsCertFile, base.worker.tlsCertFile),
       tlsKeyFile: relativeOrAbsolute(user.worker?.tlsKeyFile, base.worker.tlsKeyFile),
     },
+    controlPlane: { ...base.controlPlane, ...user.controlPlane },
   };
 }
 
