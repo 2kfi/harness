@@ -51,6 +51,54 @@ CREATE INDEX idx_node_telemetry_latest ON node_telemetry(worker_id,id DESC);
 CREATE INDEX idx_node_telemetry_sampled ON node_telemetry(worker_id,sampled_at DESC);
 `,
 	},
+	{
+		version: 3,
+		name:    "central_model_registry",
+		sql: `
+CREATE TABLE provider_connections (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+  provider_family TEXT NOT NULL,
+  dialect TEXT NOT NULL CHECK(dialect IN ('openai_chat_completions','openai_responses','anthropic_messages','openai_compatible')),
+  base_url TEXT NOT NULL,
+  api_version TEXT NOT NULL DEFAULT '',
+  secret_ref_id TEXT NOT NULL DEFAULT '',
+  health_status TEXT NOT NULL DEFAULT 'unknown',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE TABLE model_profiles (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+  provider_connection_id TEXT NOT NULL REFERENCES provider_connections(id) ON DELETE RESTRICT,
+  provider_model_id TEXT NOT NULL,
+  dialect TEXT NOT NULL CHECK(dialect IN ('openai_chat_completions','openai_responses','anthropic_messages','openai_compatible')),
+  context_window_tokens INTEGER NOT NULL CHECK(context_window_tokens > 0),
+  output_limit_tokens INTEGER NOT NULL CHECK(output_limit_tokens > 0),
+  tool_calling TEXT NOT NULL CHECK(tool_calling IN ('native','none')),
+  structured_output INTEGER NOT NULL DEFAULT 0,
+  streaming INTEGER NOT NULL DEFAULT 0,
+  timeout_seconds INTEGER NOT NULL DEFAULT 180,
+  retry_limit INTEGER NOT NULL DEFAULT 2,
+  generation_defaults_json TEXT NOT NULL DEFAULT '{}',
+  revision INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX idx_model_profiles_connection ON model_profiles(provider_connection_id);
+CREATE TABLE worker_model_assignments (
+  worker_id TEXT PRIMARY KEY REFERENCES workers(id) ON DELETE CASCADE,
+  model_profile_id TEXT NOT NULL REFERENCES model_profiles(id) ON DELETE RESTRICT,
+  assigned_by TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+ALTER TABLE workers ADD COLUMN applied_model_profile_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE workers ADD COLUMN applied_model_profile_revision TEXT NOT NULL DEFAULT '';
+ALTER TABLE workers ADD COLUMN applied_provider_dialect TEXT NOT NULL DEFAULT '';
+ALTER TABLE workers ADD COLUMN applied_provider_model_id TEXT NOT NULL DEFAULT '';
+`,
+	},
 }
 
 func applyMigrations(db *sql.DB) error {
