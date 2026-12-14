@@ -8,10 +8,10 @@ export type ProviderDialect =
 
 export interface ProviderCapabilities {
   streaming: boolean;
-  toolCalling: "native" | "none";
-  structuredOutput: boolean;
-  maxContextTokens: number;
-  maxOutputTokens: number;
+  tool_calling: "native" | "none";
+  structured_output: boolean;
+  max_context_tokens: number;
+  max_output_tokens: number;
 }
 
 export interface ModelRunProvenance {
