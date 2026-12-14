@@ -1,3 +1,4 @@
+import type { NodeInventory, NodeTelemetry } from "./inventory.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -12,6 +13,8 @@ export interface WorkerInventory {
   capabilities: string[];
   mcp_servers: Array<{ name: string; state: string; transport: string }>;
   skills: Array<{ name: string; sha256: string; source: string }>;
+  /** Static hardware/runtime facts; deliberately separate from heartbeat telemetry. */
+  node?: NodeInventory;
 }
 
 export interface WorkerEnrollmentRequest {
@@ -22,6 +25,8 @@ export interface WorkerEnrollmentRequest {
 
 export interface WorkerIdentity {
   worker_id: string;
+  /** Server-assigned physical/virtual Node identity, distinct from worker_id. */
+  node_id?: string;
   credential: string;
   credential_expires_at: string | null;
 }
@@ -82,6 +87,7 @@ export interface WorkerActualState {
   observed_at: string;
   applied_revision: string | null;
   inventory: WorkerInventory;
+  telemetry?: NodeTelemetry;
   sync_error?: { code: string; message: string };
 }
 
@@ -140,6 +146,7 @@ export class WorkerControlPlaneSynchronizer {
       if (typeof record["worker_id"] !== "string" || typeof record["credential"] !== "string") return undefined;
       this.identity = {
         worker_id: record["worker_id"],
+        ...(typeof record["node_id"] === "string" ? { node_id: record["node_id"] } : {}),
         credential: record["credential"],
         credential_expires_at: typeof record["credential_expires_at"] === "string" ? record["credential_expires_at"] : null,
       };

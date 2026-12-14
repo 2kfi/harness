@@ -12,6 +12,7 @@ import type { MCPClientHub } from "../mcp/client.js";
 import { loadSkills } from "../skills/loader.js";
 import { VERSION } from "../version.js";
 import { authenticateRequest, hasScope } from "./auth.js";
+import { startWorkerControlPlaneAgent, type WorkerControlPlaneAgent } from "./control-plane-agent.js";
 import { WORKER_API_VERSION, type RunState, type WorkerCapabilities, type WorkerEvent, type WorkerPrincipal, type WorkerRun, type WorkerScope, type WorkerSession } from "./types.js";
 
 const MAX_BODY_BYTES = 1_048_576;
@@ -55,6 +56,7 @@ export async function startWorkerService(
   mcp: MCPClientHub,
   options: WorkerServiceOptions = {},
 ): Promise<WorkerService> {
+  if (!config.controlPlane?.enabled) delete process.env["HARNESS_SERVER_ENROLLMENT_TOKEN"];
   const workerConfig = config.worker;
   if (!workerConfig) throw new Error("Worker service configuration is missing. Re-run setup or add the worker section to config.json.");
   const host = workerConfig.httpHost;
@@ -504,14 +506,28 @@ export async function startWorkerService(
         cert: await fs.readFile(workerConfig.tlsCertFile),
         key: await fs.readFile(workerConfig.tlsKeyFile),
       }, httpHandler);
-  await listen(unixServer, socketPath);
+
+  // Consume the one-time enrollment token before either Worker API listener can
+  // accept a run whose child processes would inherit the parent environment.
+  let controlPlaneAgent: WorkerControlPlaneAgent | undefined;
+  if (config.controlPlane?.enabled) {
+    try {
+      controlPlaneAgent = await startWorkerControlPlaneAgent(config,()=>activeRuns.size);
+    } catch {
+      // A fleet-control-plane outage or optional probe failure must not stop
+      // the local Worker from serving its existing API.
+      console.warn("[harness-worker] Control-plane agent could not start; local Worker service remains available.");
+    }
+  }
   let boundHttpAddress = (isLoopback ? "http://" : "https://") + host + ":" + workerConfig.httpPort;
   try {
+    await listen(unixServer, socketPath);
     await fs.chmod(socketPath, 0o600);
     await listen(httpServer, workerConfig.httpPort, host);
     const address = httpServer.address();
     if (address && typeof address === "object") boundHttpAddress = (isLoopback ? "http://" : "https://") + host + ":" + address.port;
   } catch (error) {
+    if (controlPlaneAgent) await controlPlaneAgent.close();
     await closeServer(unixServer);
     await fs.rm(socketPath, { force: true });
     throw error;
@@ -525,6 +541,7 @@ export async function startWorkerService(
       if (closed) return;
       closed = true;
       shuttingDown = true;
+      if (controlPlaneAgent) await controlPlaneAgent.close();
       for (const controller of activeRuns.values()) controller.abort(new Error("Worker is shutting down."));
       // Let abort-aware model/shell work settle before the CLI closes SQLite and MCP.
       await Promise.allSettled([...activeRunTasks]);
