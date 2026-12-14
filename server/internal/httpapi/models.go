@@ -404,8 +404,12 @@ type workerModelAppliedState struct {
 }
 
 func (s *Server) validateAppliedModelAssignment(ctx context.Context,workerID string,reported *workerModelAppliedState) error {
-	if reported==nil { return nil }
 	desired,err:=s.loadWorkerModelAssignment(ctx,workerID)
+	if reported==nil {
+		if err==sql.ErrNoRows { return nil }
+		if err!=nil { return err }
+		return fmt.Errorf("Worker must report the assigned model profile before advancing applied state")
+	}
 	if reported.Cleared {
 		if err==sql.ErrNoRows { return nil }
 		if err!=nil { return err }
