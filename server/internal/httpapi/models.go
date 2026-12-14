@@ -166,8 +166,14 @@ func validateModelProfileInput(input modelProfileInput) error {
 	if input.RetryLimit<0 || input.RetryLimit>10 { return fmt.Errorf("retry_limit must be between 0 and 10") }
 	if len(input.GenerationDefaults)>32 { return fmt.Errorf("too many generation defaults") }
 	for key,value:=range input.GenerationDefaults {
-		if len(key)==0 || len(key)>64 || math.IsNaN(value) || math.IsInf(value,0) || math.Abs(value)>1_000_000 {
-			return fmt.Errorf("generation_defaults contains an invalid value")
+		if math.IsNaN(value) || math.IsInf(value,0) {
+			return fmt.Errorf("generation_defaults contains a non-finite value")
+		}
+		switch key {
+		case "temperature":
+			if value<0 || value>2 { return fmt.Errorf("temperature must be between 0 and 2") }
+		default:
+			return fmt.Errorf("generation default %q is not supported by this runtime",key)
 		}
 	}
 	return nil
