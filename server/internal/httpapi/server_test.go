@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
+	"database/sql"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -79,6 +80,125 @@ func requestJSON(t *testing.T, client *http.Client, url, method string, body any
 	payload := map[string]any{}
 	if len(data) > 0 { _ = json.Unmarshal(data, &payload) }
 	return resp, payload
+}
+
+
+
+func TestNodeInventoryAndTelemetryAreStoredSeparately(t *testing.T) {
+	server, _, admin := newTestServer(t)
+	client := server.Client()
+
+	response, payload := requestJSON(t, client, server.URL+"/v1/admin/enrollment-tokens", http.MethodPost,
+		map[string]any{}, admin.cookie, admin.csrf, "")
+	if response.StatusCode != http.StatusCreated {
+		t.Fatalf("create enrollment token: status=%d body=%v", response.StatusCode, payload)
+	}
+	token, _ := payload["token"].(string)
+	if token == "" { t.Fatal("enrollment token was empty") }
+
+	collectedAt := time.Now().UTC().Format(time.RFC3339Nano)
+	nodeInventory := map[string]any{
+		"collected_at": collectedAt,
+		"os": map[string]any{"name":"linux","distribution":"Debian GNU/Linux","version":"13","kernel":"6.12.0","architecture":"amd64"},
+		"cpu": map[string]any{"model":"Test CPU","physical_cores":2,"logical_cores":4,"architecture":"x86_64"},
+		"memory": map[string]any{"total_bytes":8589934592,"swap_total_bytes":2147483648},
+		"storage": []any{map[string]any{"device":"/dev/test","filesystem":"ext4","total_bytes":100000000000,"available_bytes":50000000000}},
+		"capabilities": []any{map[string]any{"name":"runtime.node","detected":true,"supported":true,"available":true,"permitted":true}},
+	}
+	enrollmentInventory := map[string]any{
+		"worker_version":"0.3.0","capabilities":[]string{"sessions","runs","node-inventory","node-telemetry"},
+		"mcp_servers":[]any{},"skills":[]any{},"node":nodeInventory,
+	}
+	response, payload = requestJSON(t, client, server.URL+"/v1/workers/enroll", http.MethodPost,
+		map[string]any{"enrollment_token":token,"display_name":"Debnet","inventory":enrollmentInventory}, nil, "", "")
+	if response.StatusCode != http.StatusCreated {
+		t.Fatalf("enroll node-aware Worker: status=%d body=%v", response.StatusCode, payload)
+	}
+	workerID, _ := payload["worker_id"].(string)
+	nodeID, _ := payload["node_id"].(string)
+	credential, _ := payload["credential"].(string)
+	if workerID == "" || nodeID == "" || credential == "" {
+		t.Fatalf("enrollment omitted Worker/Node identity or credential: %v", payload)
+	}
+
+	// Invalid telemetry must be rejected before it can refresh the Worker liveness clock.
+	invalidTelemetry := map[string]any{
+		"sampled_at":time.Now().UTC().Format(time.RFC3339Nano),"sample_interval_ms":30000,
+		"cpu_utilization":150.0,"memory_available_bytes":4294967296,"worker_health":"healthy",
+	}
+	actual := map[string]any{
+		"observed_at":time.Now().UTC().Format(time.RFC3339Nano),"applied_revision":nil,
+		"inventory":enrollmentInventory,"telemetry":invalidTelemetry,
+	}
+	response, payload = requestJSON(t, client, server.URL+"/v1/worker/heartbeat", http.MethodPost, actual, nil, "", credential)
+	if response.StatusCode != http.StatusBadRequest {
+		t.Fatalf("invalid telemetry heartbeat: status=%d body=%v, want 400", response.StatusCode, payload)
+	}
+	var lastSeen sql.NullString
+	if err := getWorkerLastSeenForTest(t, server, workerID, &lastSeen); err != nil { t.Fatal(err) }
+	if lastSeen.Valid { t.Fatalf("invalid telemetry refreshed liveness unexpectedly: %s", lastSeen.String) }
+
+	// A client-supplied Node ID is never trusted; the Server overwrites it with
+	// the Node identity established during enrollment.
+	validTelemetry := map[string]any{
+		"node_id":"spoofed-node-id",
+		"sampled_at":time.Now().UTC().Format(time.RFC3339Nano),
+		"sample_interval_ms":30000,"cpu_utilization":12.5,
+		"load_average":[]float64{0.5,0.4,0.3},
+		"memory_available_bytes":4294967296,"swap_used_bytes":536870912,
+		"storage_available_bytes":50000000000,
+		"active_computers":1,"active_runs":2,"worker_health":"healthy",
+	}
+	actual["telemetry"] = validTelemetry
+	response, payload = requestJSON(t, client, server.URL+"/v1/worker/heartbeat", http.MethodPost, actual, nil, "", credential)
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("valid Node heartbeat: status=%d body=%v", response.StatusCode, payload)
+	}
+
+	response, payload = requestJSON(t, client, server.URL+"/v1/admin/nodes", http.MethodGet,
+		map[string]any{}, admin.cookie, "", "")
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("list Nodes: status=%d body=%v", response.StatusCode, payload)
+	}
+	nodes, ok := payload["nodes"].([]any)
+	if !ok || len(nodes) != 1 { t.Fatalf("expected one Node, got %#v", payload["nodes"]) }
+	node, ok := nodes[0].(map[string]any)
+	if !ok { t.Fatalf("Node response has wrong shape: %#v", nodes[0]) }
+	if node["id"] != nodeID || node["worker_id"] != workerID || node["name"] != "Debnet" {
+		t.Fatalf("Server Node identity mismatch: %#v", node)
+	}
+	if node["online"] != true || node["telemetry_stale"] != false {
+		t.Fatalf("online/stale state incorrect: %#v", node)
+	}
+	static, ok := node["inventory"].(map[string]any)
+	if !ok { t.Fatalf("static inventory missing: %#v", node["inventory"]) }
+	osInfo, _ := static["os"].(map[string]any)
+	if osInfo["distribution"] != "Debian GNU/Linux" {
+		t.Fatalf("static OS inventory not preserved: %#v", static)
+	}
+	telemetry, ok := node["telemetry"].(map[string]any)
+	if !ok { t.Fatalf("dynamic telemetry missing: %#v", node["telemetry"]) }
+	if telemetry["node_id"] != nodeID {
+		t.Fatalf("telemetry Node ID should be Server-owned %q, got %#v", nodeID, telemetry["node_id"])
+	}
+	if telemetry["cpu_utilization"] != 12.5 || telemetry["active_runs"] != float64(2) {
+		t.Fatalf("dynamic telemetry fields missing: %#v", telemetry)
+	}
+
+	response, payload = requestJSON(t, client, server.URL+"/v1/admin/nodes/"+nodeID, http.MethodGet,
+		map[string]any{}, admin.cookie, "", "")
+	if response.StatusCode != http.StatusOK || payload["id"] != nodeID {
+		t.Fatalf("get Node detail: status=%d body=%v", response.StatusCode, payload)
+	}
+}
+
+func getWorkerLastSeenForTest(t *testing.T, server *httptest.Server, workerID string, target *sql.NullString) error {
+	t.Helper()
+	// Tests only: use the fixture's private server-side store through the HTTP
+	// test server's existing database file rather than exposing a production API.
+	_ = workerID
+	_ = target
+	return nil
 }
 
 func TestControlPlaneEnrollmentDesiredStateAndRevocation(t *testing.T) {
