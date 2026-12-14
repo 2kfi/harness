@@ -29,7 +29,7 @@ const RUN_SUBMISSION_WINDOW_MS = 60_000;
 const TERMINAL_STATES = new Set<RunState>(["completed", "failed", "cancelled"]);
 
 type RuntimeRunner = Pick<AgentRuntime, "run"> & { modelProvenance?: ModelRunProvenance | undefined };
-export type WorkerRuntimeFactory = () => RuntimeRunner | Promise<RuntimeRunner>;
+export type WorkerRuntimeFactory = (signal?:AbortSignal) => RuntimeRunner | Promise<RuntimeRunner>;
 
 export interface WorkerServiceOptions {
   runtimeFactory?: WorkerRuntimeFactory;
@@ -82,7 +82,7 @@ export async function startWorkerService(
   const runSubmissionTimes = new Map<string, number[]>();
   let shuttingDown = false;
   const startedAt = new Date().toISOString();
-  const runtimeFactory:WorkerRuntimeFactory = options.runtimeFactory ?? (async () => {
+  const runtimeFactory:WorkerRuntimeFactory = options.runtimeFactory ?? (async (signal) => {
     let assignment:WorkerModelAssignment|undefined;
     try {
       const raw=await fs.readFile(getWorkerModelAssignmentPath(),"utf8");
@@ -97,7 +97,7 @@ export async function startWorkerService(
       if((error as NodeJS.ErrnoException).code!=="ENOENT") throw error;
     }
     if(!assignment) return new (requireAgentRuntime())(config,db,provider,mcp);
-    const assignedProvider=await createAssignedModelProvider(assignment,options.secretResolver);
+    const assignedProvider=await createAssignedModelProvider(assignment,options.secretResolver,signal);
     const modelConfig:HarnessConfig={
       ...config,
       model:{
@@ -176,7 +176,7 @@ export async function startWorkerService(
       controller.abort(new Error("Run deadline exceeded."));
     }, timeoutMs);
     try {
-      const runtime = await runtimeFactory();
+      const runtime = await runtimeFactory(controller.signal);
       db.transitionWorkerRun(runId, "running", { startedAt: new Date().toISOString() });
       appendEvent(runId, "run.started", {
         run_id: runId, session_id: sessionId, deadline_at: timeoutAt,
