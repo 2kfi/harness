@@ -567,7 +567,7 @@ func TestCentralModelRegistryAssignsAndTracksWorkerProfile(t *testing.T) {
 
 func TestSecretVaultScopedResolutionRotationAndRevocation(t *testing.T) {
 	t.Setenv("HARNESS_SECRET_MASTER_KEY","AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
-	server,_,admin:=newTestServer(t)
+	server,db,admin:=newTestServer(t)
 	client:=server.Client()
 	adminRequest:=func(path,method string,body any)(*http.Response,map[string]any){
 		return requestJSON(t,client,server.URL+path,method,body,admin.cookie,admin.csrf,"")
@@ -664,7 +664,7 @@ func TestSecretVaultScopedResolutionRotationAndRevocation(t *testing.T) {
 		t.Fatalf("resolve rotated secret: status=%d body=%v",response.StatusCode,payload)
 	}
 	var versionCount int
-	if err:=server.db.DB.QueryRow("SELECT COUNT(*) FROM secret_versions WHERE secret_id=?",secretID).Scan(&versionCount);err!=nil {
+	if err:=db.DB.QueryRow("SELECT COUNT(*) FROM secret_versions WHERE secret_id=?",secretID).Scan(&versionCount);err!=nil {
 		t.Fatalf("read secret version history: %v",err)
 	}
 	if versionCount!=2 { t.Fatalf("secret versions=%d, want original and rotated versions",versionCount) }
