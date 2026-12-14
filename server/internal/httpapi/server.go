@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"database/sql"
 	"os"
 	"context"
 	"crypto/rand"
