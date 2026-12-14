@@ -56,6 +56,7 @@ export async function startWorkerService(
   mcp: MCPClientHub,
   options: WorkerServiceOptions = {},
 ): Promise<WorkerService> {
+  if (!config.controlPlane?.enabled) delete process.env["HARNESS_SERVER_ENROLLMENT_TOKEN"];
   const workerConfig = config.worker;
   if (!workerConfig) throw new Error("Worker service configuration is missing. Re-run setup or add the worker section to config.json.");
   const host = workerConfig.httpHost;
