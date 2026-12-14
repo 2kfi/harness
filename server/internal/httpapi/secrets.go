@@ -2,14 +2,11 @@ package httpapi
 
 import (
 	"database/sql"
-	"encoding/json"
-	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
 
-	secretvault "github.com/2kfi/harness/server/internal/secrets"
 )
 
 type secretRecord struct {
@@ -245,6 +242,3 @@ func (s *Server) resolveWorkerSecret(w http.ResponseWriter,r *http.Request) {
 	writeJSON(w,200,map[string]any{"value":string(value),"version":strconv.FormatUint(version,10)})
 }
 
-var _ = fmt.Sprintf
-var _ = json.Valid
-var _ = secretvault.Vault{}
