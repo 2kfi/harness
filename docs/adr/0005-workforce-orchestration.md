@@ -10,7 +10,7 @@ Harness needs durable Agent, Team, Workspace, Assignment, Run, Message, Artifact
 
 ## Decision
 
-1. Persist workforce identities, Workspace resource references, Assignments, Runs, leases, ordered events, durable Agent messages, approvals, artifact metadata and blobs, Computer registrations, and resource reservations in existing SQLite.
+1. Persist workforce identities, Workspace resource references, Assignments, Runs, leases, ordered events, durable Agent messages, approvals, artifact metadata and blobs, Computer registrations, and resource reservations in existing SQLite. Keep migrations append-only: Migration 5 introduces workforce tables, 6 adds durable artifact blobs/versioning, 7 adds hard model/soft placement requirements, and 8 adds PID reservations.
 2. Keep Agent identity separate from execution identity. Agent name and role are distinct; a Worker is attached to a Node; Computers are managed environments on a Node.
 3. Treat an Assignment as durable intent and a Run as one bounded execution attempt.
 4. Use Worker-initiated authenticated polling/claim, short bounded leases, hashed lease tokens, renewal, and idempotent event keys. Lease-protected state changes use compare-and-set checks and transactions.
@@ -28,6 +28,7 @@ Harness needs durable Agent, Team, Workspace, Assignment, Run, Message, Artifact
 - Worker outboxes survive process restarts; message delivery is at-least-once and uses stable idempotency keys. Inbound items are acknowledged after the associated Assignment has completed.
 - Temporary Agents have explicit live parent Assignments and are archived on terminal parent paths; permanent Agent identity and Computer data are excluded from this cleanup.
 - SQLite remains a single-Server persistence boundary; multi-Server consensus and object storage are not introduced.
-- Scheduling is explainable and capacity aware, but not a global optimizer and does not implement sophisticated soft-preference scoring.
+- Scheduling is explainable and capacity aware; it enforces one optional Worker/Node/model soft preference by yielding to an eligible online preferred Worker and falling back with a reason. It is not a weighted optimizer or global bin-packer.
 - Local-folder resources remain Worker-local; portable cross-Worker file transfer uses the artifact API.
-- Real Debnet/Deb3 hardware acceptance remains a separate integration gate; CI proves API/service behavior using fake external dependencies, not attached physical nodes.
+- CI proves API/service behavior using fake external dependencies, not attached physical nodes. Real Debnet/Deb3 hardware acceptance remains a separate integration gate.
+- The Kaggle credential grant is injected as `KAGGLE_TOKEN` and aliased to the official CLI's `KAGGLE_API_TOKEN` inside the protected Computer env file. Because task Computers currently have no network and the profile uses an offline wheel cache, live Kaggle downloads remain disabled until a constrained egress path and package provisioning are designed and validated.

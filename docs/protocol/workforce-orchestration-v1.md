@@ -16,15 +16,14 @@ The Go Server is authoritative for Agent, Team, Workspace, Assignment, Run, Mess
 
 ## Persistence
 
-Migration 5 is append-only and introduces:
+The workforce schema is append-only; previously applied migrations are not rewritten.
 
-- `agents`, `teams`, `team_members`
-- `workspaces`, `workspace_resources`, `agent_workspaces`, `team_workspaces`
-- `managed_computers`
-- `work_assignments`, `work_runs`, `assignment_events`
-- `agent_messages`, `approval_requests`, `work_artifacts`, `work_artifact_blobs`, `resource_reservations`
+- **Migration 5 — agent_workforce_orchestration:** Agent, Team, Workspace, Computer, Assignment, Run, event, message, approval, artifact metadata, and initial resource-reservation tables.
+- **Migration 6 — durable_workspace_artifacts:** Workspace/owner/version/state/retention fields on artifact metadata and the `work_artifact_blobs` SQLite content table.
+- **Migration 7 — assignment_model_constraints_and_soft_preferences:** hard required model profile/revision and soft placement preference JSON on Assignments.
+- **Migration 8 — assignment_pid_reservations:** PID reservation quantity on the existing resource reservation rows.
 
-Earlier migrations are not rewritten. Assignment event keys are unique per Assignment to make event append idempotent. Assignment creation uses a caller idempotency key scoped to the creating principal. Worker lease tokens are stored as hashes. Artifact metadata and bytes are committed together in SQLite; no separate object-storage infrastructure is required for this slice.
+Assignment event keys are unique per Assignment to make event append idempotent. Assignment creation uses a caller idempotency key scoped to the creating principal. Worker lease tokens are stored as hashes. Artifact metadata and bytes are committed together in SQLite; no separate object-storage infrastructure is required for this slice.
 
 ## Admin API
 
@@ -90,7 +89,7 @@ The scheduler checks Worker active/online status, declared capabilities, selecte
 
 For CPU, memory, disk, and VRAM requirements, placement requires fresh telemetry plus static hardware information where applicable. Active Server reservations are deducted before accepting another claim. Unknown or stale telemetry fails closed for capacity-constrained work. PID requirements require a declared static capacity. The Server records and returns the placement reason and explains candidate rejection.
 
-This is an explainable capacity-aware scheduler, not a global cost optimizer or globally optimal bin-packer. Soft-preference scoring and multi-Server scheduling are not implemented in this slice.
+The scheduler supports one optional soft preference per Team Assignment: preferred Worker, preferred Node, or preferred applied model profile. An online preferred placement is selected only when it has an active Team Agent and satisfies the same hard requirements; otherwise an eligible Worker may claim with a recorded fallback reason. This is deterministic preference/yield behavior, not weighted scoring, global bin-packing, or multi-Server scheduling.
 
 ## Workspace materialization and artifact portability
 
@@ -112,7 +111,7 @@ The Worker exposes inbox-read and send-message tools through the existing AgentR
 
 ## Secret delivery and Worker policy
 
-Assignment Secret References are resolved only by the authenticated Worker, scoped to the Assignment ID, active lease, Secret Reference ID, Worker identity, and declared purpose. A selected Environment Profile's required environment names must match the Assignment References exactly. The Worker validates the grant, resolves the value, and injects it only into the disposable task Computer. Secret-bearing Computers deny arbitrary shell execution. The `python-kaggle` profile exposes only the fixed non-shell Kaggle dataset/competition download operation. Before each such operation, the Worker revalidates the grants; expired, revoked, wrong-purpose, unauthorized, or unreachable Secret Service requests fail closed.
+Assignment Secret References are resolved only by the authenticated Worker, scoped to the Assignment ID, active lease, Secret Reference ID, Worker identity, and declared purpose. A selected Environment Profile's required environment names must match the Assignment References exactly. The Worker validates the grant, resolves the value, and injects it only into the disposable task Computer. Secret-bearing Computers deny arbitrary shell execution. The `python-kaggle` profile exposes only the fixed non-shell Kaggle dataset/competition download operation. The Assignment grant remains named `KAGGLE_TOKEN`; the Computer creates a protected `KAGGLE_API_TOKEN` compatibility alias for the official Kaggle CLI. Before each operation, the Worker revalidates the grant; expired, revoked, wrong-purpose, unauthorized, or unreachable Secret Service requests fail closed. **The disposable Computer currently runs with `--network none` and the profile installs from the Worker-local offline wheel cache. Therefore automated CI proves the fake-credential grant, injection, redaction, and fixed-operation path, but does not prove a live Kaggle service download.** A separately designed, constrained egress path and provisioned Kaggle wheel are required before live Kaggle downloads can work.
 
 Resolved values are not passed to AgentRuntime prompts, approval details, events, metadata, or normal tool output. Worker artifact collection and outbound messaging redact the active workload values before hashing/queueing/sending. Computer metadata stores names of required secret variables only. CI uses fake credentials.
 
@@ -121,7 +120,9 @@ Agent prompts, model output, roles, skills, Team membership, and Server assignme
 ## Verified boundaries and limitations
 
 - Go integration tests exercise separate Worker identities, cross-Worker Server-mediated messaging, message authorization/oversight, lease recovery, reservations, artifacts, and temporary-Agent cleanup.
-- TypeScript tests exercise the Worker Secret Service path with fake `KAGGLE_TOKEN`, non-shell workload invocation, secret redaction, inbox/outbox delivery behavior, and approval pausing.
-- CI tests do not constitute a real Debnet/Deb3 hardware acceptance run. That physical two-Worker execution/disconnect test remains an integration gate.
+- TypeScript tests exercise fake `KAGGLE_TOKEN` grant validation/resolution/injection, revocation before workload use, non-shell workload invocation, Computer restart cleanup, idempotent Computer start, session-history/artifact/message redaction, inbox/outbox behavior, and approval pausing.
+- Go integration tests cover two separate Worker identities, concurrent claims, capacity reservations including PIDs, hard model compatibility, soft placement preference/fallback, Team messaging and oversight, approval pause/requeue, artifact transfer/access/integrity, lease recovery, and temporary-Agent cleanup.
+- The GitHub Actions Server CI run includes `gofmt`, `go test -race ./...`, `go vet ./...`, standalone build, and Server version smoke test. The TypeScript CI run includes `npm run check`, CLI/Worker smoke tests, installer syntax, status smoke test, and package dry-run.
+- CI tests do not constitute a real Debnet/Deb3 hardware acceptance run. No physical two-Worker execution/disconnect test or live Kaggle download has been run.
 - Local-folder resources remain Worker-local; cross-Worker portability is provided through explicit artifact upload/download, not by pretending a host path is shared.
 - SQLite remains a single-Server persistence boundary. Object storage, multi-Server consensus, advanced soft-preference scheduling, scheduled routines, autonomous skill promotion, and the PR6 operator TUI are outside this PR.
