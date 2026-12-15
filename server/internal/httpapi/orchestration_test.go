@@ -731,7 +731,6 @@ func TestWorkerApprovalPauseReleasesRunAndReservationsBeforeDecision(t *testing.
 	response,payload:=orchestrationAdminRequest(t,client,server.URL,admin,"/v1/admin/work-assignments",http.MethodPost,map[string]any{
 		"title":"Restricted change","instructions":"Inspect and propose a change; request approval before execution.",
 		"agent_id":agentID,"policy_tier":"routine","max_attempts":2,"idempotency_key":"worker-approval-pause-01",
-		"resource_requirements":map[string]any{"cpu_millicores":1000,"memory_bytes":536870912},
 	})
 	if response.StatusCode!=http.StatusCreated{t.Fatalf("create Approval Assignment: status=%d body=%v",response.StatusCode,payload)}
 	assignmentID,_:=payload["id"].(string)
