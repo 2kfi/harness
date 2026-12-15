@@ -60,8 +60,8 @@ INSERT INTO schema_migrations(version,applied_at) VALUES(1,'2026-12-01T00:00:00Z
 	if err := applyMigrations(db); err != nil { t.Fatalf("reapply versioned migrations: %v", err) }
 
 	var version int
-	if err := db.QueryRow("SELECT MAX(version) FROM schema_migrations").Scan(&version); err != nil || version != 4 {
-		t.Fatalf("schema version = %d, err=%v; want version 4", version, err)
+	if err := db.QueryRow("SELECT MAX(version) FROM schema_migrations").Scan(&version); err != nil || version != 5 {
+		t.Fatalf("schema version = %d, err=%v; want version 5", version, err)
 	}
 	var nodeID, nodeName string
 	if err := db.QueryRow("SELECT id,name FROM nodes WHERE worker_id='wrk_existing'").Scan(&nodeID,&nodeName); err != nil {
@@ -112,8 +112,8 @@ func TestModelRegistryMigrationCreatesVersionedTables(t *testing.T) {
 		}
 	}
 	var version int
-	if err:=db.DB.QueryRow("SELECT MAX(version) FROM schema_migrations").Scan(&version);err!=nil || version != 4 {
-		t.Fatalf("schema version=%d err=%v, want 3",version,err)
+	if err:=db.DB.QueryRow("SELECT MAX(version) FROM schema_migrations").Scan(&version);err!=nil || version != 5 {
+		t.Fatalf("schema version=%d err=%v, want 5",version,err)
 	}
 }
 
@@ -128,7 +128,7 @@ func TestSecretVaultMigrationCreatesVersionAndGrantTables(t *testing.T) {
 		}
 	}
 	var version int
-	if err:=db.DB.QueryRow("SELECT MAX(version) FROM schema_migrations").Scan(&version);err!=nil || version!=4 {
-		t.Fatalf("schema version=%d err=%v, want 4",version,err)
+	if err:=db.DB.QueryRow("SELECT MAX(version) FROM schema_migrations").Scan(&version);err!=nil || version!=5 {
+		t.Fatalf("schema version=%d err=%v, want 5",version,err)
 	}
 }
