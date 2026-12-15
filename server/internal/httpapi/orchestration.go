@@ -353,7 +353,13 @@ func insertRunAndClaim(ctx context.Context,tx *sql.Tx,assignmentID,workerID,agen
 	_,err=tx.ExecContext(ctx,`INSERT INTO work_runs(id,assignment_id,worker_id,agent_id,computer_id,state,attempt,model_profile_id,model_profile_revision,provider_dialect,provider_model_id,created_at,updated_at) VALUES(?,?,?,?,?,'claimed',?,?,?,?,?,?,?)`,
 		runID,assignmentID,workerID,agentID,computerID,attemptNo,profileID,profileRev,dialect,modelID,now.Format(time.RFC3339Nano),now.Format(time.RFC3339Nano))
 	if err!=nil{return nil,err}
-	if err=insertAssignmentEvent(tx,ctx,assignmentID,runID,"claim:"+runID,"claimed","worker",workerID,map[string]any{"agent_id":agentID,"worker_id":workerID,"lease_expires_at":expires.Format(time.RFC3339Nano)});err!=nil{return nil,err}
+	var requirementsJSON string
+	_ = tx.QueryRowContext(ctx,"SELECT resource_requirements_json FROM work_assignments WHERE id=?",assignmentID).Scan(&requirementsJSON)
+	resources:=decodeObject(requirementsJSON)
+	cpu,memory,disk,vram:=int64(resources["cpu_millicores"].(float64)),int64(resources["memory_bytes"].(float64)),int64(resources["disk_bytes"].(float64)),int64(resources["vram_bytes"].(float64))
+	reservationID,err:=randomID("rsv");if err!=nil{return nil,err}
+	if _,err=tx.ExecContext(ctx,"INSERT INTO resource_reservations(id,assignment_id,worker_id,cpu_millicores,memory_bytes,disk_bytes,vram_bytes,created_at) VALUES(?,?,?,?,?,?,?,?)",reservationID,assignmentID,workerID,cpu,memory,disk,vram,now.Format(time.RFC3339Nano));err!=nil{return nil,err}
+	if err=insertAssignmentEvent(tx,ctx,assignmentID,runID,"claim:"+runID,"claimed","worker",workerID,map[string]any{"agent_id":agentID,"worker_id":workerID,"lease_expires_at":expires.Format(time.RFC3339Nano),"reservation_id":reservationID});err!=nil{return nil,err}
 	return map[string]any{"run_id":runID,"attempt":attemptNo,"lease_expires_at":expires.Format(time.RFC3339Nano),"model_profile_id":profileID,"model_profile_revision":profileRev,"provider_dialect":dialect,"provider_model_id":modelID},nil
 }
 
@@ -537,6 +543,7 @@ func (s *Server) failAssignment(w http.ResponseWriter,r *http.Request){
 func (s *Server) sendAgentMessage(w http.ResponseWriter,r *http.Request) {
 	if !allowJSON(w,r){return}
 	var input struct {
+		FromAgentID string `json:"from_agent_id"`
 		ToAgentID string `json:"to_agent_id"`
 		Kind string `json:"kind"`
 		Body string `json:"body"`
@@ -547,21 +554,14 @@ func (s *Server) sendAgentMessage(w http.ResponseWriter,r *http.Request) {
 		IdempotencyKey string `json:"idempotency_key"`
 	}
 	allowed:=map[string]bool{"message":true,"task_request":true,"delegation":true,"help_request":true,"blocker":true,"review_request":true,"artifact_ready":true,"approval_request":true,"task_completed":true,"status_update":true}
-	if decodeJSON(r,&input,32*1024)!=nil||!validIdentifier(input.ToAgentID,128)||!allowed[input.Kind]||requireText(input.Body,8000,"body")!=nil||!validIdentifier(input.IdempotencyKey,128)||len(input.ArtifactIDs)>32{
+	if decodeJSON(r,&input,32*1024)!=nil||!validIdentifier(input.FromAgentID,128)||!validIdentifier(input.ToAgentID,128)||!allowed[input.Kind]||requireText(input.Body,8000,"body")!=nil||!validIdentifier(input.IdempotencyKey,128)||len(input.ArtifactIDs)>32{
 		writeError(w,400,"invalid_agent_message","Target Agent, supported kind, bounded body and idempotency key are required.",false);return
 	}
-	workerID:=workerIDFromContext(r);var senderState,targetState,senderWorker string
-	if err:=s.db.DB.QueryRowContext(r.Context(),"SELECT state,home_worker_id FROM agents WHERE id=?",inputFromAgentID(r)).Scan(&senderState,&senderWorker);err!=nil{
-		writeError(w,403,"sender_agent_invalid","Sender Agent is not registered.",false);return
-	}
-	_ = targetState
-	_ = senderState
-	_ = senderWorker
-	// The sender identity is supplied by the enrolled Worker only after the
-	// server verifies that the Agent is assigned to that Worker.
-	var fromAgentID string
-	if err:=s.db.DB.QueryRowContext(r.Context(),"SELECT id FROM agents WHERE home_worker_id=? AND state='active' ORDER BY created_at,id LIMIT 1",workerID).Scan(&fromAgentID);err!=nil{
-		writeError(w,403,"sender_agent_required","Worker has no active Agent identity for this message.",false);return
+	workerID:=workerIDFromContext(r)
+	fromAgentID:=input.FromAgentID
+	var senderState,senderWorker string
+	if err:=s.db.DB.QueryRowContext(r.Context(),"SELECT state,home_worker_id FROM agents WHERE id=?",fromAgentID).Scan(&senderState,&senderWorker);err!=nil||senderState!="active"||senderWorker!=workerID{
+		writeError(w,403,"sender_agent_invalid","Sender Agent must be active and assigned to the authenticated Worker.",false);return
 	}
 	now:=time.Now().UTC().Format(time.RFC3339Nano)
 	if input.WorkspaceID!="" {
@@ -601,13 +601,6 @@ func (s *Server) sendAgentMessage(w http.ResponseWriter,r *http.Request) {
 	_=insertAssignmentEvent(s.db.DB,r.Context(),input.AssignmentID,input.RunID,"message:"+id,"agent.message","worker",workerID,map[string]any{"message_id":id,"to_agent_id":input.ToAgentID,"kind":input.Kind})
 	s.recordAudit("worker",workerID,"agent.message_sent",id,map[string]any{"from_agent_id":fromAgentID,"to_agent_id":input.ToAgentID,"kind":input.Kind})
 	writeJSON(w,201,map[string]any{"id":id,"from_agent_id":fromAgentID,"to_agent_id":input.ToAgentID,"kind":input.Kind,"created_at":now})
-}
-
-func inputFromAgentID(r *http.Request) string {
-	// Worker authentication does not carry a caller-selected Agent ID. This
-	// intentionally returns a sentinel; the Worker-to-Agent binding is resolved
-	// from the authenticated Worker in sendAgentMessage.
-	return ""
 }
 
 func (s *Server) listAgentMessages(w http.ResponseWriter,r *http.Request) {
