@@ -306,14 +306,24 @@ func (s *Server) createWorkAssignment(w http.ResponseWriter,r *http.Request) {
 		MaxAttempts int `json:"max_attempts"`;IdempotencyKey string `json:"idempotency_key"`
 		DeadlineAt string `json:"deadline_at"`;RequiredCapabilities []string `json:"required_capabilities"`
 		ResourceRequirements map[string]int64 `json:"resource_requirements"`
+		SecretRefs []struct { EnvironmentName string `json:"environment_name"`; SecretRefID string `json:"secret_ref_id"`; Purpose string `json:"purpose"` } `json:"secret_refs"`
 	}
 	if decodeJSON(r,&input,64*1024)!=nil||requireText(input.Title,200,"title")!=nil||requireText(input.Instructions,16000,"instructions")!=nil||
 		(input.AgentID=="")== (input.TeamID=="") || !validPolicyTier(input.PolicyTier) || input.MaxAttempts<1||input.MaxAttempts>10||
-		!validIdentifier(input.IdempotencyKey,128)||len(input.RequiredCapabilities)>64||len(input.ResourceRequirements)>16 {
+		!validIdentifier(input.IdempotencyKey,128)||len(input.RequiredCapabilities)>64||len(input.ResourceRequirements)>16||len(input.SecretRefs)>16 {
 		writeError(w,400,"invalid_assignment","Title, instructions, exactly one target, policy tier, idempotency key, and bounded limits are required.",false);return
 	}
 	for _,capability:=range input.RequiredCapabilities{if !validIdentifier(capability,96){writeError(w,400,"invalid_capability_requirement","Capability names must be short identifiers.",false);return}}
 	for key,value:=range input.ResourceRequirements{if !map[string]bool{"cpu_millicores":true,"memory_bytes":true,"disk_bytes":true,"vram_bytes":true,"pids":true}[key]||value<0||value>1<<60{writeError(w,400,"invalid_resource_requirements","Resource requirements contain an unsupported or invalid limit.",false);return}}
+	seenSecretEnv:=map[string]bool{}
+	for _,secret:=range input.SecretRefs {
+		validEnv:=len(secret.EnvironmentName)>0&&len(secret.EnvironmentName)<=64
+		for i,ch:=range secret.EnvironmentName { if !(ch>='A'&&ch<='Z'||i>0&&ch>='0'&&ch<='9'||i>0&&ch=='_') { validEnv=false;break } }
+		if !validEnv||seenSecretEnv[secret.EnvironmentName]||!strings.HasPrefix(secret.SecretRefID,"sec_")||len(secret.SecretRefID)>128||secret.Purpose!="workload_env:"+secret.EnvironmentName {
+			writeError(w,400,"invalid_assignment_secret","Assignment secret references require unique environment names, Secret IDs, and matching workload_env purposes.",false);return
+		}
+		seenSecretEnv[secret.EnvironmentName]=true
+	}
 	deadline:=""
 	if input.DeadlineAt!=""{parsed,err:=time.Parse(time.RFC3339,input.DeadlineAt);if err!=nil||!parsed.After(time.Now()){writeError(w,400,"invalid_deadline","Deadline must be a future RFC3339 timestamp.",false);return};deadline=parsed.UTC().Format(time.RFC3339Nano)}
 	user:=userFromContext(r)
@@ -333,8 +343,8 @@ func (s *Server) createWorkAssignment(w http.ResponseWriter,r *http.Request) {
 	id,err:=randomID("asgn");if err!=nil{writeError(w,500,"internal_error","Could not create Assignment.",true);return}
 	state:="queued";if input.PolicyTier=="protected"{state="awaiting_approval"}
 	now:=time.Now().UTC().Format(time.RFC3339Nano)
-	_,err=s.db.DB.ExecContext(r.Context(),`INSERT INTO work_assignments(id,title,instructions,workspace_id,agent_id,team_id,state,policy_tier,max_attempts,idempotency_key,created_by,required_capabilities_json,resource_requirements_json,deadline_at,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-		id,strings.TrimSpace(input.Title),input.Instructions,input.WorkspaceID,input.AgentID,input.TeamID,state,input.PolicyTier,input.MaxAttempts,input.IdempotencyKey,user.ID,jsonBytes(input.RequiredCapabilities),jsonBytes(input.ResourceRequirements),deadline,now,now)
+	_,err=s.db.DB.ExecContext(r.Context(),`INSERT INTO work_assignments(id,title,instructions,workspace_id,agent_id,team_id,state,policy_tier,max_attempts,idempotency_key,created_by,required_capabilities_json,resource_requirements_json,secret_refs_json,deadline_at,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		id,strings.TrimSpace(input.Title),input.Instructions,input.WorkspaceID,input.AgentID,input.TeamID,state,input.PolicyTier,input.MaxAttempts,input.IdempotencyKey,user.ID,jsonBytes(input.RequiredCapabilities),jsonBytes(input.ResourceRequirements),jsonBytes(input.SecretRefs),deadline,now,now)
 	if err!=nil{writeError(w,409,"assignment_conflict","Could not create Assignment.",false);return}
 	if err=insertAssignmentEvent(s.db.DB,r.Context(),id,"","created:"+id,"assignment.created","user",user.ID,map[string]any{"policy_tier":input.PolicyTier,"target_agent_id":input.AgentID,"target_team_id":input.TeamID});err!=nil{writeError(w,500,"internal_error","Could not record Assignment creation.",true);return}
 	if state=="awaiting_approval"{
