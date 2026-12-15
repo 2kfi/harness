@@ -20,6 +20,8 @@ export interface ComputerRecord {
   resources: ComputerResources;
   networkPolicy: "none";
   rootless: true;
+  /** Variable names only; values are never persisted in Computer metadata. */
+  requiredSecretEnvironmentKeys?: string[];
 }
 
 export interface CreateComputerInput {
@@ -27,6 +29,8 @@ export interface CreateComputerInput {
   kind: ComputerKind;
   image: string;
   resources?: Partial<ComputerResources>;
+  /** One-run workload credentials. Accepted only for disposable task Computers. */
+  secrets?: Record<string,string>;
   /** No caller-supplied host path, mount, runtime option, or Docker argument is accepted. */
 }
 
@@ -76,10 +80,10 @@ export interface ComputerManagerOptions {
 export interface ComputerManager {
   create(input:CreateComputerInput):Promise<ComputerRecord>;
   inspect(id:string):Promise<ComputerRecord>;
-  start(id:string):Promise<ComputerRecord>;
+  start(id:string,secrets?:Record<string,string>):Promise<ComputerRecord>;
   stop(id:string):Promise<ComputerRecord>;
-  reset(id:string):Promise<ComputerRecord>;
-  rebuild(id:string):Promise<ComputerRecord>;
+  reset(id:string,secrets?:Record<string,string>):Promise<ComputerRecord>;
+  rebuild(id:string,secrets?:Record<string,string>):Promise<ComputerRecord>;
   remove(id:string,options?:{purgePersistentState?:boolean}):Promise<void>;
   list():Promise<ComputerRecord[]>;
 }
