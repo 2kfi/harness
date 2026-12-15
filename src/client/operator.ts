@@ -68,6 +68,7 @@ export interface NodeDTO extends JsonObject {
   telemetry?: NodeTelemetryDTO;
   inventory_collected_at?: string;
   telemetry_sampled_at?: string;
+  telemetry_received_at?: string;
   telemetry_stale?: boolean;
 }
 export interface WorkerDTO extends JsonObject {
@@ -109,6 +110,7 @@ export interface TeamDTO extends JsonObject {
   name?: string;
   purpose?: string;
   coordinator_agent_id?: string;
+  communication_policy?: JsonObject;
   agent_ids?: string[];
   workspace_ids?: string[];
 }
@@ -297,6 +299,10 @@ export async function loadOperatorPage(api: ServerApiClient, view: OperatorView)
 export function formatNodeDetail(node: NodeDTO): string[] {
   const inventory = node.inventory ?? {};
   const telemetry = node.telemetry ?? {};
+  const telemetryStatus = !node.telemetry ? "unavailable"
+    : node.telemetry_stale === true || node.online === false ? "stale" : "current";
+  const freshness = telemetryStatus === "stale" ? "STALE "
+    : telemetryStatus === "unavailable" ? "unavailable · " : "";
   const os = inventory.os ?? {};
   const cpu = inventory.cpu ?? {};
   const memory = inventory.memory ?? {};
@@ -312,33 +318,37 @@ export function formatNodeDetail(node: NodeDTO): string[] {
     "CPU " + (cpu.model ?? "not reported") + " · " +
       (displayNumber(cpu.logical_cores) ?? "logical cores not reported") + " logical / " +
       (displayNumber(cpu.physical_cores) ?? "physical cores not reported"),
-    "CPU utilization " + (typeof telemetry.cpu_utilization === "number"
+    "CPU utilization " + freshness + (typeof telemetry.cpu_utilization === "number"
       ? telemetry.cpu_utilization.toFixed(1) + "%" : "not reported"),
-    "RAM " + formatBytes(memory.total_bytes) + " total · " +
+    "RAM " + formatBytes(memory.total_bytes) + " total · " + freshness +
       formatBytes(telemetry.memory_available_bytes) + " available",
-    "Swap " + formatBytes(memory.swap_total_bytes) + " total · " +
+    "Swap " + formatBytes(memory.swap_total_bytes) + " total · " + freshness +
       formatBytes(telemetry.swap_used_bytes) + " used",
     "Container runtime " + (runtime["kind"] ?? "not reported") + " " +
       (runtime["version"] ?? "") + " · rootless " + yesNo(runtime["rootless_enabled"]),
-    "Telemetry " + (node.telemetry_stale === true ? "STALE" : node.telemetry_sampled_at ?? "not reported"),
+    "Telemetry " + (telemetryStatus === "stale" ? "STALE · " + (node.telemetry_sampled_at ?? "sample time not reported")
+      : telemetryStatus === "unavailable" ? "unavailable · no sample stored"
+      : node.telemetry_sampled_at ?? "sample time not reported") +
+      " · received " + (node.telemetry_received_at ?? "not reported"),
     "Inventory collected " + (node.inventory_collected_at ?? "not reported"),
-    "Active computers " + numberOrUnknown(telemetry.active_computers) +
-      " · active runs " + numberOrUnknown(telemetry.active_runs),
-    "Reservations " + summarizeObject(telemetry.reserved ?? {}),
+    "Active computers " + freshness + numberOrUnknown(telemetry.active_computers) +
+      " · active runs " + freshness + numberOrUnknown(telemetry.active_runs),
+    "Reservations " + freshness + summarizeObject(telemetry.reserved ?? {}),
   ];
-  const gpuUsage = telemetry.gpus ?? [];
   const gpus = inventory.gpus ?? [];
-  if (!gpus.length) output.push("GPU not reported");
+  if (!gpus.length) output.push("GPU not reported (inventory unavailable)");
   for (const gpu of gpus) {
-    const usage = gpuUsage.find(item => item["index"] === gpu.index);
-    output.push("GPU " + (gpu.model ?? "unknown model") + " ×" +
-      (displayNumber(gpu.count) ?? "unknown count") + " · " + formatBytes(gpu.vram_bytes) +
-      " VRAM · " + (usage ? formatGpuUtil(usage["utilization"]) : "utilization not reported") +
-      " · " + (usage ? formatBytes(usage["available_vram_bytes"]) + " free VRAM" : "free VRAM not reported"));
+    output.push("GPU inventory · " + (gpu.model ?? "unknown model") + " ×" +
+      (displayNumber(gpu.count) ?? "unknown count") + " · " + formatBytes(gpu.vram_bytes) + " VRAM");
+  }
+  for (const usage of telemetry.gpus ?? []) {
+    output.push("GPU telemetry #" + numberOrUnknown(usage["index"]) + " · " + freshness +
+      formatGpuUtil(usage["utilization"]) + " · " +
+      formatBytes(usage["available_vram_bytes"]) + " free VRAM");
   }
   const storage = inventory.storage ?? [];
   if (!storage.length) output.push("Storage inventory not reported · " +
-    formatBytes(telemetry.storage_available_bytes) + " telemetry available");
+    freshness + formatBytes(telemetry.storage_available_bytes) + " telemetry available");
   for (const drive of storage) {
     output.push("Storage " + (drive.device ?? "device") + " · " +
       formatBytes(drive.available_bytes) + " available / " + formatBytes(drive.total_bytes) + " total");
@@ -346,10 +356,10 @@ export function formatNodeDetail(node: NodeDTO): string[] {
   for (const capability of inventory.capabilities ?? []) {
     const name = str(capability, "name") ?? "capability";
     output.push("Capability " + name + " · detected " + yesNo(capability["detected"]) +
-      " · supported " + yesNo(capability["supported"]) +
-      " · permitted " + yesNo(capability["permitted"]));
+      " · " + capabilityState(capability));
   }
-  if (node.telemetry_stale === true) output.push("Warning: telemetry values are stale and are not current measurements.");
+  if (telemetryStatus === "stale") output.push("Warning: telemetry values are historical and are not current measurements.");
+  if (telemetryStatus === "unavailable") output.push("Warning: telemetry is unavailable; no sample has been received.");
   if (node.sync_error) output.push("Sync error " + safe(node.sync_error));
   return output;
 }
@@ -400,6 +410,9 @@ async function loadFleet(api: ServerApiClient, page: OperatorPage): Promise<void
     const memory = obj(inventory, "memory");
     const runtime = obj(inventory, "container_runtime");
     const online = node["online"] === true;
+    const telemetryStatus = !isRecord(node["telemetry"]) ? "unavailable"
+      : node["telemetry_stale"] === true || !online ? "stale" : "current";
+    const telemetryFreshness = telemetryMarkFor(telemetryStatus);
     page.rows.push((str(node, "name") ?? "Unnamed Node") + "  " + (online ? "● online" : "○ offline") + "  [" + id + "]");
     page.rows.push("  Worker " + (workerId ?? "not linked") + " · sync " + (str(node, "sync_status") ?? str(worker, "sync_status") ?? "not reported") +
       " · applied revision " + (displayNumber(worker?.["applied_version"]) ?? "not reported"));
@@ -408,30 +421,41 @@ async function loadFleet(api: ServerApiClient, page: OperatorPage): Promise<void
     page.rows.push("  CPU " + (str(cpu, "model") ?? "not reported") +
       " · " + (displayNumber(cpu["logical_cores"]) ?? "cores not reported") +
       " logical / " + (displayNumber(cpu["physical_cores"]) ?? "physical cores not reported") +
-      " · " + formatPercent(telemetry["cpu_utilization"]));
+      " · " + telemetryFreshness + formatPercent(telemetry["cpu_utilization"]));
     page.rows.push("  RAM " + formatBytes(memory["total_bytes"]) + " total · " +
-      formatBytes(telemetry["memory_available_bytes"]) + " available · swap " +
-      formatBytes(memory["swap_total_bytes"]) + " total / " + formatBytes(telemetry["swap_used_bytes"]) + " used");
+      telemetryFreshness + formatBytes(telemetry["memory_available_bytes"]) + " available · swap " +
+      formatBytes(memory["swap_total_bytes"]) + " total / " + telemetryFreshness + formatBytes(telemetry["swap_used_bytes"]) + " used");
     const gpus = arr(inventory, "gpus");
+    const gpuUsage = arr(telemetry, "gpus");
     if (gpus.length) {
       for (const gpu of gpus) page.rows.push("  GPU " + (str(gpu, "model") ?? "unknown model") +
         " ×" + (displayNumber(gpu["count"]) ?? "unknown") + " · " + formatBytes(gpu["vram_bytes"]) + " VRAM");
-    } else page.rows.push("  GPU not reported");
+    } else if (!gpuUsage.length) page.rows.push("  GPU not reported");
+    for (const usage of gpuUsage) page.rows.push("  GPU #" + numberOrUnknown(usage["index"]) +
+      " telemetry · " + telemetryMarkFor(telemetryStatus) + formatGpuUtil(usage["utilization"]) +
+      " · " + formatBytes(usage["available_vram_bytes"]) + " free VRAM");
     const storage = arr(inventory, "storage");
     if (storage.length) {
       for (const drive of storage) page.rows.push("  Storage " + (str(drive, "device") ?? "device") + " · " +
         formatBytes(drive["available_bytes"]) + " available / " + formatBytes(drive["total_bytes"]) + " total");
     } else {
-      page.rows.push("  Storage " + formatBytes(telemetry["storage_available_bytes"]) + " available · inventory not reported");
+      page.rows.push("  Storage " + (telemetryStatus === "stale" ? "STALE " : telemetryStatus === "unavailable" ? "unavailable · " : "") +
+        formatBytes(telemetry["storage_available_bytes"]) + " available · inventory not reported");
     }
-    page.rows.push("  Runtime " + (str(runtime, "name") ?? str(runtime, "version") ?? "not reported") +
+    page.rows.push("  Inventory collected " + (str(node, "inventory_collected_at") ?? "not reported"));
+    page.rows.push("  Runtime " + (str(runtime, "kind") ?? "not reported") +
+      (str(runtime, "version") ? " " + str(runtime, "version") : "") +
       " · capabilities " + capabilityNames(inventory["capabilities"]));
-    page.rows.push("  Active computers " + numberOrUnknown(telemetry["active_computers"]) +
-      " · active runs " + numberOrUnknown(telemetry["active_runs"]) +
-      " · reservations " + summarizeObject(isRecord(telemetry["reserved"]) ? telemetry["reserved"] : {}));
+    const telemetryMark = telemetryStatus === "stale" ? "STALE " : telemetryStatus === "unavailable" ? "unavailable · " : "";
+    page.rows.push("  Active computers " + telemetryMark + numberOrUnknown(telemetry["active_computers"]) +
+      " · active runs " + telemetryMark + numberOrUnknown(telemetry["active_runs"]) +
+      " · reservations " + telemetryMark + summarizeObject(isRecord(telemetry["reserved"]) ? telemetry["reserved"] : {}));
     page.rows.push("  Last seen " + (str(node, "last_seen_at") ?? "not reported") +
-      " · telemetry " + (node["telemetry_stale"] === true ? "STALE" : str(node, "telemetry_sampled_at") ?? "not reported"));
-    if (node["telemetry_stale"] === true) page.rows.push("  ⚠ Telemetry is stale; live resource values are not current.");
+      " · telemetry " + (telemetryStatus === "stale" ? "STALE · " + (str(node, "telemetry_sampled_at") ?? "sample time not reported")
+        : telemetryStatus === "unavailable" ? "unavailable · no sample stored"
+        : str(node, "telemetry_sampled_at") ?? "sample time not reported"));
+    if (telemetryStatus === "stale") page.rows.push("  ⚠ Telemetry is stale; shown values are historical, not current.");
+    if (telemetryStatus === "unavailable") page.rows.push("  ⚠ Telemetry is unavailable; no sample has been received.");
     const syncError = str(node, "sync_error") ?? str(worker, "sync_error");
     if (syncError) page.rows.push("  Sync error " + safe(syncError));
     page.rows.push("");
@@ -483,7 +507,7 @@ async function loadTeams(api: ServerApiClient, page: OperatorPage): Promise<void
     page.rows.push("  Members " + (names.join(", ") || "none"));
     page.rows.push("  Workspaces " + (strings(team["workspace_ids"]).join(", ") || "none"));
     page.rows.push("  Active work " + (str(task, "title") ?? "none"));
-    page.rows.push("  Communication policy " + "not exposed by the current Team API.");
+    page.rows.push("  Communication policy " + summarizeObject(obj(team, "communication_policy")));
     page.rows.push("");
   }
   if (!teams.length) page.rows.push("No Teams are registered.");
@@ -546,14 +570,23 @@ async function loadModels(api: ServerApiClient, page: OperatorPage): Promise<voi
   }
   page.rows.push("");
   page.rows.push("WORKER ASSIGNMENTS");
-  for (const worker of workers) {
+  const assignments = await Promise.all(workers.slice(0, 100).map(async worker => {
     const id = str(worker, "id") ?? "";
-    let assignment: JsonObject | undefined;
+    if (!id) return { worker, assignment: undefined as JsonObject | undefined };
     try {
-      assignment = await api.get<JsonObject>("/v1/admin/workers/" + encodeURIComponent(id) + "/model-assignment");
+      return {
+        worker,
+        assignment: await api.get<JsonObject>("/v1/admin/workers/" + encodeURIComponent(id) + "/model-assignment"),
+      };
     } catch (error) {
-      if (!(error instanceof Error && "status" in error && (error as { status?: number }).status === 404)) throw error;
+      if (error instanceof Error && "status" in error && (error as { status?: number }).status === 404) {
+        return { worker, assignment: undefined as JsonObject | undefined };
+      }
+      throw error;
     }
+  }));
+  for (const { worker, assignment } of assignments) {
+    const id = str(worker, "id") ?? "";
     const applied = obj(assignment, "applied");
     page.rows.push("  " + (str(worker, "name") ?? id) + " · " + (str(worker, "status") ?? "unknown") +
       " · desired " + (str(assignment, "profile_name") ?? "unassigned") +
@@ -600,16 +633,17 @@ async function loadActivity(api: ServerApiClient, page: OperatorPage): Promise<v
     type: str(item, "action") ?? "audit",
     actor: str(item, "actor_id") ?? str(item, "actor_type") ?? "unknown",
   }));
-  for (const assignment of assignments.slice(0, 25)) {
+  const batches = await Promise.all(assignments.slice(0, 25).map(async assignment => {
     const id = str(assignment, "id");
-    if (!id) continue;
+    if (!id) return [];
     const result = await api.get<JsonObject>("/v1/admin/activity?assignment_id=" + encodeURIComponent(id));
-    events.push(...arr(result, "events").map(item => ({
+    return arr(result, "events").map(item => ({
       ...item,
       type: str(item, "type") ?? "assignment.event",
       assignment_id: id,
-    })));
-  }
+    }));
+  }));
+  for (const batch of batches) events.push(...batch);
   events.sort((a, b) => (dateValue(str(b, "created_at")) - dateValue(str(a, "created_at"))));
   for (const event of events.slice(0, 100)) {
     const kind = str(event, "type") ?? str(event, "action") ?? "event";
@@ -622,6 +656,9 @@ async function loadActivity(api: ServerApiClient, page: OperatorPage): Promise<v
     else if (Object.keys(details).length) page.rows.push("  " + summarizeObject(details));
   }
   if (!events.length) page.rows.push("No Activity events have been recorded.");
+  page.rows.push(api.canAdminister
+    ? "Press N to create a durable Assignment; placement and execution remain Server/Worker-owned."
+    : "Assignment creation requires an authorized Server administrator.");
 }
 
 async function loadMessages(api: ServerApiClient, page: OperatorPage): Promise<void> {
@@ -640,14 +677,29 @@ async function loadMessages(api: ServerApiClient, page: OperatorPage): Promise<v
 }
 
 async function loadApprovals(api: ServerApiClient, page: OperatorPage): Promise<void> {
-  const approvals = await api.list<ApprovalDTO>("/v1/admin/approvals", "approvals");
+  const [approvals, assignments, computers, nodes] = await Promise.all([
+    api.list<ApprovalDTO>("/v1/admin/approvals", "approvals"),
+    api.list<AssignmentDTO>("/v1/admin/work-assignments?limit=100", "assignments"),
+    api.list<ComputerDTO>("/v1/admin/computers?limit=100", "computers"),
+    api.list<NodeDTO>("/v1/admin/nodes?limit=100", "nodes"),
+  ]);
+  const assignmentById = new Map(assignments.map(item => [item.id, item] as const));
+  const computerById = new Map(computers.map(item => [item.id, item] as const));
+  const nodeByWorkerId = new Map(nodes.filter(item => item.worker_id).map(item => [item.worker_id!, item] as const));
   for (const approval of approvals) {
     const pending = str(approval, "status") === "pending";
+    const assignment = approval.assignment_id ? assignmentById.get(approval.assignment_id) : undefined;
+    const computerId = assignment?.computer_id;
+    const computer = computerId ? computerById.get(computerId) : undefined;
+    const workerId = approval.worker_id ?? assignment?.assigned_worker_id;
+    const nodeId = computer?.node_id ?? (workerId ? nodeByWorkerId.get(workerId)?.id : undefined);
     page.rows.push((pending ? "● PENDING  " : "○ " + (str(approval, "status") ?? "unknown") + "  ") +
       (str(approval, "operation") ?? "operation") + " · " + (str(approval, "requested_at") ?? "time unavailable"));
     page.rows.push("  Agent " + (str(approval, "agent_name") ?? str(approval, "requested_by_agent_id") ?? "unknown") +
-      " · Node/Worker " + (str(approval, "worker_id") ?? "not reported") +
+      " · Worker " + (workerId ?? "not reported") +
       " · Assignment " + (str(approval, "assignment_id") ?? "not reported"));
+    page.rows.push("  Node " + (nodeId ?? "not reported") +
+      " · Computer " + (str(computer, "name") ?? computerId ?? "not assigned"));
     page.rows.push("  Risk / policy reason: " + (str(approval, "risk_reason") ?? "not reported"));
     page.rows.push("  Exact scope: " + summarizeObject(obj(approval, "details")));
     if (!pending) page.rows.push("  Decision " + (str(approval, "decided_by") ?? "not reported") +
@@ -731,15 +783,34 @@ function formatPercent(value: unknown): string {
   return typeof value === "number" && Number.isFinite(value) ? value.toFixed(1) + "% CPU" : "CPU utilization not reported";
 }
 
+function telemetryMarkFor(status: "current" | "stale" | "unavailable"): string {
+  return status === "stale" ? "STALE " : status === "unavailable" ? "unavailable · " : "";
+}
+
 function formatGpuUtil(value: unknown): string {
   return typeof value === "number" && Number.isFinite(value) ? value.toFixed(1) + "% utilization" : "utilization not reported";
+}
+
+function capabilityState(value: JsonObject): string {
+  if (value["supported"] === false) return "unsupported";
+  if (value["available"] === false) return "unavailable";
+  if (value["permitted"] === false) return "not permitted";
+  if (value["available"] === true) return "available";
+  return "status not reported";
 }
 
 function capabilityNames(value: unknown): string {
   if (!Array.isArray(value) || value.length === 0) return "not reported";
   return value.slice(0, 8).map(item => {
     if (typeof item === "string") return item;
-    return isRecord(item) ? String(item["name"] ?? item["kind"] ?? "capability") : "capability";
+    if (!isRecord(item)) return "capability";
+    const name = String(item["name"] ?? item["kind"] ?? "capability");
+    const state = item["supported"] === false ? "unsupported"
+      : item["available"] === false ? "unavailable"
+      : item["permitted"] === false ? "not permitted"
+      : item["available"] === true ? "available"
+      : "status not reported";
+    return name + " (" + state + ")";
   }).join(", ");
 }
 
@@ -781,7 +852,7 @@ function safe(value: string): string {
   return value
     .replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, "")
     .replace(/Bearer\s+[A-Za-z0-9._~-]{8,}/gi, "Bearer [REDACTED]")
-    .replace(/((?:api[_-]?key|token|password|secret)[A-Za-z0-9_-]*\s*[:=]\s*)[^\s,;]+/gi, "$1[REDACTED]")
+    .replace(/((?:api[_-]?key|token|password|secret|authorization)[A-Za-z0-9_-]*\s*[:=]\s*)[^\s,;]+/gi, "$1[REDACTED]")
     .replace(/\bsk-[A-Za-z0-9_-]{12,}\b/g, "[REDACTED]");
 }
 

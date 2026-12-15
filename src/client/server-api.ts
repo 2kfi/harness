@@ -1,9 +1,20 @@
+import { randomUUID } from "node:crypto";
 import type { JsonObject } from "./types.js";
 
 export interface ServerApiOptions {
   baseUrl: string;
   fetchImpl?: typeof fetch;
   requestTimeoutMs?: number;
+}
+
+export interface CreateWorkAssignmentInput {
+  title: string;
+  instructions: string;
+  agent_id?: string;
+  team_id?: string;
+  workspace_id?: string;
+  policy_tier: "routine" | "restricted" | "protected";
+  max_attempts: number;
 }
 
 export interface ServerUser extends JsonObject {
@@ -151,6 +162,27 @@ export class ServerApiClient {
     );
   }
 
+  async createWorkAssignment(input: CreateWorkAssignmentInput, signal?: AbortSignal): Promise<JsonObject> {
+    this.requireAdministrator();
+    const hasAgent = Boolean(input.agent_id?.trim());
+    const hasTeam = Boolean(input.team_id?.trim());
+    if (!input.title.trim() || !input.instructions.trim() || hasAgent === hasTeam ||
+      !Number.isInteger(input.max_attempts) || input.max_attempts < 1 || input.max_attempts > 10) {
+      throw new Error("Assignment title, instructions, exactly one Agent or Team target, and a valid attempt limit are required.");
+    }
+    const body: JsonObject = {
+      title: input.title.trim(),
+      instructions: input.instructions,
+      policy_tier: input.policy_tier,
+      max_attempts: input.max_attempts,
+      idempotency_key: randomUUID(),
+    };
+    if (hasAgent) body["agent_id"] = input.agent_id!.trim();
+    if (hasTeam) body["team_id"] = input.team_id!.trim();
+    if (input.workspace_id?.trim()) body["workspace_id"] = input.workspace_id.trim();
+    return this.post<JsonObject>("/v1/admin/work-assignments", body, signal);
+  }
+
   async decideApproval(
     approvalId: string,
     decision: "approve" | "deny",
@@ -288,7 +320,7 @@ function isRecord(value: unknown): value is JsonObject {
 function redact(value: string): string {
   return value
     .replace(/Bearer\s+[A-Za-z0-9._~-]{8,}/gi, "Bearer [REDACTED]")
-    .replace(/((?:api[_-]?key|token|password|secret)[A-Za-z0-9_-]*\s*[:=]\s*)[^\s,;]+/gi, "$1[REDACTED]");
+    .replace(/((?:api[_-]?key|token|password|secret|authorization)[A-Za-z0-9_-]*\s*[:=]\s*)[^\s,;]+/gi, "$1[REDACTED]");
 }
 
 function safeErrorMessage(error: unknown): string {

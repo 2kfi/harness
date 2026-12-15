@@ -43,6 +43,18 @@ test("Server login keeps the cookie in memory and sends CSRF on mutations", asyn
       assert.deepEqual(JSON.parse(body ?? "{}"), { model_profile_id: "mdl_1" });
       return response({ ok: true, profile_revision: "3" });
     }
+    if (url.pathname === "/v1/admin/work-assignments" && init.method === "POST") {
+      assert.equal(headers.get("cookie"), "harness_server_session=session-one");
+      assert.equal(headers.get("x-csrf-token"), "csrf-one");
+      const posted = JSON.parse(body ?? "{}") as Record<string, unknown>;
+      assert.equal(posted["title"], "Review repository");
+      assert.equal(posted["agent_id"], "agt_1");
+      assert.equal(posted["workspace_id"], "wsp_1");
+      assert.equal(posted["policy_tier"], "restricted");
+      assert.equal(posted["max_attempts"], 3);
+      assert.match(String(posted["idempotency_key"]), /^[0-9a-f-]{36}$/i);
+      return response({ id: "asgn_1", state: "queued" }, 201);
+    }
     return response({ error: { code: "not_found", message: "not found", retryable: false } }, 404);
   };
 
@@ -53,9 +65,19 @@ test("Server login keeps the cookie in memory and sends CSRF on mutations", asyn
   assert.deepEqual(await api.list("/v1/admin/workers", "workers"), [{ id: "wrk_1", name: "Debnet" }]);
   const result = await api.assignWorkerModel("wrk_1", "mdl_1");
   assert.equal(result["profile_revision"], "3");
-  assert.equal(calls.length, 3);
+  const assignment = await api.createWorkAssignment({
+    title: "Review repository",
+    instructions: "Review the selected repository for security and quality issues.",
+    agent_id: "agt_1",
+    workspace_id: "wsp_1",
+    policy_tier: "restricted",
+    max_attempts: 3,
+  });
+  assert.equal(assignment["id"], "asgn_1");
+  assert.equal(calls.length, 4);
   assert.equal(calls[1]?.headers.get("cookie"), "harness_server_session=session-one");
   assert.equal(calls[2]?.headers.get("x-csrf-token"), "csrf-one");
+  assert.equal(calls[3]?.headers.get("x-csrf-token"), "csrf-one");
 
   api.clearSession();
   assert.equal(api.authenticated, false);
@@ -79,6 +101,13 @@ test("non-administrator sessions cannot invoke privileged mutations", async () =
   assert.equal(api.canAdminister, false);
   await assert.rejects(api.assignWorkerModel("wrk_1", "mdl_1"), /administrator/);
   await assert.rejects(api.decideApproval("apr_1", "approve", "ok"), /administrator/);
+  await assert.rejects(api.createWorkAssignment({
+    title: "Task",
+    instructions: "Do work",
+    agent_id: "agt_1",
+    policy_tier: "routine",
+    max_attempts: 1,
+  }), /administrator/);
   assert.equal(calls, 1, "privileged mutations must be rejected before issuing HTTP requests");
 });
 
@@ -124,3 +153,36 @@ test("Server URL can be supplied through the external client configuration", asy
     await fs.rm(configRoot, { recursive: true, force: true });
   }
 });
+
+test("Assignment creation validates target exclusivity and attempt bounds before making a request", async () => {
+  let postCount = 0;
+  const fetchImpl: typeof fetch = async (input, init = {}) => {
+    const url = new URL(String(input));
+    if (url.pathname === "/v1/auth/login") {
+      return response({
+        user: { id: "usr_1", username: "admin", role: "administrator", csrf_token: "csrf-one" },
+      }, 200, { "set-cookie": "harness_server_session=session-one; Path=/; HttpOnly" });
+    }
+    if (url.pathname === "/v1/admin/work-assignments" && init.method === "POST") postCount++;
+    return response({ id: "asgn_1" }, 201);
+  };
+  const api = new ServerApiClient({ baseUrl: "https://harness.example", fetchImpl });
+  await api.login("admin", "password");
+  await assert.rejects(api.createWorkAssignment({
+    title: "Ambiguous",
+    instructions: "Choose a target",
+    agent_id: "agt_1",
+    team_id: "team_1",
+    policy_tier: "routine",
+    max_attempts: 1,
+  }), /exactly one Agent or Team/);
+  await assert.rejects(api.createWorkAssignment({
+    title: "Invalid retries",
+    instructions: "Retry bound is invalid",
+    team_id: "team_1",
+    policy_tier: "routine",
+    max_attempts: 11,
+  }), /valid attempt limit/);
+  assert.equal(postCount, 0);
+});
+

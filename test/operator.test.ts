@@ -123,3 +123,105 @@ test("Node detail renders inventory separately from telemetry and preserves miss
   assert.ok(lines.some(line => line.includes("GPU not reported")));
   assert.ok(lines.some(line => line.includes("not reported")));
 });
+
+test("Fleet distinguishes missing telemetry from stale telemetry on an offline Node", async () => {
+  const fetchImpl: typeof fetch = async input => {
+    const url = new URL(String(input));
+    if (url.pathname === "/v1/auth/login") {
+      return json({ user: { id: "usr_1", username: "admin", role: "administrator", csrf_token: "csrf" } },
+        { "set-cookie": "harness_server_session=operator-session; Path=/; HttpOnly" });
+    }
+    if (url.pathname === "/v1/admin/nodes") {
+      return json({ nodes: [{
+        id: "node_offline",
+        name: "Disconnected",
+        online: false,
+        inventory: { cpu: { model: "Atom D410" }, memory: { total_bytes: 1024 }, gpus: [], storage: [] },
+        telemetry: null,
+        telemetry_stale: false,
+      }] });
+    }
+    if (url.pathname === "/v1/admin/workers") return json({ workers: [] });
+    return json({});
+  };
+  const api = new ServerApiClient({ baseUrl: "https://harness.example", fetchImpl });
+  await api.login("admin", "password");
+  const page = await loadOperatorPage(api, "fleet");
+  assert.ok(page.rows.some(row => row.includes("unavailable · no sample stored")));
+  assert.ok(page.rows.some(row => row.includes("Telemetry is unavailable")));
+  assert.ok(!page.rows.some(row => row.includes("Telemetry is stale")));
+});
+
+test("Teams view renders the Server-reported communication policy", async () => {
+  const fetchImpl: typeof fetch = async input => {
+    const url = new URL(String(input));
+    if (url.pathname === "/v1/auth/login") {
+      return json({ user: { id: "usr_1", username: "admin", role: "administrator", csrf_token: "csrf" } },
+        { "set-cookie": "harness_server_session=operator-session; Path=/; HttpOnly" });
+    }
+    if (url.pathname === "/v1/admin/teams") {
+      return json({ teams: [{
+        id: "team_1",
+        name: "Review Team",
+        purpose: "Review project changes",
+        coordinator_agent_id: "agt_1",
+        agent_ids: ["agt_1"],
+        workspace_ids: ["wsp_1"],
+        communication_policy: { allow_peer_messages: true, require_review_for_handoff: true },
+      }] });
+    }
+    if (url.pathname === "/v1/admin/agents") {
+      return json({ agents: [{ id: "agt_1", name: "Reviewer" }] });
+    }
+    if (url.pathname === "/v1/admin/work-assignments") return json({ assignments: [] });
+    return json({});
+  };
+  const api = new ServerApiClient({ baseUrl: "https://harness.example", fetchImpl });
+  await api.login("admin", "password");
+  const page = await loadOperatorPage(api, "teams");
+  const output = page.rows.join("\\n");
+  assert.match(output, /Review Team/);
+  assert.match(output, /allow_peer_messages=true/);
+  assert.match(output, /require_review_for_handoff=true/);
+});
+
+test("Approvals view resolves the related Worker, Node and Computer from real Assignment records", async () => {
+  const fetchImpl: typeof fetch = async input => {
+    const url = new URL(String(input));
+    if (url.pathname === "/v1/auth/login") {
+      return json({ user: { id: "usr_1", username: "admin", role: "administrator", csrf_token: "csrf" } },
+        { "set-cookie": "harness_server_session=operator-session; Path=/; HttpOnly" });
+    }
+    if (url.pathname === "/v1/admin/approvals") {
+      return json({ approvals: [{
+        id: "apr_1",
+        operation: "workspace.write",
+        status: "pending",
+        agent_name: "Reviewer",
+        worker_id: "wrk_1",
+        assignment_id: "asgn_1",
+        requested_at: "2026-12-15T10:00:00Z",
+        risk_reason: "Write access requested",
+        details: { path: "/repo" },
+      }] });
+    }
+    if (url.pathname === "/v1/admin/work-assignments") {
+      return json({ assignments: [{
+        id: "asgn_1", assigned_worker_id: "wrk_1", computer_id: "cmp_1",
+      }] });
+    }
+    if (url.pathname === "/v1/admin/computers") {
+      return json({ computers: [{
+        id: "cmp_1", name: "Reviewer Computer", node_id: "node_1",
+      }] });
+    }
+    return json({});
+  };
+  const api = new ServerApiClient({ baseUrl: "https://harness.example", fetchImpl });
+  await api.login("admin", "password");
+  const page = await loadOperatorPage(api, "approvals");
+  const output = page.rows.join("\\n");
+  assert.match(output, /Worker wrk_1/);
+  assert.match(output, /Node node_1/);
+  assert.match(output, /Computer Reviewer Computer/);
+});

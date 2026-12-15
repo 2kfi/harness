@@ -22,8 +22,8 @@ The Worker remains authoritative for its local execution runtime, session transc
 - `src/client/config.ts`: local/remote Worker and optional Server connection discovery.
 - `src/client/events.ts`: durable Worker SSE cursor tracking, run inspection after disconnect, and exponential reconnect.
 - `src/client/runner.ts`: create a Worker run and translate public events into UI callbacks.
-- `src/client/server-api.ts`: authenticated Harness Server JSON client, session-cookie handling, CSRF headers, error normalization, HTTPS enforcement, and privileged-action prechecks.
-- `src/client/operator.ts`: operator view contracts, explicit DTOs, formatting, and read-only fleet/workforce queries.
+- `src/client/server-api.ts`: authenticated Harness Server JSON client, session-cookie handling, CSRF headers, idempotent Assignment creation, error normalization, HTTPS enforcement, and privileged-action prechecks.
+- `src/client/operator.ts`: operator view contracts, explicit DTOs, formatting, and Server-backed fleet/workforce queries.
 - `src/client/tui.ts`: conversation and operator rendering, keyboard navigation, session history, and action confirmation.
 - `src/client/keyboard.ts`: pure multiline input editing helpers.
 - `src/client/terminal.ts`: terminal control-sequence sanitization for untrusted text.
@@ -85,6 +85,7 @@ Worker run recovery is unchanged: the client remembers the last run ID per Worke
 
 - Model assignment is shown only to authenticated administrator sessions. The TUI calls the existing Server model-assignment endpoint; the Server rechecks authorization and publishes desired state. The view distinguishes desired from applied profile revision.
 - Approval decisions are limited to administrator sessions and require an explicit confirmation. The Server records the human decision. Approval is not a Worker permission grant; the Worker rechecks local policy when executing the operation.
+- Assignment creation is available from Activity to administrator sessions. The client creates a unique idempotency key per explicit submission; the Server validates the Agent/Team target, Workspace access and policy tier, and owns placement and execution. Protected policy work enters the Server approval flow.
 - The TUI never requests, displays, or stores provider credentials or Secret values.
 
 Client-side role checks improve operator feedback only. They are not a security boundary.
@@ -100,6 +101,7 @@ The PR5 routes are consumed using the published workforce protocol. They must be
 
 Known API gaps are intentionally visible:
 - The current Server exposes Computer listing, not authorized start/stop/reset/remove actions. The Computers view is read-only until its lifecycle owner exposes those operations.
+- The TUI displays Team communication policy metadata returned by the Server, but does not yet edit that policy.
 - Assignment Activity is a bounded HTTP history snapshot; the current Server contract does not expose a resumable Server-side event stream or cursor replay for the TUI.
 - The current Agent list does not expose a Server-to-Worker session handoff or an Agent-specific chat/session endpoint. The TUI preserves the Worker session but cannot yet open a distinct named Agent conversation.
 - Team communication rules, Agent skills/memory references, full Workspace grant details, artifact download/open actions, and resource materialization status beyond the returned metadata are not all exposed by the current list DTOs.

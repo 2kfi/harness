@@ -29,13 +29,28 @@ export interface ClientTUIOptions {
   serverUrl?: string;
 }
 
+interface AssignmentDraft {
+  title: string;
+  instructions: string;
+  policyTier: "routine" | "restricted" | "protected";
+  maxAttempts: number;
+  agentId?: string;
+  teamId?: string;
+  targetName?: string;
+  workspaceId?: string;
+  workspaceName?: string;
+}
+
 type OperatorAction =
   | { kind: "node-select"; items: JsonObject[]; selected: number }
   | { kind: "node-detail"; node: NodeDTO }
   | { kind: "model-worker"; items: JsonObject[]; selected: number }
   | { kind: "model-profile"; items: JsonObject[]; selected: number; workerId: string }
   | { kind: "approval-select"; items: JsonObject[]; selected: number; decision: "approve" | "deny" }
-  | { kind: "approval-confirm"; approval: JsonObject; decision: "approve" | "deny" };
+  | { kind: "approval-confirm"; approval: JsonObject; decision: "approve" | "deny" }
+  | { kind: "assignment-text"; field: "title" | "instructions"; value: string; draft: AssignmentDraft }
+  | { kind: "assignment-select"; stage: "target" | "workspace" | "policy"; items: JsonObject[]; selected: number; draft: AssignmentDraft }
+  | { kind: "assignment-confirm"; draft: AssignmentDraft };
 
 const SPIN = ["◐", "◓", "◑", "◒"];
 const HELP = [
@@ -53,6 +68,8 @@ const HELP = [
   "/quit                    Detach; the Worker keeps running",
   "",
   "Enter sends · Ctrl+J inserts a newline · ↑/↓ prompt history · PgUp/PgDn scroll",
+  "Ctrl+O navigation · 1–9, 0, - select view · L sign in to Server",
+  "Models: A assign model · Approvals: A approve / D deny · Activity: N new Assignment",
 ];
 
 export async function startClientTUI(api: WorkerApiClient, options: ClientTUIOptions = {}): Promise<void> {
@@ -164,10 +181,12 @@ export async function startClientTUI(api: WorkerApiClient, options: ClientTUIOpt
     const version = stringField(capabilities, "worker_version") ?? "version unknown";
     const model = isRecord(capabilities["model"]) ? JSON.stringify(capabilities["model"]) : stringField(capabilities, "model") ?? "not reported";
     const agentContext = isRecord(capabilities["agent"]) ? capabilities["agent"] : {};
+    const nodeContext = isRecord(capabilities["node"]) ? capabilities["node"] : {};
     const computerContext = isRecord(capabilities["computer"]) ? capabilities["computer"] : {};
     const workspaceContext = isRecord(capabilities["workspace"]) ? capabilities["workspace"] : {};
     const agentName = stringField(agentContext, "name") ?? stringField(capabilities, "agent_name") ?? "not reported";
     const agentRole = stringField(agentContext, "role") ?? stringField(capabilities, "agent_role") ?? "not reported";
+    const nodeName = stringField(nodeContext, "name") ?? stringField(capabilities, "node_name") ?? "not reported";
     const computerName = stringField(computerContext, "name") ?? stringField(capabilities, "computer_name") ?? "not reported";
     const workspaceName = stringField(workspaceContext, "name") ?? stringField(capabilities, "workspace_name") ?? "not reported";
     const runLabel = activeRunId ? activeRunState + " · " + activeRunId : "idle";
@@ -182,19 +201,28 @@ export async function startClientTUI(api: WorkerApiClient, options: ClientTUIOpt
       ? color("1;36", "[" + item.label + "]")
       : color("2", item.label)).join("  ");
     const output: string[] = [];
-    output.push(color("1;36", " HARNESS ") + color("2", "// OPERATOR") + "  " + fitLine(worker, 16) + "  " + stateColor);
+    if (width < 76) {
+      output.push(fitLine("HARNESS // OPERATOR · " + worker + " · " + connection, width));
+      output.push(fitLine("Agent " + agentName + " · " + agentRole + " · Node " + nodeName, width));
+      output.push(fitLine("Computer " + computerName + " · Workspace " + workspaceName, width));
+      output.push(fitLine("Model " + model + " · Session " + (sessionId ?? "none"), width));
+      output.push(fitLine("Run " + runLabel + " · " +
+        (serverApi?.authenticated ? "Server signed in" : options.serverUrl ? "Server sign-in required" : "Server not configured"), width));
+    } else {
+      output.push(color("1;36", " HARNESS ") + color("2", "// OPERATOR") + "  " + fitLine(worker, 16) + "  " + stateColor);
+      output.push(" " + color("36;1", "worker") + " " + fitLine(version, 14) + "  " +
+        color("36;1", "model") + " " + fitLine(model, 16) + "  " +
+        color("36;1", "session") + " " + fitLine(sessionId ?? "none", 14));
+      output.push(" " + color("36;1", "run") + " " + fitLine(runLabel, Math.max(8, width - 8)) +
+        "  " + fitLine(serverLabel, 24));
+      output.push(" " + color("36;1", "agent") + " " + fitLine(agentName, 14) +
+        " · " + color("36;1", "role") + " " + fitLine(agentRole, 14) +
+        " · " + color("36;1", "node") + " " + fitLine(nodeName, 12) +
+        " · " + color("36;1", "computer") + " " + fitLine(computerName, 12) +
+        " · " + color("36;1", "workspace") + " " + fitLine(workspaceName, 12));
+    }
     output.push(color("2", "─".repeat(width)));
     output.push(fitLine(navLabel, width));
-    output.push(" " + color("36;1", "worker") + " " + fitLine(version, 14) + "  " +
-      color("36;1", "model") + " " + fitLine(model, 16) + "  " +
-      color("36;1", "session") + " " + fitLine(sessionId ?? "none", 14));
-    output.push(" " + color("36;1", "run") + " " + fitLine(runLabel, Math.max(8, width - 8)) +
-      "  " + fitLine(serverLabel, 24));
-    output.push(" " + color("36;1", "agent") + " " + fitLine(agentName, 14) +
-      " · " + color("36;1", "role") + " " + fitLine(agentRole, 14) +
-      " · " + color("36;1", "computer") + " " + fitLine(computerName, 12) +
-      " · " + color("36;1", "workspace") + " " + fitLine(workspaceName, 12));
-    output.push(color("2", "─".repeat(width)));
 
     if (navOpen) {
       output.push(" NAVIGATION · choose a workspace");
@@ -212,23 +240,44 @@ export async function startClientTUI(api: WorkerApiClient, options: ClientTUIOpt
         output.push("NODE DETAIL · Esc returns");
         output.push("");
         output.push(...formatNodeDetail(operatorAction.node).flatMap(line => wrapText(line, Math.max(16, width - 6))));
-      } else if (operatorAction.kind === "node-select" || operatorAction.kind === "model-worker" || operatorAction.kind === "model-profile" || operatorAction.kind === "approval-select") {
+      } else if (operatorAction.kind === "assignment-text") {
+        output.push("NEW ASSIGNMENT · " + (operatorAction.field === "title" ? "Title" : "Task instructions"));
+        output.push("Type text, Enter continues, Esc cancels" +
+          (operatorAction.field === "instructions" ? " · Ctrl+J inserts a newline" : ""));
+        output.push("");
+        output.push(...wrapText(operatorAction.value || "›", Math.max(16, width - 8)).map(line => "  " + line));
+      } else if (operatorAction.kind === "assignment-confirm") {
+        const draft = operatorAction.draft;
+        output.push("CREATE DURABLE ASSIGNMENT?");
+        output.push("Title: " + safeActionText(draft.title));
+        output.push("Instructions: " + safeActionText(draft.instructions));
+        output.push("Target: " + (draft.targetName ?? "unknown"));
+        output.push("Workspace: " + (draft.workspaceName ?? "none"));
+        output.push("Policy: " + draft.policyTier + " · max attempts " + draft.maxAttempts);
+        output.push("");
+        output.push("Press Y to submit, or Esc/N to cancel.");
+      } else if (operatorAction.kind === "node-select" || operatorAction.kind === "model-worker" || operatorAction.kind === "model-profile" || operatorAction.kind === "approval-select" || operatorAction.kind === "assignment-select") {
         const title = operatorAction.kind === "node-select" ? "Choose a Node"
           : operatorAction.kind === "model-worker" ? "Choose the target Worker"
           : operatorAction.kind === "model-profile" ? "Choose the Model Profile to assign"
-          : "Choose the Approval request";
+          : operatorAction.kind === "approval-select" ? "Choose the Approval request"
+          : operatorAction.stage === "target" ? "Choose an Agent or Team"
+          : operatorAction.stage === "workspace" ? "Choose an optional Workspace"
+          : "Choose the Assignment policy tier";
         output.push(title + " · ↑/↓ move · Enter select · Esc cancel");
         output.push("");
         for (let index = 0; index < operatorAction.items.length; index++) {
           const item = operatorAction.items[index]!;
           const name = stringField(item, "name") ?? stringField(item, "title") ??
             stringField(item, "operation") ?? stringField(item, "id") ?? "Unnamed record";
-          const id = stringField(item, "id") ?? "ID unavailable";
+          const id = stringField(item, "id") ?? (item["_none"] === true ? "optional" : "ID unavailable");
           const stateText = operatorAction.kind === "approval-select"
             ? " · " + (stringField(item, "operation") ?? "operation") + " · " + (stringField(item, "status") ?? "unknown")
             : operatorAction.kind === "node-select"
               ? " · " + (stringField(item, "status") ?? (item["online"] === true ? "online" : "offline"))
-              : "";
+              : operatorAction.kind === "assignment-select" && operatorAction.stage === "target"
+                ? " · " + (stringField(item, "_target_kind") ?? "target")
+                : "";
           output.push((index === operatorAction.selected ? color("36;1", " › ") : "   ") +
             fitLine(name + " · " + id + stateText, width - 6));
         }
@@ -281,7 +330,8 @@ export async function startClientTUI(api: WorkerApiClient, options: ClientTUIOpt
       output.push(" " + color("2", fitLine(activity, width - 2)));
       output.push(color("2", fitLine(" Ctrl+O navigate  Esc Chat  r refresh  L sign in  ↑/↓ scroll  Enter details", width)));
     }
-    stdout.write("\u001b[?25l\u001b[2J\u001b[H" + output.slice(0, height).join("\n"));
+    const screen = output.slice(0, height).map(line => line + "\u001b[K").join("\n");
+    stdout.write("\u001b[?25l\u001b[H" + screen + "\u001b[J");
     if (isChat && !loginMode && !operatorAction && !navOpen) {
       const promptTop = height - 6;
       const row = Math.min(height - 3, promptTop + cursorLine + 1);
@@ -411,6 +461,153 @@ export async function startClientTUI(api: WorkerApiClient, options: ClientTUIOpt
     }
   }
 
+  async function beginAssignmentCreation(): Promise<void> {
+    if (!serverApi) return;
+    try {
+      serverApi.requireAdministrator();
+      operatorAction = {
+        kind: "assignment-text",
+        field: "title",
+        value: "",
+        draft: { title: "", instructions: "", policyTier: "routine", maxAttempts: 3 },
+      };
+      operatorNotice = "";
+    } catch (error) {
+      operatorNotice = errorMessage(error);
+    }
+    render();
+  }
+
+  async function finishAssignmentText(action: Extract<OperatorAction, { kind: "assignment-text" }>): Promise<void> {
+    const value = action.value.trim();
+    if (!value) {
+      operatorNotice = action.field === "title" ? "Assignment title is required." : "Task instructions are required.";
+      render();
+      return;
+    }
+    const draft: AssignmentDraft = { ...action.draft, [action.field]: value };
+    if (action.field === "title") {
+      operatorAction = { kind: "assignment-text", field: "instructions", value: "", draft };
+      operatorNotice = "Add the task instructions.";
+      render();
+      return;
+    }
+    try {
+      const [agents, teams] = await Promise.all([
+        serverApi!.list<JsonObject>("/v1/admin/agents", "agents"),
+        serverApi!.list<JsonObject>("/v1/admin/teams", "teams"),
+      ]);
+      const targets: JsonObject[] = [
+        ...agents.filter(item => !["disabled", "archived", "deleted"].includes(String(item["state"] ?? "").toLowerCase()))
+          .map(item => ({ ...item, _target_kind: "agent" })),
+        ...teams.map(item => ({ ...item, _target_kind: "team" })),
+      ];
+      if (!targets.length) {
+        operatorAction = undefined;
+        operatorNotice = "Create an available Agent or Team before submitting an Assignment.";
+        render();
+        return;
+      }
+      operatorAction = { kind: "assignment-select", stage: "target", items: targets, selected: 0, draft };
+      operatorNotice = "";
+    } catch (error) {
+      operatorAction = undefined;
+      operatorNotice = errorMessage(error);
+    }
+    render();
+  }
+
+  async function selectAssignmentOption(action: Extract<OperatorAction, { kind: "assignment-select" }>): Promise<void> {
+    const selected = action.items[action.selected];
+    if (!selected || !serverApi) return;
+    const draft = { ...action.draft };
+    if (action.stage === "target") {
+      const id = stringField(selected, "id");
+      const kind = stringField(selected, "_target_kind");
+      if (!id || (kind !== "agent" && kind !== "team")) {
+        operatorNotice = "The selected target has no valid Agent/Team identity.";
+        operatorAction = undefined;
+        render();
+        return;
+      }
+      if (kind === "agent") {
+        draft.agentId = id;
+        delete draft.teamId;
+      } else {
+        draft.teamId = id;
+        delete draft.agentId;
+      }
+      draft.targetName = stringField(selected, "name") ?? id;
+      const workspaces = await serverApi.list<JsonObject>("/v1/admin/workspaces", "workspaces");
+      operatorAction = {
+        kind: "assignment-select",
+        stage: "workspace",
+        items: [{ id: "", name: "No Workspace", _none: true }, ...workspaces],
+        selected: 0,
+        draft,
+      };
+    } else if (action.stage === "workspace") {
+      if (selected["_none"] === true || !stringField(selected, "id")) {
+        delete draft.workspaceId;
+        delete draft.workspaceName;
+      } else {
+        draft.workspaceId = stringField(selected, "id")!;
+        draft.workspaceName = stringField(selected, "name") ?? draft.workspaceId;
+      }
+      operatorAction = {
+        kind: "assignment-select",
+        stage: "policy",
+        items: [
+          { id: "routine", name: "Routine · standard work" },
+          { id: "restricted", name: "Restricted · policy-limited work" },
+          { id: "protected", name: "Protected · requires human approval" },
+        ],
+        selected: 0,
+        draft,
+      };
+    } else {
+      const tier = stringField(selected, "id");
+      if (tier !== "routine" && tier !== "restricted" && tier !== "protected") {
+        operatorNotice = "The selected policy tier is invalid.";
+        operatorAction = undefined;
+        render();
+        return;
+      }
+      draft.policyTier = tier;
+      operatorAction = { kind: "assignment-confirm", draft };
+    }
+    render();
+  }
+
+  async function submitAssignmentDraft(draft: AssignmentDraft): Promise<void> {
+    if (!serverApi) return;
+    operatorAction = undefined;
+    try {
+      const result = await serverApi.createWorkAssignment({
+        title: draft.title,
+        instructions: draft.instructions,
+        policy_tier: draft.policyTier,
+        max_attempts: draft.maxAttempts,
+        ...(draft.agentId ? { agent_id: draft.agentId } : {}),
+        ...(draft.teamId ? { team_id: draft.teamId } : {}),
+        ...(draft.workspaceId ? { workspace_id: draft.workspaceId } : {}),
+      });
+      const id = stringField(result, "id") ?? "ID not returned";
+      const state = stringField(result, "state") ?? "unknown";
+      status = "Assignment submitted";
+      operatorNotice = "Created " + id + " · " + state + ". Server owns placement and execution. Check Activity before retrying an uncertain request.";
+      add("system", "Created Assignment " + id + " for " + (draft.targetName ?? "target") +
+        " · policy " + draft.policyTier + " · state " + state + ".");
+      await refreshOperatorView();
+    } catch (error) {
+      operatorNotice = errorMessage(error);
+      if (error instanceof Error && !("status" in error)) {
+        operatorNotice += " Check Activity before manually retrying.";
+      }
+    }
+    render();
+  }
+
   async function beginApprovalDecision(decision: "approve" | "deny"): Promise<void> {
     if (!serverApi) return;
     try {
@@ -475,6 +672,16 @@ export async function startClientTUI(api: WorkerApiClient, options: ClientTUIOpt
       render();
       return;
     }
+    if (action.kind === "assignment-select") {
+      try {
+        await selectAssignmentOption(action);
+      } catch (error) {
+        operatorAction = undefined;
+        operatorNotice = errorMessage(error);
+        render();
+      }
+      return;
+    }
     if (action.kind === "approval-select") {
       const approval = action.items[action.selected];
       if (!approval) { operatorNotice = "No approval is selected."; operatorAction = undefined; render(); return; }
@@ -484,7 +691,12 @@ export async function startClientTUI(api: WorkerApiClient, options: ClientTUIOpt
   }
 
   async function confirmOperatorAction(): Promise<void> {
-    if (!operatorAction || operatorAction.kind !== "approval-confirm" || !serverApi) return;
+    if (!operatorAction || !serverApi) return;
+    if (operatorAction.kind === "assignment-confirm") {
+      await submitAssignmentDraft(operatorAction.draft);
+      return;
+    }
+    if (operatorAction.kind !== "approval-confirm") return;
     const { approval, decision } = operatorAction;
     const approvalId = stringField(approval, "id");
     if (!approvalId) { operatorAction = undefined; operatorNotice = "The Approval has no stable ID."; render(); return; }
@@ -507,7 +719,8 @@ export async function startClientTUI(api: WorkerApiClient, options: ClientTUIOpt
 
   function moveActionSelection(delta: number): void {
     if (!operatorAction) return;
-    if (operatorAction.kind === "approval-confirm" || operatorAction.kind === "node-detail") return;
+    if (operatorAction.kind === "approval-confirm" || operatorAction.kind === "node-detail" ||
+      operatorAction.kind === "assignment-text" || operatorAction.kind === "assignment-confirm") return;
     const total = operatorAction.items.length;
     const selected = (operatorAction.selected + delta + total) % total;
     operatorAction = { ...operatorAction, selected };
@@ -889,10 +1102,26 @@ export async function startClientTUI(api: WorkerApiClient, options: ClientTUIOpt
     }
 
     if (operatorAction) {
+      if (operatorAction.kind === "assignment-text") {
+        if (key.name === "escape") {
+          operatorAction = undefined;
+          operatorNotice = "Assignment creation cancelled; nothing was sent.";
+        } else if (key.name === "backspace") {
+          operatorAction = { ...operatorAction, value: operatorAction.value.slice(0, -1) };
+        } else if (key.ctrl && key.name === "j" && operatorAction.field === "instructions") {
+          operatorAction = { ...operatorAction, value: operatorAction.value + "\n" };
+        } else if (key.name === "return") {
+          void finishAssignmentText(operatorAction);
+        } else if (!key.ctrl && !key.meta && character && /[\u0000-\u001f\u007f]/.test(character) === false) {
+          operatorAction = { ...operatorAction, value: operatorAction.value + character };
+        }
+        render();
+        return;
+      }
       if (key.name === "escape" || key.name === "n") {
         operatorAction = undefined;
         operatorNotice = "Action cancelled; nothing was sent.";
-      } else if (operatorAction.kind === "approval-confirm") {
+      } else if (operatorAction.kind === "approval-confirm" || operatorAction.kind === "assignment-confirm") {
         if (key.name === "y" || key.name === "return") void confirmOperatorAction();
       } else if (key.name === "up" || key.name === "k") moveActionSelection(-1);
       else if (key.name === "down" || key.name === "j") moveActionSelection(1);
@@ -947,6 +1176,9 @@ export async function startClientTUI(api: WorkerApiClient, options: ClientTUIOpt
         return;
       } else if (activeView === "approvals" && key.name === "d") {
         void beginApprovalDecision("deny");
+        return;
+      } else if (activeView === "activity" && key.name === "n") {
+        void beginAssignmentCreation();
         return;
       } else if (key.name === "?" ) {
         add("system", HELP.join("\n"));
@@ -1013,7 +1245,7 @@ export async function startClientTUI(api: WorkerApiClient, options: ClientTUIOpt
 function safeActionText(value: string): string {
   return stripTerminalControls(value)
     .replace(/Bearer\s+[A-Za-z0-9._~-]{8,}/gi, "Bearer [REDACTED]")
-    .replace(/((?:api[_-]?key|token|password|secret)[A-Za-z0-9_-]*\s*[:=]\s*)[^\s,;]+/gi, "$1[REDACTED]")
+    .replace(/((?:api[_-]?key|token|password|secret|authorization)[A-Za-z0-9_-]*\s*[:=]\s*)[^\s,;]+/gi, "$1[REDACTED]")
     .replace(/\bsk-[A-Za-z0-9_-]{12,}\b/g, "[REDACTED]");
 }
 
@@ -1021,7 +1253,7 @@ function approvalSummary(details: JsonObject): string {
   const action = stringField(details, "action") ?? "Worker action";
   const scope = stringField(details, "scope") ?? "unspecified scope";
   return "Requested · " + action + "\nScope · " + scope +
-    "\nWorker API v1 does not expose an approval-response endpoint. No approval was sent.";
+    "\nWorker events are informational. Use the Server-backed Approvals view for an authorized, auditable decision.";
 }
 
 async function loadState(file: string): Promise<ClientState> {
