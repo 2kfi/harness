@@ -277,7 +277,13 @@ export class ManagedComputerManager implements ComputerManager,ComputerCommandEx
       throw new ComputerRuntimeError("ROOTLESS_RUNTIME_REQUIRED","A rootless Docker runtime is required for managed computers.");
     }
     let envFile:string|undefined;
-    const secretEntries=Object.entries(secrets);
+    // Assignment policy and Computer metadata use the stable KAGGLE_TOKEN
+    // grant name. The official Kaggle CLI reads KAGGLE_API_TOKEN, so provide
+    // that compatibility alias only inside the protected env-file boundary.
+    const runtimeSecrets=secrets.KAGGLE_TOKEN
+      ?{...secrets,KAGGLE_API_TOKEN:secrets.KAGGLE_TOKEN}
+      :secrets;
+    const secretEntries=Object.entries(runtimeSecrets).sort(([a],[b])=>a.localeCompare(b));
     if(secretEntries.length) {
       envFile=path.join(this.metadataDirectory,record.id+"-"+randomUUID()+".env");
       const contents=secretEntries.map(([key,value])=>key+"="+value).join("\n")+"\n";
