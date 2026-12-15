@@ -125,6 +125,21 @@ func (s *Server) createAgent(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w,201,map[string]any{"id":id,"name":strings.TrimSpace(input.Name),"role":strings.TrimSpace(input.Role),"kind":input.Kind,"home_node_id":input.HomeNodeID,"home_worker_id":input.HomeWorkerID,"computer_id":input.ComputerID,"policy_tier":input.PolicyTier,"state":"active","created_at":now})
 }
 
+
+func (s *Server) updateAgentProfile(w http.ResponseWriter,r *http.Request) {
+	if !allowJSON(w,r) { return }
+	var input struct { Name string `json:"name"`; Role string `json:"role"`; Description string `json:"description"` }
+	if decodeJSON(r,&input,8*1024)!=nil || requireText(input.Name,96,"name")!=nil || requireText(input.Role,128,"role")!=nil || len(input.Description)>2000 {
+		writeError(w,400,"invalid_agent_profile","A bounded friendly name, distinct role, and description are required.",false); return
+	}
+	id:=r.PathValue("id")
+	result,err:=s.db.DB.ExecContext(r.Context(),"UPDATE agents SET name=?,role=?,description=?,updated_at=? WHERE id=?",strings.TrimSpace(input.Name),strings.TrimSpace(input.Role),strings.TrimSpace(input.Description),time.Now().UTC().Format(time.RFC3339Nano),id)
+	if err!=nil { writeError(w,409,"agent_profile_conflict","Could not update Agent profile.",false); return }
+	changed,_:=result.RowsAffected(); if changed!=1 { writeError(w,404,"agent_not_found","Agent was not found.",false); return }
+	_,_=s.bumpControlVersion();user:=userFromContext(r);s.recordAudit("user",user.ID,"agent.profile_updated",id,map[string]any{"name":strings.TrimSpace(input.Name),"role":strings.TrimSpace(input.Role)})
+	writeJSON(w,200,map[string]any{"id":id,"name":strings.TrimSpace(input.Name),"role":strings.TrimSpace(input.Role),"description":strings.TrimSpace(input.Description)})
+}
+
 func (s *Server) updateAgentState(w http.ResponseWriter,r *http.Request) {
 	if !allowJSON(w,r) { return }
 	var input struct { State string `json:"state"` }
@@ -558,6 +573,52 @@ func (s *Server) failAssignment(w http.ResponseWriter,r *http.Request){
 	writeJSON(w,200,map[string]any{"assignment_id":assignmentID,"run_id":runID,"state":next})
 }
 
+
+
+func (s *Server) cancelWorkAssignment(w http.ResponseWriter,r *http.Request) {
+	id:=r.PathValue("id");user:=userFromContext(r);now:=time.Now().UTC().Format(time.RFC3339Nano)
+	tx,err:=s.db.DB.BeginTx(r.Context(),nil);if err!=nil { writeError(w,500,"internal_error","Could not begin Assignment cancellation.",true); return };defer tx.Rollback()
+	var state,runID string
+	if err=tx.QueryRowContext(r.Context(),"SELECT state,(SELECT id FROM work_runs WHERE assignment_id=work_assignments.id AND state IN ('claimed','running') ORDER BY attempt DESC LIMIT 1) FROM work_assignments WHERE id=?",id).Scan(&state,&runID);err!=nil { writeError(w,404,"assignment_not_found","Assignment was not found.",false); return }
+	switch state { case "succeeded","failed","cancelled","expired": writeError(w,409,"assignment_terminal","Terminal Assignments cannot be cancelled.",false);return }
+	if _,err=tx.ExecContext(r.Context(),"UPDATE work_assignments SET state='cancelled',lease_token_hash='',lease_expires_at='',updated_at=? WHERE id=?",now,id);err!=nil { writeError(w,500,"internal_error","Could not cancel Assignment.",true);return }
+	if runID!="" { if _,err=tx.ExecContext(r.Context(),"UPDATE work_runs SET state='cancelled',finished_at=?,updated_at=? WHERE id=?",now,now,runID);err!=nil { writeError(w,500,"internal_error","Could not cancel active Run.",true);return } }
+	if _,err=tx.ExecContext(r.Context(),"UPDATE approval_requests SET status='cancelled',decided_by=?,decided_at=?,decision_reason='Assignment cancelled' WHERE assignment_id=? AND status='pending'",user.ID,now,id);err!=nil { writeError(w,500,"internal_error","Could not cancel pending approvals.",true);return }
+	if _,err=tx.ExecContext(r.Context(),"UPDATE resource_reservations SET status='released',released_at=? WHERE assignment_id=? AND status='active'",now,id);err!=nil { writeError(w,500,"internal_error","Could not release Assignment reservations.",true);return }
+	if err=insertAssignmentEvent(tx,r.Context(),id,runID,"cancel:"+id,"assignment.cancelled","user",user.ID,map[string]any{"previous_state":state});err!=nil { writeError(w,500,"internal_error","Could not record Assignment cancellation.",true);return }
+	if err=tx.Commit();err!=nil { writeError(w,500,"internal_error","Could not commit Assignment cancellation.",true);return }
+	_,_=s.bumpControlVersion();s.recordAudit("user",user.ID,"assignment.cancelled",id,map[string]any{"previous_state":state})
+	writeJSON(w,200,map[string]any{"assignment_id":id,"state":"cancelled"})
+}
+
+func (s *Server) resumeBlockedAssignment(w http.ResponseWriter,r *http.Request) {
+	id:=r.PathValue("id");user:=userFromContext(r);now:=time.Now().UTC().Format(time.RFC3339Nano)
+	result,err:=s.db.DB.ExecContext(r.Context(),"UPDATE work_assignments SET state='queued',assigned_worker_id='',computer_id='',lease_token_hash='',lease_expires_at='',updated_at=? WHERE id=? AND state='blocked'",now,id)
+	if err!=nil { writeError(w,500,"internal_error","Could not resume blocked Assignment.",true);return }
+	changed,_:=result.RowsAffected();if changed!=1 { writeError(w,409,"assignment_not_blocked","Assignment was not found in blocked state.",false);return }
+	_=insertAssignmentEvent(s.db.DB,r.Context(),id,"","resume:"+id,"assignment.resumed","user",user.ID,map[string]any{})
+	_,_=s.bumpControlVersion();s.recordAudit("user",user.ID,"assignment.resumed",id,map[string]any{})
+	writeJSON(w,200,map[string]any{"assignment_id":id,"state":"queued"})
+}
+
+func (s *Server) blockAssignment(w http.ResponseWriter,r *http.Request) {
+	if !allowJSON(w,r){return}
+	var input struct { LeaseToken string `json:"lease_token"`; Reason string `json:"reason"` }
+	if decodeJSON(r,&input,8*1024)!=nil || requireText(input.Reason,1000,"reason")!=nil { writeError(w,400,"invalid_blocker","A bounded blocking reason is required.",false);return }
+	workerID:=workerIDFromContext(r);assignmentID:=r.PathValue("id")
+	runID,err:=s.validateAssignmentLease(r.Context(),workerID,assignmentID,input.LeaseToken)
+	if err!=nil { writeError(w,409,"lease_invalid","Assignment lease is invalid or expired.",false);return }
+	now:=time.Now().UTC().Format(time.RFC3339Nano)
+	tx,err:=s.db.DB.BeginTx(r.Context(),nil);if err!=nil { writeError(w,500,"internal_error","Could not begin Assignment block.",true);return };defer tx.Rollback()
+	result,err:=tx.ExecContext(r.Context(),"UPDATE work_assignments SET state='blocked',lease_token_hash='',lease_expires_at='',updated_at=? WHERE id=? AND assigned_worker_id=? AND state IN ('claimed','running')",now,assignmentID,workerID)
+	if err!=nil { writeError(w,500,"internal_error","Could not block Assignment.",true);return };changed,_:=result.RowsAffected();if changed!=1 { writeError(w,409,"assignment_not_active","Only an active leased Assignment can be blocked.",false);return }
+	if _,err=tx.ExecContext(r.Context(),"UPDATE work_runs SET state='interrupted',error_json=?,finished_at=?,updated_at=? WHERE id=? AND state IN ('claimed','running')",jsonBytes(map[string]any{"code":"BLOCKED","reason":input.Reason}),now,now,runID);err!=nil { writeError(w,500,"internal_error","Could not interrupt blocked Run.",true);return }
+	if _,err=tx.ExecContext(r.Context(),"UPDATE resource_reservations SET status='released',released_at=? WHERE assignment_id=? AND status='active'",now,assignmentID);err!=nil { writeError(w,500,"internal_error","Could not release blocked Assignment reservation.",true);return }
+	if err=insertAssignmentEvent(tx,r.Context(),assignmentID,runID,"block:"+runID,"assignment.blocked","worker",workerID,map[string]any{"reason":input.Reason});err!=nil { writeError(w,500,"internal_error","Could not record blocked Assignment.",true);return }
+	if err=tx.Commit();err!=nil { writeError(w,500,"internal_error","Could not commit blocked Assignment.",true);return }
+	s.recordAudit("worker",workerID,"assignment.blocked",assignmentID,map[string]any{"run_id":runID})
+	writeJSON(w,200,map[string]any{"assignment_id":assignmentID,"run_id":runID,"state":"blocked"})
+}
 
 func (s *Server) sendAgentMessage(w http.ResponseWriter,r *http.Request) {
 	if !allowJSON(w,r){return}
