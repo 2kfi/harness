@@ -14,6 +14,7 @@ import {
 } from "./assignment-client.js";
 import { WorkspaceMaterializer } from "./workspace-materializer.js";
 import { HttpWorkloadSecretResolver } from "./secret-resolver.js";
+import { collectAIOutArtifacts } from "./artifact-collector.js";
 
 export interface AssignmentRuntime {
   modelProvenance?:ModelRunProvenance|undefined;
@@ -132,6 +133,7 @@ export async function startWorkerAssignmentAgent(options:WorkerAssignmentAgentOp
     active++;options.onActiveChange?.(active);
     let computer:ComputerRecord|undefined;
     let leaseTimer:NodeJS.Timeout|undefined;
+    const secretValues:string[]=[];
     const renew=async()=>{
       if(controller.signal.aborted||closed) return;
       try{await client.renewLease(assignment.id,assignment.lease_token,60);}
@@ -157,6 +159,13 @@ export async function startWorkerAssignmentAgent(options:WorkerAssignmentAgentOp
         workspaceRoot:computer.workspacePath,
         localWorkspaceRoot:options.config.paths.workspace,
         signal:controller.signal,
+        artifactResolver:async(artifactID,signal)=>{
+          const artifact=await client.downloadArtifact(artifactID,signal);
+          return {
+            name:artifact.name,relative_path:artifact.relative_path,version:artifact.version,
+            checksum_sha256:artifact.checksum_sha256,content:artifact.content,
+          };
+        },
       });
       await fs.mkdir(path.join(computer.workspacePath,"RAW"),{recursive:true});
       await fs.mkdir(path.join(computer.workspacePath,"wiki"),{recursive:true});
@@ -212,6 +221,7 @@ export async function startWorkerAssignmentAgent(options:WorkerAssignmentAgentOp
             const scope={workerId:identity.worker_id,assignmentId:assignment.id,leaseToken:assignment.lease_token,purpose:ref.purpose};
             await secretResolver.validate(ref.secret_ref_id,scope,controller.signal);
             resolved[ref.environment_name]=await secretResolver.resolve(ref.secret_ref_id,scope,controller.signal);
+            secretValues.push(resolved[ref.environment_name]!);
           }
           // Rebuild the disposable Computer so the only secret-bearing container
           // is the one launched with this freshly authorized lease. PR4 persists
@@ -243,6 +253,15 @@ export async function startWorkerAssignmentAgent(options:WorkerAssignmentAgentOp
       } finally { clearTimeout(runTimeout); }
       await eventQueue;
       if(controller.signal.aborted) throw controller.signal.reason??new Error("Assignment execution was cancelled.");
+      // Only the designated AI_out directory is eligible for export. The collector
+      // rejects symlinks, caps file and aggregate sizes, and redacts resolved
+      // Assignment credentials before hashing and uploading any artifact bytes.
+      const artifacts=await collectAIOutArtifacts(computer.workspacePath,secretValues);
+      for(const artifact of artifacts){
+        if(controller.signal.aborted) throw controller.signal.reason??new Error("Assignment execution was cancelled.");
+        await client.uploadArtifact(assignment.id,assignment.lease_token,artifact);
+      }
+      for(let i=0;i<secretValues.length;i++) secretValues[i]="";
       await client.complete(assignment.id,assignment.lease_token,{
         text:result.text,
         tool_calls:result.toolCalls,
