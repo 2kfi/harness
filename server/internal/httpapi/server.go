@@ -142,6 +142,7 @@ func (s *Server) routes() {
 	admin("PATCH /v1/admin/agents/{id}/state", s.updateAgentState)
 	admin("GET /v1/admin/teams", s.listTeams)
 	admin("POST /v1/admin/teams", s.createTeam)
+	admin("PATCH /v1/admin/teams/{id}/communication-policy", s.updateTeamCommunicationPolicy)
 	admin("POST /v1/admin/teams/{id}/members", s.updateTeamMember)
 	admin("GET /v1/admin/workspaces", s.listWorkspaces)
 	admin("POST /v1/admin/workspaces", s.createWorkspace)
