@@ -109,6 +109,18 @@ test("Worker resolves Assignment-scoped python-kaggle Secret and injects it only
       artifactBodies.push(Buffer.from(init?.body as Uint8Array));
       return new Response(JSON.stringify({id:"art_fake_report"}),{status:201,headers:{"content-type":"application/json"}});
     }
+    if(url.pathname==="/v1/worker/messages"&&init?.method==="GET"){
+      return new Response(JSON.stringify({messages:[{
+        id:"msg_from_specialist",from_agent_id:"agt_specialist",from_agent_name:"Specialist",
+        from_agent_role:"Application Security Specialist",to_agent_id:target.agent_id,
+        to_agent_name:"James",to_agent_role:"Security Engineer",kind:"help_request",
+        body:"Please check whether the auth middleware validates Worker ownership.",
+        assignment_id:target.id,run_id:"",workspace_id:"ws_test",artifact_ids:[],created_at:"2026-12-15T15:00:00Z",
+      }]}),{status:200,headers:{"content-type":"application/json"}});
+    }
+    if(url.pathname==="/v1/worker/messages"&&init?.method==="POST"){
+      return new Response(JSON.stringify({id:"msg_reply_01"}),{status:201,headers:{"content-type":"application/json"}});
+    }
     if(url.pathname==="/v1/worker/secrets/resolve"){
       assert.equal(headers.authorization,"Bearer fake-worker-credential");
       assert.equal(body?.["secret_ref_id"],"sec_fake_kaggle");
@@ -128,18 +140,31 @@ test("Worker resolves Assignment-scoped python-kaggle Secret and injects it only
       config:config(root),computerManager:computer.manager,
       identityPath,fetcher,pollIntervalMs:60_000,
       runtimeFactory:(_signal,_executor,workspaceRoot)=>{
-        // Runtime receives a constrained non-shell operation, not the credential value.
+        // Runtime receives constrained operations and scoped Agent messaging, never the credential value.
         assert.ok(!JSON.stringify(_executor).includes(fakeCredential));
-        return {run:async(task:string):Promise<AgentRunResult>=>{
+        return {run:async(task:string,_session:string,runOptions?:import("../src/agent/runtime.js").AgentRunOptions):Promise<AgentRunResult>=>{
           assert.ok(!task.includes(fakeCredential),"credential must not enter Agent context");
           assert.ok(_executor.runWorkloadOperation,"authorized Kaggle operation must be available to AgentRuntime");
           const download=await _executor.runWorkloadOperation({
             operation:"kaggle_dataset_download",resourceId:"2kfi/security-fixtures",
           });
           assert.deepEqual(download,{operation:"kaggle_dataset_download",destination:"/workspace/datasets/security-fixtures",exitCode:0,status:"completed"});
+          const runtimeTools=runOptions?.additionalTools??[];
+          const getInbox=runtimeTools.find(tool=>tool.definition.function.name==="agent_get_messages");
+          const sendMessage=runtimeTools.find(tool=>tool.definition.function.name==="agent_send_message");
+          assert.ok(getInbox&&sendMessage,"Worker should expose durable Agent inbox and send tools");
+          await runOptions?.authorizeOperation?.("agent_get_messages",{});
+          const inbox=JSON.parse(await getInbox.execute({})) as Array<{id:string;body:string}>;
+          assert.equal(inbox.length,1);
+          assert.ok(inbox[0]!.body.includes("auth middleware validates Worker ownership"));
+          await runOptions?.authorizeOperation?.("agent_send_message",{to_agent_id:"agt_specialist",kind:"help_request",body:"KAGGLE_TOKEN="+fakeCredential});
+          const sent=JSON.parse(await sendMessage.execute({
+            to_agent_id:"agt_specialist",kind:"help_request",body:"KAGGLE_TOKEN="+fakeCredential,
+          })) as {status:string};
+          assert.equal(sent.status,"delivered");
           await fs.mkdir(path.join(workspaceRoot,"AI_out"),{recursive:true});
           await fs.writeFile(path.join(workspaceRoot,"AI_out","kaggle-report.md"),"KAGGLE_TOKEN="+fakeCredential+"\nEnvironment prepared.");
-          return {sessionId:"run_kaggle_test",text:"Environment prepared.",toolCalls:0};
+          return {sessionId:"run_kaggle_test",text:"Environment prepared.",toolCalls:2};
         }};
       },
     });
@@ -160,6 +185,11 @@ test("Worker resolves Assignment-scoped python-kaggle Secret and injects it only
     assert.ok(requests.some(request=>request.path.endsWith("/start")));
     assert.ok(requests.some(request=>request.path.endsWith("/artifacts")));
     assert.ok(requests.some(request=>request.path.endsWith("/complete")));
+    const outbound=requests.find(request=>request.path==="/v1/worker/messages"&&request.body?.["to_agent_id"]==="agt_specialist");
+    assert.ok(outbound,"AgentRuntime should send the cross-Worker help reply through the Server API");
+    assert.ok(String(outbound.body?.["body"]).includes("[REDACTED]"),"outbound messages must redact workload secrets");
+    assert.ok(!String(outbound.body?.["body"]).includes(fakeCredential));
+    assert.ok(requests.some(request=>request.path==="/v1/worker/messages/msg_from_specialist/ack"),"inbox items are acknowledged only after durable completion");
     assert.equal(artifactBodies.length,1);
     assert.ok(artifactBodies[0]!.toString("utf8").includes("[REDACTED]"));
     assert.ok(!artifactBodies[0]!.toString("utf8").includes(fakeCredential));
