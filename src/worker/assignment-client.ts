@@ -22,6 +22,8 @@ export interface ServerAssignment {
   team_id:string;
   policy_tier:"routine"|"restricted"|"protected";
   workspace_resources:ServerWorkspaceResource[];
+  required_capabilities?:string[];
+  resource_requirements?:Record<string,number>;
   lease_token:string;
   run:{
     run_id:string;
