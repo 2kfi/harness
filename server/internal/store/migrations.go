@@ -400,6 +400,13 @@ ALTER TABLE work_assignments ADD COLUMN required_model_profile_revision TEXT NOT
 ALTER TABLE work_assignments ADD COLUMN soft_preferences_json TEXT NOT NULL DEFAULT '{}';
 `,
 	},
+	{
+		version: 8,
+		name: "assignment_pid_reservations",
+		sql: `
+ALTER TABLE resource_reservations ADD COLUMN pids INTEGER NOT NULL DEFAULT 0;
+`,
+	},
 }
 
 func applyMigrations(db *sql.DB) error {

@@ -60,8 +60,8 @@ INSERT INTO schema_migrations(version,applied_at) VALUES(1,'2026-12-01T00:00:00Z
 	if err := applyMigrations(db); err != nil { t.Fatalf("reapply versioned migrations: %v", err) }
 
 	var version int
-	if err := db.QueryRow("SELECT MAX(version) FROM schema_migrations").Scan(&version); err != nil || version != 7 {
-		t.Fatalf("schema version = %d, err=%v; want version 7", version, err)
+	if err := db.QueryRow("SELECT MAX(version) FROM schema_migrations").Scan(&version); err != nil || version != 8 {
+		t.Fatalf("schema version = %d, err=%v; want version 8", version, err)
 	}
 	var nodeID, nodeName string
 	if err := db.QueryRow("SELECT id,name FROM nodes WHERE worker_id='wrk_existing'").Scan(&nodeID,&nodeName); err != nil {
@@ -89,7 +89,7 @@ func TestNodeObservationPersistenceAndSnapshotDeduplication(t *testing.T) {
 	}
 	var snapshots int
 	if err := db.DB.QueryRow("SELECT COUNT(*) FROM node_inventory_snapshots WHERE worker_id='wrk_1'").Scan(&snapshots); err != nil { t.Fatal(err) }
-	if snapshots != 5 { t.Fatalf("inventory snapshots retained = %d, want 7", snapshots) }
+	if snapshots != 5 { t.Fatalf("inventory snapshots retained = %d, want 8", snapshots) }
 
 	for i:=0;i<5;i++ {
 		sample:=[]byte(fmt.Sprintf(`{"sample":%d}`,i))
@@ -98,7 +98,7 @@ func TestNodeObservationPersistenceAndSnapshotDeduplication(t *testing.T) {
 	}
 	var samples int
 	if err := db.DB.QueryRow("SELECT COUNT(*) FROM node_telemetry WHERE worker_id='wrk_1'").Scan(&samples); err != nil { t.Fatal(err) }
-	if samples != 5 { t.Fatalf("telemetry samples stored = %d, want 7", samples) }
+	if samples != 5 { t.Fatalf("telemetry samples stored = %d, want 8", samples) }
 }
 
 func TestModelRegistryMigrationCreatesVersionedTables(t *testing.T) {
@@ -112,8 +112,8 @@ func TestModelRegistryMigrationCreatesVersionedTables(t *testing.T) {
 		}
 	}
 	var version int
-	if err:=db.DB.QueryRow("SELECT MAX(version) FROM schema_migrations").Scan(&version);err!=nil || version != 7 {
-		t.Fatalf("schema version=%d err=%v, want 7",version,err)
+	if err:=db.DB.QueryRow("SELECT MAX(version) FROM schema_migrations").Scan(&version);err!=nil || version != 8 {
+		t.Fatalf("schema version=%d err=%v, want 8",version,err)
 	}
 }
 
@@ -128,8 +128,8 @@ func TestSecretVaultMigrationCreatesVersionAndGrantTables(t *testing.T) {
 		}
 	}
 	var version int
-	if err:=db.DB.QueryRow("SELECT MAX(version) FROM schema_migrations").Scan(&version);err!=nil || version!=7 {
-		t.Fatalf("schema version=%d err=%v, want 7",version,err)
+	if err:=db.DB.QueryRow("SELECT MAX(version) FROM schema_migrations").Scan(&version);err!=nil || version!=8 {
+		t.Fatalf("schema version=%d err=%v, want 8",version,err)
 	}
 }
 
@@ -150,7 +150,7 @@ func TestWorkforceMigrationCreatesDurableOrchestrationTables(t *testing.T) {
 		}
 	}
 	var version int
-	if err:=db.DB.QueryRow("SELECT MAX(version) FROM schema_migrations").Scan(&version);err!=nil || version!=7 {
-		t.Fatalf("schema version=%d err=%v, want 7",version,err)
+	if err:=db.DB.QueryRow("SELECT MAX(version) FROM schema_migrations").Scan(&version);err!=nil || version!=8 {
+		t.Fatalf("schema version=%d err=%v, want 8",version,err)
 	}
 }

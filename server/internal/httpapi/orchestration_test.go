@@ -962,3 +962,54 @@ func TestConcurrentWorkerClaimsCreateExactlyOneRunAndReservation(t *testing.T) {
 		t.Fatalf("concurrent claim must create exactly one Run and one active reservation: runs=%d reservations=%d",runs,reservations)
 	}
 }
+
+
+func TestSchedulerAccountsForActivePIDReservations(t *testing.T) {
+	server,db,admin:=newTestServer(t)
+	client:=server.Client()
+	worker:=enrollOrchestrationWorker(t,server.URL,client,admin,"PID Reservation Node")
+	firstAgent:=createOrchestrationAgent(t,server.URL,client,admin,worker,"PID Agent One","Build Engineer")
+	secondAgent:=createOrchestrationAgent(t,server.URL,client,admin,worker,"PID Agent Two","Test Engineer")
+	now:=time.Now().UTC()
+	inventory:=`{"cpu":{"logical_cores":4},"memory":{"total_bytes":8589934592},"capabilities":[{"name":"computer.pids","constraints":{"max_pids":4}}]}`
+	if _,err:=db.DB.Exec("INSERT INTO node_inventory_snapshots(worker_id,collected_at,inventory_json,inventory_hash) VALUES(?,?,?,?)",
+		worker.id,now.Format(time.RFC3339Nano),inventory,"pid-reservation-inventory");err!=nil{t.Fatal(err)}
+	telemetry,_:=json.Marshal(map[string]any{
+		"worker_health":"healthy","reserved":map[string]any{"pids":0},
+	})
+	if _,err:=db.DB.Exec("INSERT INTO node_telemetry(worker_id,sampled_at,received_at,telemetry_json) VALUES(?,?,?,?)",
+		worker.id,now.Format(time.RFC3339Nano),now.Format(time.RFC3339Nano),string(telemetry));err!=nil{t.Fatal(err)}
+	response,payload:=orchestrationAdminRequest(t,client,server.URL,admin,"/v1/admin/teams",http.MethodPost,map[string]any{
+		"name":"PID Capacity Team","purpose":"Ensure PID reservations are atomic and capacity aware",
+		"agent_ids":[]string{firstAgent,secondAgent},
+	})
+	if response.StatusCode!=http.StatusCreated{t.Fatalf("create PID Team: status=%d body=%v",response.StatusCode,payload)}
+	teamID,_:=payload["id"].(string)
+	create:=func(key string)string{
+		t.Helper()
+		response,payload:=orchestrationAdminRequest(t,client,server.URL,admin,"/v1/admin/work-assignments",http.MethodPost,map[string]any{
+			"title":"PID constrained task","instructions":"Use three PID slots.",
+			"team_id":teamID,"policy_tier":"routine","max_attempts":1,"idempotency_key":key,
+			"resource_requirements":map[string]any{"pids":3,"timeout_ms":120000},
+		})
+		if response.StatusCode!=http.StatusCreated{t.Fatalf("create PID Assignment: status=%d body=%v",response.StatusCode,payload)}
+		id,_:=payload["id"].(string);return id
+	}
+	first:=create("pid-reservation-first")
+	second:=create("pid-reservation-second")
+	response,payload=requestJSON(t,client,server.URL+"/v1/worker/assignments/next",http.MethodPost,map[string]any{},nil,"",worker.credential)
+	if response.StatusCode!=http.StatusOK{t.Fatalf("claim PID Assignment: status=%d body=%v",response.StatusCode,payload)}
+	claimed,ok:=payload["assignment"].(map[string]any)
+	if !ok||claimed["id"]!=first{t.Fatalf("first PID Assignment not claimed: %v",payload)}
+	response,payload=requestJSON(t,client,server.URL+"/v1/worker/assignments/next",http.MethodPost,map[string]any{},nil,"",worker.credential)
+	if response.StatusCode!=http.StatusOK||payload["assignment"]!=nil{t.Fatalf("scheduler overcommitted PID capacity: status=%d body=%v",response.StatusCode,payload)}
+	rejections,ok:=payload["placement_rejections"].([]any)
+	if !ok||len(rejections)==0||rejections[0].(map[string]any)["assignment_id"]!=second||
+		!strings.Contains(rejections[0].(map[string]any)["reason"].(string),"insufficient PID capacity"){
+		t.Fatalf("scheduler did not explain PID reservation rejection: %v",payload)
+	}
+	var activePIDs int
+	if err:=db.DB.QueryRow("SELECT COALESCE(SUM(pids),0) FROM resource_reservations WHERE worker_id=? AND status='active'",worker.id).Scan(&activePIDs);err!=nil||activePIDs!=3{
+		t.Fatalf("expected exactly three reserved PID slots, got %d err=%v",activePIDs,err)
+	}
+}

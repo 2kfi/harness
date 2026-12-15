@@ -428,7 +428,7 @@ func (s *Server) createWorkAssignment(w http.ResponseWriter,r *http.Request) {
 		writeError(w,400,"invalid_assignment","Title, instructions, exactly one target, policy tier, idempotency key, and bounded limits are required.",false);return
 	}
 	for _,capability:=range input.RequiredCapabilities{if !validIdentifier(capability,96){writeError(w,400,"invalid_capability_requirement","Capability names must be short identifiers.",false);return}}
-	for key,value:=range input.ResourceRequirements{if !map[string]bool{"cpu_millicores":true,"memory_bytes":true,"disk_bytes":true,"vram_bytes":true,"pids":true}[key]||value<0||value>1<<60{writeError(w,400,"invalid_resource_requirements","Resource requirements contain an unsupported or invalid limit.",false);return}}
+	for key,value:=range input.ResourceRequirements{if !map[string]bool{"cpu_millicores":true,"memory_bytes":true,"disk_bytes":true,"vram_bytes":true,"pids":true,"timeout_ms":true}[key]||value<0||value>1<<60{writeError(w,400,"invalid_resource_requirements","Resource requirements contain an unsupported or invalid limit.",false);return}}
 	if err:=validateAssignmentSoftPreferences(input.SoftPreferences);err!=nil{
 		writeError(w,400,"invalid_soft_preferences",err.Error(),false);return
 	}
@@ -571,9 +571,9 @@ func insertRunAndClaim(ctx context.Context,tx *sql.Tx,assignmentID,workerID,agen
 	var requirementsJSON string
 	_ = tx.QueryRowContext(ctx,"SELECT resource_requirements_json FROM work_assignments WHERE id=?",assignmentID).Scan(&requirementsJSON)
 	resources:=decodeObject(requirementsJSON)
-	cpu,memory,disk,vram:=resourceNumber(resources,"cpu_millicores"),resourceNumber(resources,"memory_bytes"),resourceNumber(resources,"disk_bytes"),resourceNumber(resources,"vram_bytes")
+	cpu,memory,disk,vram,pids:=resourceNumber(resources,"cpu_millicores"),resourceNumber(resources,"memory_bytes"),resourceNumber(resources,"disk_bytes"),resourceNumber(resources,"vram_bytes"),resourceNumber(resources,"pids")
 	reservationID,err:=randomID("rsv");if err!=nil{return nil,err}
-	if _,err=tx.ExecContext(ctx,"INSERT INTO resource_reservations(id,assignment_id,worker_id,cpu_millicores,memory_bytes,disk_bytes,vram_bytes,created_at) VALUES(?,?,?,?,?,?,?,?)",reservationID,assignmentID,workerID,cpu,memory,disk,vram,now.Format(time.RFC3339Nano));err!=nil{return nil,err}
+	if _,err=tx.ExecContext(ctx,"INSERT INTO resource_reservations(id,assignment_id,worker_id,cpu_millicores,memory_bytes,disk_bytes,vram_bytes,pids,created_at) VALUES(?,?,?,?,?,?,?,?,?)",reservationID,assignmentID,workerID,cpu,memory,disk,vram,pids,now.Format(time.RFC3339Nano));err!=nil{return nil,err}
 	if err=insertAssignmentEvent(tx,ctx,assignmentID,runID,"claim:"+runID,"claimed","worker",workerID,map[string]any{"agent_id":agentID,"worker_id":workerID,"lease_expires_at":expires.Format(time.RFC3339Nano),"reservation_id":reservationID});err!=nil{return nil,err}
 	return map[string]any{"run_id":runID,"attempt":attemptNo,"lease_expires_at":expires.Format(time.RFC3339Nano),"model_profile_id":profileID,"model_profile_revision":profileRev,"provider_dialect":dialect,"provider_model_id":modelID},nil
 }
@@ -585,7 +585,12 @@ func (s *Server) claimNextAssignment(w http.ResponseWriter,r *http.Request) {
 	if err=expireStaleAssignmentsTx(r.Context(),tx,now);err!=nil{writeError(w,500,"internal_error","Could not recover expired Assignment leases.",true);return}
 	var workerStatus string;var lastSeen sql.NullString;var capabilitiesJSON string
 	if err=tx.QueryRowContext(r.Context(),"SELECT status,last_seen_at,capabilities_json FROM workers WHERE id=?",workerID).Scan(&workerStatus,&lastSeen,&capabilitiesJSON);err!=nil||workerStatus!="active"{writeError(w,403,"worker_inactive","Worker is not active.",false);return}
-	if lastSeen.Valid{last,parseErr:=time.Parse(time.RFC3339Nano,lastSeen.String);if parseErr==nil&&time.Since(last)>time.Duration(s.cfg.WorkerOfflineSecs)*time.Second{writeError(w,409,"worker_offline","Worker heartbeat is stale; it cannot claim work.",true);return}}
+	if lastSeen.Valid{
+		last,parseErr:=time.Parse(time.RFC3339Nano,lastSeen.String)
+		if parseErr!=nil||last.After(now.Add(30*time.Second))||time.Duration(s.cfg.WorkerOfflineSecs)<=0||now.Sub(last)>time.Duration(s.cfg.WorkerOfflineSecs)*time.Second{
+			writeError(w,409,"worker_offline","Worker heartbeat is stale or invalid; it cannot claim work.",true);return
+		}
+	}
 	rows,err:=tx.QueryContext(r.Context(),`SELECT a.id,a.title,a.instructions,a.workspace_id,a.agent_id,a.team_id,a.policy_tier,a.attempt,a.max_attempts,a.required_capabilities_json,a.resource_requirements_json,a.deadline_at,a.secret_refs_json,
 		a.required_model_profile_id,a.required_model_profile_revision,a.soft_preferences_json
 		FROM work_assignments a WHERE a.state='queued'
@@ -803,7 +808,15 @@ func workerMeetsRequirements(ctx context.Context,tx *sql.Tx,workerID,agentID,tea
 			}
 		}
 		if !found{return false,"Worker did not advertise a static PID capacity"}
-		if maxPIDs<value{return false,fmt.Sprintf("Worker PID limit is %.0f, requested %.0f",maxPIDs,value)}
+		var reserved int64
+		if err:=tx.QueryRowContext(ctx,"SELECT COALESCE(SUM(pids),0) FROM resource_reservations WHERE worker_id=? AND status='active'",workerID).Scan(&reserved);err!=nil{
+			return false,"active PID reservations could not be read"
+		}
+		if observed:=decodeJSONMap(jsonBytes(telemetry["reserved"]));observed["pids"]!=nil{
+			if value,ok:=observed["pids"].(float64);ok&&int64(value)>reserved{reserved=int64(value)}
+		}
+		available:=maxPIDs-float64(reserved)
+		if available<value{return false,fmt.Sprintf("insufficient PID capacity after active reservations: %.0f slots available, %.0f required",available,value)}
 	}
 	yield,matched,preferenceReason:=evaluateSoftPlacementPreference(ctx,tx,workerID,teamID,agentID,assignmentID,workspaceID,secretRefsJSON,
 		requiredModelProfileID,requiredModelProfileRevision,softPreferencesJSON,requiredCapabilitiesJSON,requirementsJSON,telemetryMaxAge)
