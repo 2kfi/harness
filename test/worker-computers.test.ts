@@ -166,7 +166,7 @@ test("task Computer receives scoped secrets through a short-lived private env fi
     assert.ok(envIndex>=0,"Docker create must receive a private env-file path");
     assert.ok(!create.some(value=>value.includes("kaggle-secret-value")),"secret value must not appear in Docker CLI arguments");
     assert.equal(runtime.environmentFiles.length,1);
-    assert.equal(runtime.environmentFiles[0]!.contents,"KAGGLE_TOKEN=kaggle-secret-value\\n");
+    assert.equal(runtime.environmentFiles[0]!.contents,"KAGGLE_TOKEN=kaggle-secret-value\n");
     assert.equal(runtime.environmentFiles[0]!.mode,0o600);
     await assert.rejects(()=>fs.stat(runtime.environmentFiles[0]!.path),{code:"ENOENT"});
     const metadata=await fs.readFile(path.join(root,"metadata",task.id+".json"),"utf8");
@@ -184,7 +184,7 @@ test("task Computer receives scoped secrets through a short-lived private env fi
     );
     await manager.start(task.id,{KAGGLE_TOKEN:"rotated-kaggle-secret"});
     assert.equal(runtime.environmentFiles.length,2);
-    assert.equal(runtime.environmentFiles[1]!.contents,"KAGGLE_TOKEN=rotated-kaggle-secret\\n");
+    assert.equal(runtime.environmentFiles[1]!.contents,"KAGGLE_TOKEN=rotated-kaggle-secret\n");
     runtime.execStdout="rotated-kaggle-secret";
     const refreshed=await manager.runCommandIn(task.id,{command:"true"});
     assert.equal(refreshed.stdout,"[REDACTED]");
