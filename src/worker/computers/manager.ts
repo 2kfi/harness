@@ -390,24 +390,36 @@ export class ManagedComputerManager implements ComputerManager,ComputerCommandEx
     const record=await this.readRecord(id);
     const resolved=validateSecretEnvironment(secrets,record.kind);
     const required=record.requiredSecretEnvironmentKeys ?? [];
-    if(required.length && required.some(key=>!(key in resolved))) {
-      throw new ComputerRuntimeError("COMPUTER_SECRET_REFRESH_REQUIRED","This Computer requires its scoped workload secrets to be re-resolved before it can start.");
+    const suppliedNames=Object.keys(resolved).sort();
+    if(required.length && (required.some(key=>!(key in resolved))||
+      suppliedNames.length!==required.length||suppliedNames.some((key,index)=>key!==[...required].sort()[index]))) {
+      throw new ComputerRuntimeError("COMPUTER_SECRET_REFRESH_REQUIRED","This Computer requires its exact scoped workload secrets to be re-resolved before it can start.");
+    }
+    if(!required.length&&suppliedNames.length) {
+      throw new ComputerRuntimeError("COMPUTER_SECRET_SCOPE_INVALID","A Computer without an established Secret grant cannot receive credentials during start.");
     }
     if(required.length) {
       // Recreate secret-bearing task containers so rotated/revoked credentials
       // are never silently reused from an earlier container configuration.
-      try { await this.runtime.stop("harness-"+id,5); } catch { /* Removal below remains authoritative. */ }
+      try { await this.runtime.stop("harness-"+id,5); } catch(error) { if(!isMissingContainer(error)) throw error; }
       try { await this.runtime.remove("harness-"+id,true); } catch(error) { if(!isMissingContainer(error)) throw error; }
       const replacement=await this.createContainer(record,resolved);
       await this.runtime.start(replacement);
+      this.activeSecretValues.set(id,Object.values(resolved));
     } else {
-      try { await this.runtime.start("harness-"+id); }
-      catch {
-        const replacement=await this.createContainer(record);
-        await this.runtime.start(replacement);
+      let runtimeState:{id:string;running:boolean;image:string}|undefined;
+      try{runtimeState=await this.runtime.inspect("harness-"+id);}
+      catch(error){if(!isMissingContainer(error))throw error;}
+      if(!runtimeState?.running){
+        if(runtimeState){
+          await this.runtime.start("harness-"+id);
+        }else{
+          const replacement=await this.createContainer(record);
+          await this.runtime.start(replacement);
+        }
       }
+      this.activeSecretValues.delete(id);
     }
-    this.activeSecretValues.set(id,Object.values(resolved));
     record.state="running";record.updatedAt=new Date().toISOString();
     await this.writeRecord(record);
     return record;

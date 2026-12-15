@@ -351,3 +351,27 @@ test("persistent Agent Computer metadata is durable before runtime start and rec
     await fs.rm(root,{recursive:true,force:true});
   }
 });
+
+
+test("starting an already-running disposable Computer is idempotent and never duplicates its container",async()=>{
+  const root=await fs.mkdtemp(path.join(os.tmpdir(),"harness-computer-start-idempotent-"));
+  const runtime=new FakeRuntime();
+  try{
+    const manager=new ManagedComputerManager(runtime,{
+      rootDirectory:root,requireRootless:true,allowedImages:["python:3.12-slim"],
+    });
+    await manager.initialize();
+    const task=await manager.create({name:"single task",kind:"ephemeral_task",image:"python:3.12-slim"});
+    const createsBefore=runtime.calls.filter(call=>call.method==="create").length;
+    const startsBefore=runtime.calls.filter(call=>call.method==="start").length;
+    const started=await manager.start(task.id);
+    assert.equal(started.state,"running");
+    assert.equal(runtime.calls.filter(call=>call.method==="create").length,createsBefore,
+      "a running Computer must not be recreated under its existing Docker name");
+    assert.equal(runtime.calls.filter(call=>call.method==="start").length,startsBefore,
+      "a running Computer must not receive a duplicate start operation");
+    assert.equal((await manager.inspect(task.id)).state,"running");
+  }finally{
+    await fs.rm(root,{recursive:true,force:true});
+  }
+});
