@@ -318,8 +318,8 @@ export function formatNodeDetail(node: NodeDTO): string[] {
       formatBytes(telemetry.memory_available_bytes) + " available",
     "Swap " + formatBytes(memory.swap_total_bytes) + " total · " +
       formatBytes(telemetry.swap_used_bytes) + " used",
-    "Container runtime " + (runtime.kind ?? "not reported") + " " +
-      (runtime.version ?? "") + " · rootless " + yesNo(runtime.rootless_enabled),
+    "Container runtime " + (runtime["kind"] ?? "not reported") + " " +
+      (runtime["version"] ?? "") + " · rootless " + yesNo(runtime["rootless_enabled"]),
     "Telemetry " + (node.telemetry_stale === true ? "STALE" : node.telemetry_sampled_at ?? "not reported"),
     "Inventory collected " + (node.inventory_collected_at ?? "not reported"),
     "Active computers " + numberOrUnknown(telemetry.active_computers) +
@@ -428,7 +428,7 @@ async function loadFleet(api: ServerApiClient, page: OperatorPage): Promise<void
       " · capabilities " + capabilityNames(inventory["capabilities"]));
     page.rows.push("  Active computers " + numberOrUnknown(telemetry["active_computers"]) +
       " · active runs " + numberOrUnknown(telemetry["active_runs"]) +
-      " · reservations " + summarizeObject(telemetry["reserved"]));
+      " · reservations " + summarizeObject(isRecord(telemetry["reserved"]) ? telemetry["reserved"] : {}));
     page.rows.push("  Last seen " + (str(node, "last_seen_at") ?? "not reported") +
       " · telemetry " + (node["telemetry_stale"] === true ? "STALE" : str(node, "telemetry_sampled_at") ?? "not reported"));
     if (node["telemetry_stale"] === true) page.rows.push("  ⚠ Telemetry is stale; live resource values are not current.");
@@ -729,6 +729,10 @@ function formatBytes(value: unknown): string {
 
 function formatPercent(value: unknown): string {
   return typeof value === "number" && Number.isFinite(value) ? value.toFixed(1) + "% CPU" : "CPU utilization not reported";
+}
+
+function formatGpuUtil(value: unknown): string {
+  return typeof value === "number" && Number.isFinite(value) ? value.toFixed(1) + "% utilization" : "utilization not reported";
 }
 
 function capabilityNames(value: unknown): string {

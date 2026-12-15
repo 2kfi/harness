@@ -1010,6 +1010,13 @@ export async function startClientTUI(api: WorkerApiClient, options: ClientTUIOpt
   }
 }
 
+function safeActionText(value: string): string {
+  return stripTerminalControls(value)
+    .replace(/Bearer\s+[A-Za-z0-9._~-]{8,}/gi, "Bearer [REDACTED]")
+    .replace(/((?:api[_-]?key|token|password|secret)[A-Za-z0-9_-]*\s*[:=]\s*)[^\s,;]+/gi, "$1[REDACTED]")
+    .replace(/\bsk-[A-Za-z0-9_-]{12,}\b/g, "[REDACTED]");
+}
+
 function approvalSummary(details: JsonObject): string {
   const action = stringField(details, "action") ?? "Worker action";
   const scope = stringField(details, "scope") ?? "unspecified scope";
