@@ -1,7 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { HarnessConfig } from "../config.js";
 import type { AgentRunOptions,AgentRunResult } from "../agent/runtime.js";
-import type { ManagedComputerManager } from "./computers/manager.js";
 import type { ComputerCommandExecutor,ComputerRecord } from "./computers/types.js";
 import { EnvironmentProfileService } from "./computers/environments.js";
 import { getWorkerControlPlaneIdentityPath } from "./control-plane.js";
@@ -30,12 +29,23 @@ export interface WorkerAssignmentAgent {
   readonly activeAssignments:number;
 }
 
+export interface AssignmentComputerManager {
+  create(input:{name:string;kind:"ephemeral_task";image:string;resources?:Partial<ComputerRecord["resources"]>}):Promise<ComputerRecord>;
+  start(id:string):Promise<ComputerRecord>;
+  inspect(id:string):Promise<ComputerRecord>;
+  runCommandIn(id:string,input:{command:string;cwd?:string;timeoutMs?:number;signal?:AbortSignal}):Promise<{stdout:string;stderr:string;exitCode:number;truncated:boolean}>;
+  stop(id:string):Promise<ComputerRecord>;
+  remove(id:string):Promise<void>;
+}
+
 export interface WorkerAssignmentAgentOptions {
   config:HarnessConfig;
-  computerManager:ManagedComputerManager;
+  computerManager:AssignmentComputerManager;
   runtimeFactory:AssignmentRuntimeFactory;
   pollIntervalMs?:number;
   onActiveChange?:(active:number)=>void;
+  identityPath?:string;
+  fetcher?:typeof fetch;
 }
 
 const MAX_ASSIGNMENT_RUN_MS=10*60*1000;
@@ -91,7 +101,8 @@ export async function startWorkerAssignmentAgent(options:WorkerAssignmentAgentOp
   if(!options.config.controlPlane.enabled) return {close:async()=>undefined,activeAssignments:0};
   const client=new HttpWorkerAssignmentClient(
     options.config.controlPlane.serverUrl,
-    getWorkerControlPlaneIdentityPath(),
+    options.identityPath??getWorkerControlPlaneIdentityPath(),
+    options.fetcher,
   );
   const materializer=new WorkspaceMaterializer();
   const environments=new EnvironmentProfileService();
@@ -129,6 +140,10 @@ export async function startWorkerAssignmentAgent(options:WorkerAssignmentAgentOp
         localWorkspaceRoot:options.config.paths.workspace,
         signal:controller.signal,
       });
+      await fs.mkdir(path.join(computer.workspacePath,"RAW"),{recursive:true});
+      await fs.mkdir(path.join(computer.workspacePath,"wiki"),{recursive:true});
+      await fs.mkdir(path.join(computer.workspacePath,"AI_out"),{recursive:true});
+      await fs.mkdir(path.join(computer.workspacePath,".harness-state"),{recursive:true});
       await options.computerManager.start(computer.id);
       computer=await options.computerManager.inspect(computer.id);
       await client.registerComputer({
@@ -158,18 +173,25 @@ export async function startWorkerAssignmentAgent(options:WorkerAssignmentAgentOp
       started=true;
       leaseTimer=setInterval(()=>{void renew();},LEASE_RENEW_INTERVAL_MS);
       leaseTimer.unref?.();
-      const runtime=await options.runtimeFactory(controller.signal,executor);
+      const runtime=await options.runtimeFactory(controller.signal,executor,computer.workspacePath);
       validateModelSnapshot(assignment,runtime);
+      let eventQueue=Promise.resolve();
       const onEvent:AgentRunOptions["onEvent"]=event=>{
         const eventID=(assignment.run.run_id+"_"+randomUUID()).slice(0,120);
         const payload={...event.data};
-        void client.appendEvents(assignment.id,assignment.lease_token,[{
+        eventQueue=eventQueue.then(()=>client.appendEvents(assignment.id,assignment.lease_token,[{
           event_id:eventID,type:event.type,payload,
-        }]).catch(()=>controller.abort(new Error("Assignment event stream could not be persisted; execution stopped.")));
+        }])).catch(()=>{controller.abort(new Error("Assignment event stream could not be persisted; execution stopped."));});
       };
-      const result=await runtime.run(assignmentPrompt(assignment,materialized),assignment.run.run_id,{
-        signal:controller.signal,onEvent,
-      });
+      const runTimeout=setTimeout(()=>controller.abort(new Error("Assignment run deadline exceeded.")),computer.resources.timeoutMs);
+      runTimeout.unref?.();
+      let result:AgentRunResult;
+      try {
+        result=await runtime.run(assignmentPrompt(assignment,materialized),assignment.run.run_id,{
+          signal:controller.signal,onEvent,
+        });
+      } finally { clearTimeout(runTimeout); }
+      await eventQueue;
       if(controller.signal.aborted) throw controller.signal.reason??new Error("Assignment execution was cancelled.");
       await client.complete(assignment.id,assignment.lease_token,{
         text:result.text,
