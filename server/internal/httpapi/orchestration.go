@@ -182,12 +182,57 @@ func (s *Server) updateAgentState(w http.ResponseWriter,r *http.Request) {
 	writeJSON(w,200,map[string]any{"id":id,"state":input.State})
 }
 
+
+type teamCommunicationPolicy struct {
+	AllowAgentToAgent *bool `json:"allow_agent_to_agent,omitempty"`
+	AllowSharedWorkspace *bool `json:"allow_shared_workspace,omitempty"`
+	AllowedMessageTypes []string `json:"allowed_message_types,omitempty"`
+	CoordinatorOversight bool `json:"coordinator_oversight,omitempty"`
+	EscalateKinds []string `json:"escalate_kinds,omitempty"`
+}
+
+var workforceMessageKinds = map[string]bool{
+	"message":true,"task_request":true,"delegation":true,"help_request":true,"blocker":true,
+	"review_request":true,"artifact_ready":true,"approval_request":true,"task_completed":true,"status_update":true,
+}
+
+func parseTeamCommunicationPolicy(raw string)(teamCommunicationPolicy,error){
+	policy:=teamCommunicationPolicy{}
+	if strings.TrimSpace(raw)=="" { raw="{}" }
+	if err:=json.Unmarshal([]byte(raw),&policy);err!=nil{return policy,err}
+	if len(policy.AllowedMessageTypes)>10||len(policy.EscalateKinds)>10{return policy,fmt.Errorf("message type policy exceeds its limit")}
+	seen:=map[string]bool{}
+	for _,kind:=range policy.AllowedMessageTypes{
+		if !workforceMessageKinds[kind]||seen[kind]{return policy,fmt.Errorf("allowed_message_types contains an unsupported or duplicate message kind")}
+		seen[kind]=true
+	}
+	seen=map[string]bool{}
+	for _,kind:=range policy.EscalateKinds{
+		if !workforceMessageKinds[kind]||seen[kind]{return policy,fmt.Errorf("escalate_kinds contains an unsupported or duplicate message kind")}
+		seen[kind]=true
+	}
+	return policy,nil
+}
+
+func teamPolicyAllows(policy teamCommunicationPolicy,kind string)bool{
+	if policy.AllowAgentToAgent!=nil&&!*policy.AllowAgentToAgent{return false}
+	if len(policy.AllowedMessageTypes)==0{return true}
+	for _,allowed:=range policy.AllowedMessageTypes{if allowed==kind{return true}}
+	return false
+}
+
+func teamPolicyWantsOversight(policy teamCommunicationPolicy,kind string)bool{
+	if policy.CoordinatorOversight{return true}
+	for _,escalated:=range policy.EscalateKinds{if escalated==kind{return true}}
+	return false
+}
+
 func (s *Server) listTeams(w http.ResponseWriter, r *http.Request) {
-	rows, err := s.db.DB.QueryContext(r.Context(), `SELECT id,name,purpose,coordinator_agent_id,created_at,updated_at FROM teams ORDER BY name COLLATE NOCASE`)
+	rows, err := s.db.DB.QueryContext(r.Context(), `SELECT id,name,purpose,coordinator_agent_id,communication_policy_json,created_at,updated_at FROM teams ORDER BY name COLLATE NOCASE`)
 	if err != nil { writeError(w,500,"internal_error","Could not list Teams.",true); return }
-	type record struct{id,name,purpose,coordinator,created,updated string}
+	type record struct{id,name,purpose,coordinator,communicationPolicy,created,updated string}
 	records:=[]record{}
-	for rows.Next(){var v record;if err:=rows.Scan(&v.id,&v.name,&v.purpose,&v.coordinator,&v.created,&v.updated);err!=nil{_=rows.Close();writeError(w,500,"internal_error","Could not read Teams.",true);return};records=append(records,v)}
+	for rows.Next(){var v record;if err:=rows.Scan(&v.id,&v.name,&v.purpose,&v.coordinator,&v.communicationPolicy,&v.created,&v.updated);err!=nil{_=rows.Close();writeError(w,500,"internal_error","Could not read Teams.",true);return};records=append(records,v)}
 	if err:=rows.Err();err!=nil{_=rows.Close();writeError(w,500,"internal_error","Could not read Teams.",true);return}
 	_=rows.Close()
 	items:=make([]map[string]any,0,len(records))
@@ -198,7 +243,8 @@ func (s *Server) listTeams(w http.ResponseWriter, r *http.Request) {
 		workspaces:=[]string{}
 		workspaceRows,e:=s.db.DB.QueryContext(r.Context(),"SELECT workspace_id FROM team_workspaces WHERE team_id=? ORDER BY workspace_id",v.id)
 		if e==nil{for workspaceRows.Next(){var value string;if workspaceRows.Scan(&value)==nil{workspaces=append(workspaces,value)}};_=workspaceRows.Close()}
-		items=append(items,map[string]any{"id":v.id,"name":v.name,"purpose":v.purpose,"coordinator_agent_id":v.coordinator,"agent_ids":members,"workspace_ids":workspaces,"created_at":v.created,"updated_at":v.updated})
+		policy,_:=parseTeamCommunicationPolicy(v.communicationPolicy)
+		items=append(items,map[string]any{"id":v.id,"name":v.name,"purpose":v.purpose,"coordinator_agent_id":v.coordinator,"communication_policy":policy,"agent_ids":members,"workspace_ids":workspaces,"created_at":v.created,"updated_at":v.updated})
 	}
 	writeJSON(w,200,map[string]any{"teams":items})
 }
@@ -211,6 +257,7 @@ func (s *Server) createTeam(w http.ResponseWriter,r *http.Request) {
 		CoordinatorAgentID string `json:"coordinator_agent_id"`
 		AgentIDs []string `json:"agent_ids"`
 		WorkspaceIDs []string `json:"workspace_ids"`
+		CommunicationPolicy map[string]any `json:"communication_policy"`
 	}
 	if decodeJSON(r,&input,32*1024)!=nil || requireText(input.Name,96,"name")!=nil || len(input.Purpose)>2000 || len(input.AgentIDs)>128 || len(input.WorkspaceIDs)>128 {
 		writeError(w,400,"invalid_team","Team name, purpose, membership and workspace references are invalid.",false);return
@@ -218,10 +265,14 @@ func (s *Server) createTeam(w http.ResponseWriter,r *http.Request) {
 	seen:=map[string]bool{}
 	for _,id:=range input.AgentIDs { if !validIdentifier(id,128) || seen[id] { writeError(w,400,"invalid_team_member","Team member IDs must be unique valid Agent IDs.",false);return }; seen[id]=true }
 	if input.CoordinatorAgentID!="" && !seen[input.CoordinatorAgentID] { writeError(w,400,"invalid_coordinator","Coordinator must be a member of the Team.",false);return }
+	policyJSON:=jsonBytes(input.CommunicationPolicy)
+	if _,err:=parseTeamCommunicationPolicy(policyJSON);err!=nil{
+		writeError(w,400,"invalid_team_communication_policy",err.Error(),false);return
+	}
 	id,err:=randomID("tem");if err!=nil{writeError(w,500,"internal_error","Could not create Team.",true);return}
 	now:=time.Now().UTC().Format(time.RFC3339Nano); user:=userFromContext(r)
 	tx,err:=s.db.DB.BeginTx(r.Context(),nil);if err!=nil{writeError(w,500,"internal_error","Could not begin Team transaction.",true);return};defer tx.Rollback()
-	if _,err=tx.ExecContext(r.Context(),"INSERT INTO teams(id,name,purpose,coordinator_agent_id,created_by,created_at,updated_at) VALUES(?,?,?,?,?,?,?)",id,strings.TrimSpace(input.Name),strings.TrimSpace(input.Purpose),input.CoordinatorAgentID,user.ID,now,now);err!=nil{writeError(w,409,"team_conflict","A Team with that name may already exist.",false);return}
+	if _,err=tx.ExecContext(r.Context(),"INSERT INTO teams(id,name,purpose,coordinator_agent_id,communication_policy_json,created_by,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)",id,strings.TrimSpace(input.Name),strings.TrimSpace(input.Purpose),input.CoordinatorAgentID,policyJSON,user.ID,now,now);err!=nil{writeError(w,409,"team_conflict","A Team with that name may already exist.",false);return}
 	for _,agentID:=range input.AgentIDs {
 		var active int
 		if err=tx.QueryRowContext(r.Context(),"SELECT COUNT(*) FROM agents WHERE id=? AND state='active'",agentID).Scan(&active);err!=nil||active!=1{writeError(w,400,"invalid_team_member","Every Team member must be an active Agent.",false);return}
@@ -233,7 +284,29 @@ func (s *Server) createTeam(w http.ResponseWriter,r *http.Request) {
 	}
 	if err=tx.Commit();err!=nil{writeError(w,500,"internal_error","Could not commit Team.",true);return}
 	_,_=s.bumpControlVersion();s.recordAudit("user",user.ID,"team.created",id,map[string]any{"member_count":len(input.AgentIDs),"workspace_count":len(input.WorkspaceIDs)})
-	writeJSON(w,201,map[string]any{"id":id,"name":strings.TrimSpace(input.Name),"purpose":strings.TrimSpace(input.Purpose),"coordinator_agent_id":input.CoordinatorAgentID,"agent_ids":input.AgentIDs,"workspace_ids":input.WorkspaceIDs,"created_at":now})
+	policy,_:=parseTeamCommunicationPolicy(policyJSON)
+	writeJSON(w,201,map[string]any{"id":id,"name":strings.TrimSpace(input.Name),"purpose":strings.TrimSpace(input.Purpose),"coordinator_agent_id":input.CoordinatorAgentID,"communication_policy":policy,"agent_ids":input.AgentIDs,"workspace_ids":input.WorkspaceIDs,"created_at":now})
+}
+
+func (s *Server) updateTeamCommunicationPolicy(w http.ResponseWriter,r *http.Request){
+	if !allowJSON(w,r){return}
+	var input struct{Policy map[string]any `json:"communication_policy"`}
+	if decodeJSON(r,&input,16*1024)!=nil{
+		writeError(w,400,"invalid_team_communication_policy","Communication policy JSON is invalid.",false);return
+	}
+	raw:=jsonBytes(input.Policy)
+	policy,err:=parseTeamCommunicationPolicy(raw)
+	if err!=nil{writeError(w,400,"invalid_team_communication_policy",err.Error(),false);return}
+	teamID:=r.PathValue("id")
+	now:=time.Now().UTC().Format(time.RFC3339Nano)
+	result,err:=s.db.DB.ExecContext(r.Context(),"UPDATE teams SET communication_policy_json=?,updated_at=? WHERE id=?",raw,now,teamID)
+	if err!=nil{writeError(w,500,"internal_error","Could not update Team communication policy.",true);return}
+	changed,_:=result.RowsAffected()
+	if changed!=1{writeError(w,404,"team_not_found","Team was not found.",false);return}
+	user:=userFromContext(r)
+	_,_=s.bumpControlVersion()
+	s.recordAudit("user",user.ID,"team.communication_policy_updated",teamID,map[string]any{"communication_policy":policy})
+	writeJSON(w,200,map[string]any{"team_id":teamID,"communication_policy":policy,"updated_at":now})
 }
 
 func (s *Server) updateTeamMember(w http.ResponseWriter,r *http.Request) {
