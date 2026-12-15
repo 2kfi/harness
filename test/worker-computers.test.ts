@@ -52,7 +52,7 @@ class FakeRuntime implements ContainerRuntime {
   }
   async inspect(id:string) {
     const value=this.containers.get(id);
-    if(!value) throw new Error("not found");
+    if(!value) throw new ComputerRuntimeError("COMPUTER_CONTAINER_NOT_FOUND","not found");
     return {id,running:value.running,image:value.image};
   }
   async listManaged():Promise<string[]> { return [...this.containers.keys()]; }

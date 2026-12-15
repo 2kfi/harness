@@ -65,7 +65,7 @@ export class DockerCLIRuntime implements ContainerRuntime {
   }
   async start(containerId:string):Promise<void> { await this.run(["start",containerId],{timeoutMs:30000}); }
   async listManaged():Promise<string[]> {
-    const raw=await this.run(["ps","--all","--quiet","--filter","label=com.2kfi.harness.managed=true","--format","{{.Names}}"],{timeoutMs:15000});
+    const raw=await this.run(["ps","--all","--filter","label=com.2kfi.harness.managed=true","--format","{{.Names}}"],{timeoutMs:15000});
     return raw.split("\n").map(value=>value.trim()).filter(Boolean);
   }
   async stop(containerId:string,timeoutSeconds:number):Promise<void> {
