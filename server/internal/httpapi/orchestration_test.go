@@ -887,3 +887,78 @@ func TestSchedulerHardModelRequirementAndSoftTeamPreference(t *testing.T) {
 		t.Fatalf("compatible Worker did not receive hard-model Assignment with pinned provenance: %v",payload)
 	}
 }
+
+
+func TestConcurrentWorkerClaimsCreateExactlyOneRunAndReservation(t *testing.T) {
+	server,db,admin:=newTestServer(t)
+	client:=server.Client()
+	debnet:=enrollOrchestrationWorker(t,server.URL,client,admin,"Debnet Claim Race")
+	deb3:=enrollOrchestrationWorker(t,server.URL,client,admin,"Deb3 Claim Race")
+	james:=createOrchestrationAgent(t,server.URL,client,admin,debnet,"James Claim Race","Security Engineer")
+	specialist:=createOrchestrationAgent(t,server.URL,client,admin,deb3,"Specialist Claim Race","Application Security Specialist")
+
+	response,payload:=orchestrationAdminRequest(t,client,server.URL,admin,"/v1/admin/teams",http.MethodPost,map[string]any{
+		"name":"Concurrent Claim Team","purpose":"Ensure one durable Assignment claim under contention",
+		"agent_ids":[]string{james,specialist},
+	})
+	if response.StatusCode!=http.StatusCreated{t.Fatalf("create concurrent claim Team: status=%d body=%v",response.StatusCode,payload)}
+	teamID,_:=payload["id"].(string)
+	response,payload=orchestrationAdminRequest(t,client,server.URL,admin,"/v1/admin/work-assignments",http.MethodPost,map[string]any{
+		"title":"Single claim under race","instructions":"Only one Worker may own this Assignment attempt.",
+		"team_id":teamID,"policy_tier":"routine","max_attempts":2,"idempotency_key":"concurrent-claim-exactly-once-01",
+	})
+	if response.StatusCode!=http.StatusCreated{t.Fatalf("create concurrent Assignment: status=%d body=%v",response.StatusCode,payload)}
+	assignmentID,_:=payload["id"].(string)
+
+	type claimResult struct{
+		workerID string
+		status int
+		payload map[string]any
+		err error
+	}
+	start:=make(chan struct{})
+	results:=make(chan claimResult,2)
+	for _,worker:=range []orchestrationWorker{debnet,deb3}{
+		worker:=worker
+		go func(){
+			<-start
+			request,err:=http.NewRequest(http.MethodPost,server.URL+"/v1/worker/assignments/next",bytes.NewReader([]byte("{}")))
+			if err!=nil{results<-claimResult{workerID:worker.id,err:err};return}
+			request.Header.Set("Authorization","Bearer "+worker.credential)
+			request.Header.Set("Content-Type","application/json")
+			response,err:=client.Do(request)
+			if err!=nil{results<-claimResult{workerID:worker.id,err:err};return}
+			defer response.Body.Close()
+			raw,err:=io.ReadAll(response.Body)
+			if err!=nil{results<-claimResult{workerID:worker.id,status:response.StatusCode,err:err};return}
+			payload:=map[string]any{}
+			if err=json.Unmarshal(raw,&payload);err!=nil{results<-claimResult{workerID:worker.id,status:response.StatusCode,err:err};return}
+			results<-claimResult{workerID:worker.id,status:response.StatusCode,payload:payload}
+		}()
+	}
+	close(start)
+	first,second:=<-results,<-results
+	claimed:=[]claimResult{}
+	for _,result:=range []claimResult{first,second}{
+		if result.err!=nil{t.Fatalf("concurrent claim request failed for Worker %s: %v",result.workerID,result.err)}
+		if result.status!=http.StatusOK{t.Fatalf("concurrent claim returned non-success for Worker %s: status=%d body=%v",result.workerID,result.status,result.payload)}
+		if raw:=result.payload["assignment"];raw!=nil{
+			assignment,ok:=raw.(map[string]any)
+			if !ok||assignment["id"]!=assignmentID{t.Fatalf("Worker received an unexpected Assignment: %v",result.payload)}
+			claimed=append(claimed,result)
+		}
+	}
+	if len(claimed)!=1{t.Fatalf("exactly one Worker must claim the queued Assignment; claims=%d first=%v second=%v",len(claimed),first.payload,second.payload)}
+	winningWorker:=claimed[0].workerID
+	var state,assignedWorker string
+	var attempt,runs,reservations int
+	if err:=db.DB.QueryRow("SELECT state,assigned_worker_id,attempt FROM work_assignments WHERE id=?",assignmentID).Scan(&state,&assignedWorker,&attempt);err!=nil{t.Fatal(err)}
+	if state!="claimed"||assignedWorker!=winningWorker||attempt!=1{
+		t.Fatalf("Assignment claim state is inconsistent: state=%q worker=%q winner=%q attempt=%d",state,assignedWorker,winningWorker,attempt)
+	}
+	if err:=db.DB.QueryRow("SELECT COUNT(*) FROM work_runs WHERE assignment_id=?",assignmentID).Scan(&runs);err!=nil{t.Fatal(err)}
+	if err:=db.DB.QueryRow("SELECT COUNT(*) FROM resource_reservations WHERE assignment_id=? AND status='active'",assignmentID).Scan(&reservations);err!=nil{t.Fatal(err)}
+	if runs!=1||reservations!=1{
+		t.Fatalf("concurrent claim must create exactly one Run and one active reservation: runs=%d reservations=%d",runs,reservations)
+	}
+}
