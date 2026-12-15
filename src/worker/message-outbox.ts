@@ -90,67 +90,62 @@ export class WorkerMessageOutbox {
     catch(error){await fs.rm(temporary,{force:true}).catch(()=>undefined);throw error;}
   }
 
-  async enqueue(message:OutboundAgentMessage):Promise<{
-    return this.serialize(async()=>{queued:boolean;pending:number}> {
+  async enqueue(message:OutboundAgentMessage):Promise<{queued:boolean;pending:number}> {
     if(!message.idempotency_key||message.body.length>8000||!message.from_agent_id||!message.to_agent_id){
       throw new Error("Outbound Agent message is invalid or exceeds its bounds.");
     }
-    const queue=await this.read();
-    if(queue.entries.some(entry=>entry.message.idempotency_key===message.idempotency_key)){
-      return {queued:false,pending:queue.entries.filter(entry=>entry.status==="pending").length};
-    }
-    if(queue.entries.length>=MAX_ENTRIES)throw new Error("Worker message outbox is full; refusing to discard older messages.");
-    queue.entries.push({message:{...message},queued_at:new Date().toISOString(),status:"pending"});
-    await this.write(queue);
-    return {queued:true,pending:queue.entries.filter(entry=>entry.status==="pending").length};
-  
-    });
-  }
-
-  async flush(send:(message:OutboundAgentMessage)=>Promise<unknown>):Promise<{
-    return this.serialize(async()=>{sent:number;failed:number;pending:number}> {
-    const queue=await this.read();
-    let sent=0;
-    let failed=queue.entries.filter(entry=>entry.status==="failed").length;
-    for(let index=0;index<queue.entries.length;){
-      const entry=queue.entries[index]!;
-      if(entry.status==="failed"){index++;continue;}
-      try{
-        await send(entry.message);
-        queue.entries.splice(index,1);
-        sent++;
-        await this.write(queue);
-      }catch(error){
-        const code=error&&typeof error==="object"&&"code" in error&&typeof (error as {code?:unknown}).code==="string"
-          ?(error as {code:string}).code:"OUTBOX_DELIVERY_FAILED";
-        const message=error instanceof Error?error.message:"Message delivery failed.";
-        if(isTransient(error)){
-          await this.write(queue);
-          break;
-        }
-        entry.status="failed";
-        entry.last_error_code=code.slice(0,96);
-        entry.last_error_message=message.slice(0,300);
-        failed++;
-        index++;
-        await this.write(queue);
+    return this.serialize(async()=>{
+      const queue=await this.read();
+      if(queue.entries.some(entry=>entry.message.idempotency_key===message.idempotency_key)){
+        return {queued:false,pending:queue.entries.filter(entry=>entry.status==="pending").length};
       }
-    }
-    return {sent,failed,pending:queue.entries.filter(entry=>entry.status==="pending").length};
-  
+      if(queue.entries.length>=MAX_ENTRIES)throw new Error("Worker message outbox is full; refusing to discard older messages.");
+      queue.entries.push({message:{...message},queued_at:new Date().toISOString(),status:"pending"});
+      await this.write(queue);
+      return {queued:true,pending:queue.entries.filter(entry=>entry.status==="pending").length};
     });
   }
 
-  async snapshot():Promise<{
-    return this.serialize(async()=>{pending:number;failed:number}> {
-    const queue=await this.read();
-    return {
-      pending:queue.entries.filter(entry=>entry.status==="pending").length,
-      failed:queue.entries.filter(entry=>entry.status==="failed").length,
-    };
-  
+  async flush(send:(message:OutboundAgentMessage)=>Promise<unknown>):Promise<{sent:number;failed:number;pending:number}> {
+    return this.serialize(async()=>{
+      const queue=await this.read();
+      let sent=0;
+      let failed=queue.entries.filter(entry=>entry.status==="failed").length;
+      for(let index=0;index<queue.entries.length;){
+        const entry=queue.entries[index]!;
+        if(entry.status==="failed"){index++;continue;}
+        try{
+          await send(entry.message);
+          queue.entries.splice(index,1);
+          sent++;
+          await this.write(queue);
+        }catch(error){
+          const code=error&&typeof error==="object"&&"code" in error&&typeof (error as {code?:unknown}).code==="string"
+            ?(error as {code:string}).code:"OUTBOX_DELIVERY_FAILED";
+          const message=error instanceof Error?error.message:"Message delivery failed.";
+          if(isTransient(error)){
+            await this.write(queue);
+            break;
+          }
+          entry.status="failed";
+          entry.last_error_code=code.slice(0,96);
+          entry.last_error_message=message.slice(0,300);
+          failed++;
+          index++;
+          await this.write(queue);
+        }
+      }
+      return {sent,failed,pending:queue.entries.filter(entry=>entry.status==="pending").length};
     });
   }
 
-
+  async snapshot():Promise<{pending:number;failed:number}> {
+    return this.serialize(async()=>{
+      const queue=await this.read();
+      return {
+        pending:queue.entries.filter(entry=>entry.status==="pending").length,
+        failed:queue.entries.filter(entry=>entry.status==="failed").length,
+      };
+    });
+  }
 }
