@@ -29,6 +29,8 @@ export interface AgentRunOptions {
   signal?: AbortSignal;
   clientInstructions?: string;
   onEvent?: (event: AgentRuntimeEvent) => void;
+  /** Worker-owned operation authorization; runs immediately before every tool invocation. */
+  authorizeOperation?:(operation:string,args:Record<string,unknown>)=>Promise<void>|void;
 }
 
 export class AgentRuntime {
@@ -154,6 +156,7 @@ export class AgentRuntime {
           const tool = toolMap.get(call.function.name);
           if (!tool) throw new Error(`Unknown tool: ${call.function.name}`);
           const args = parseArguments(call.function.arguments);
+          await options.authorizeOperation?.(call.function.name,args);
           output = await tool.execute(args);
           output = recordToolOutput(this.db, sessionId, call.function.name, args, output, this.config.agent.maxToolOutputChars);
           options.onEvent?.({ type: "tool.completed", data: { call_id: call.id, name: call.function.name, success: true, duration_ms: Date.now() - startedAt } });

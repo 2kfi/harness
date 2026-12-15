@@ -252,7 +252,7 @@ export class HttpWorkerAssignmentClient {
 
   async requestApproval(assignmentID:string,leaseToken:string,operation:string,details:Record<string,unknown>,riskReason:string):Promise<void> {
     await this.request("POST","/v1/worker/approvals",{
-      lease_token:leaseToken,operation,details,risk_reason:riskReason,
+      assignment_id:assignmentID,lease_token:leaseToken,operation,details,risk_reason:riskReason,
     });
   }
 

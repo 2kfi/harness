@@ -222,3 +222,57 @@ test("AI_out artifact collector redacts secrets and rejects symbolic links",asyn
     await assert.rejects(()=>collectAIOutArtifacts(root,[fakeCredential]),/symbolic link/);
   }finally{await fs.rm(root,{recursive:true,force:true});}
 });
+
+
+test("restricted Worker policy pauses an Assignment for approval before a write operation",async()=>{
+  const root=await fs.mkdtemp(path.join(os.tmpdir(),"harness-assignment-policy-"));
+  const identityPath=path.join(root,"worker-identity.json");
+  await fs.writeFile(identityPath,JSON.stringify({
+    worker_id:"worker_debnet",node_id:"node_debnet",credential:"fake-worker-credential",
+  }),{mode:0o600});
+  const computer=fakeComputerManager(root);
+  const target={...assignment(),policy_tier:"restricted" as const};
+  let claimed=false;
+  let approvalBody:Record<string,unknown>|undefined;
+  const requests:string[]=[];
+  const fetcher:typeof fetch=async(input,init)=>{
+    const url=new URL(String(input));
+    const body=typeof init?.body==="string"?JSON.parse(init.body) as Record<string,unknown>:undefined;
+    requests.push(url.pathname);
+    if(url.pathname.endsWith("/assignments/next")){
+      if(claimed)return new Response(JSON.stringify({assignment:null}),{status:200});
+      claimed=true;return new Response(JSON.stringify({assignment:target}),{status:200});
+    }
+    if(url.pathname==="/v1/worker/approvals")approvalBody=body;
+    return new Response(JSON.stringify({id:"approval_test_01",status:"pending"}),{
+      status:201,headers:{"content-type":"application/json"},
+    });
+  };
+  try{
+    const agent=await startWorkerAssignmentAgent({
+      config:config(root),computerManager:computer.manager,identityPath,fetcher,pollIntervalMs:60_000,
+      runtimeFactory:()=>({
+        run:async(_task:string,_session:string,options?:import("../src/agent/runtime.js").AgentRunOptions):Promise<AgentRunResult>=>{
+          await options?.authorizeOperation?.("workspace_write",{path:"AI_out/report.md",content:"sensitive values are omitted from approval details"});
+          throw new Error("operation should have paused before runtime continuation");
+        },
+      }),
+    });
+    const deadline=Date.now()+5000;
+    while(!approvalBody&&Date.now()<deadline)await new Promise(resolve=>setTimeout(resolve,10));
+    await agent.close();
+    assert.ok(approvalBody,"Worker requests approval before executing a restricted write");
+    assert.equal(approvalBody["assignment_id"],target.id);
+    assert.equal(approvalBody["operation"],"workspace_write");
+    assert.deepEqual(approvalBody["details"],{
+      tool_name:"workspace_write",argument_names:["content","path"],policy_tier:"restricted",
+    });
+    assert.ok(!JSON.stringify(approvalBody).includes("sensitive values"),"approval records contain argument names, not values");
+    assert.ok(requests.some(route=>route.endsWith("/approvals")));
+    assert.ok(!requests.some(route=>route.endsWith("/fail")),"an approval pause must not be reported as a failed task");
+    assert.ok(!requests.some(route=>route.endsWith("/complete")),"the task cannot complete before approval");
+    assert.ok(computer.wasRemoved(),"the task Computer is removed while awaiting the approval decision");
+  }finally{
+    await fs.rm(root,{recursive:true,force:true});
+  }
+});

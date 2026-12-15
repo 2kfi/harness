@@ -53,6 +53,25 @@ export interface WorkerAssignmentAgentOptions {
 const MAX_ASSIGNMENT_RUN_MS=10*60*1000;
 const LEASE_RENEW_INTERVAL_MS=25_000;
 
+class AssignmentApprovalRequestedError extends Error {
+  readonly code="APPROVAL_REQUIRED";
+  constructor(readonly operation:string){
+    super("Worker policy paused this Assignment for operator approval: "+operation);
+    this.name="AssignmentApprovalRequestedError";
+  }
+}
+
+const ROUTINE_ASSIGNMENT_OPERATIONS=new Set([
+  "knowledge_search","memory_remember","workspace_read","workspace_write","run_command","kaggle_download",
+]);
+const READ_ONLY_ASSIGNMENT_OPERATIONS=new Set(["knowledge_search","workspace_read"]);
+
+function operationAllowedByWorkerPolicy(tier:ServerAssignment["policy_tier"],operation:string):boolean {
+  if(tier==="routine") return ROUTINE_ASSIGNMENT_OPERATIONS.has(operation);
+  if(tier==="restricted"||tier==="protected") return READ_ONLY_ASSIGNMENT_OPERATIONS.has(operation);
+  return false;
+}
+
 function resourceLimits(assignment:ServerAssignment,config:HarnessConfig):ComputerRecord["resources"] {
   const requested=(assignment.resource_requirements??{}) as Record<string,unknown>;
   const cpu=Number(requested["cpu_millicores"]??1000)/1000;
@@ -253,6 +272,19 @@ export async function startWorkerAssignmentAgent(options:WorkerAssignmentAgentOp
       try {
         result=await runtime.run(assignmentPrompt(assignment,materialized),assignment.run.run_id,{
           signal:controller.signal,onEvent,
+          authorizeOperation:async(operation,args)=>{
+            if(controller.signal.aborted) throw controller.signal.reason??new Error("Assignment execution was cancelled.");
+            if(operationAllowedByWorkerPolicy(assignment.policy_tier,operation)) return;
+            // Never persist argument values: they may contain private paths, prompts, or credentials.
+            const details={tool_name:operation,argument_names:Object.keys(args).sort(),policy_tier:assignment.policy_tier};
+            await client.requestApproval(
+              assignment.id,assignment.lease_token,operation,details,
+              "Worker-enforced "+assignment.policy_tier+" policy requires explicit operator approval.",
+            );
+            const approvalError=new AssignmentApprovalRequestedError(operation);
+            controller.abort(approvalError);
+            throw approvalError;
+          },
         });
       } finally { clearTimeout(runTimeout); }
       await eventQueue;
@@ -274,7 +306,7 @@ export async function startWorkerAssignmentAgent(options:WorkerAssignmentAgentOp
         ...(result.modelProvenance?{model_provenance:result.modelProvenance}:{}),
       });
     }catch(error){
-      {
+      if(!(error instanceof AssignmentApprovalRequestedError)){
         const message=error instanceof Error?error.message:"Assignment execution failed.";
         const typedCode=error instanceof Error && "code" in error && typeof error.code==="string"
           ?error.code:undefined;
@@ -282,6 +314,7 @@ export async function startWorkerAssignmentAgent(options:WorkerAssignmentAgentOp
           message.includes("Workspace")?"WORKSPACE_MATERIALIZATION_FAILED":"ASSIGNMENT_EXECUTION_FAILED");
         try{await client.fail(assignment.id,assignment.lease_token,code,message,true);}
         catch{/* Lease recovery will retry if the Worker is disconnected. */}
+      }
       }
     }finally{
       if(leaseTimer) clearInterval(leaseTimer);

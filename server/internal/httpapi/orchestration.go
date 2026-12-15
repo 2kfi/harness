@@ -1083,9 +1083,9 @@ func (s *Server) listAdminMessages(w http.ResponseWriter,r *http.Request) {
 
 func (s *Server) requestApproval(w http.ResponseWriter,r *http.Request) {
 	if !allowJSON(w,r){return}
-	var input struct{LeaseToken string `json:"lease_token"`;Operation string `json:"operation"`;Details map[string]any `json:"details"`;RiskReason string `json:"risk_reason"`}
-	if decodeJSON(r,&input,24*1024)!=nil||requireText(input.Operation,128,"operation")!=nil||requireText(input.RiskReason,1000,"risk_reason")!=nil||len(input.Details)>32{writeError(w,400,"invalid_approval_request","Operation, risk reason and bounded details are required.",false);return}
-	workerID:=workerIDFromContext(r);assignmentID:=r.PathValue("id")
+	var input struct{AssignmentID string `json:"assignment_id"`;LeaseToken string `json:"lease_token"`;Operation string `json:"operation"`;Details map[string]any `json:"details"`;RiskReason string `json:"risk_reason"`}
+	if decodeJSON(r,&input,24*1024)!=nil||!validIdentifier(input.AssignmentID,128)||requireText(input.Operation,128,"operation")!=nil||requireText(input.RiskReason,1000,"risk_reason")!=nil||len(input.Details)>32{writeError(w,400,"invalid_approval_request","Operation, risk reason and bounded details are required.",false);return}
+	workerID:=workerIDFromContext(r);assignmentID:=input.AssignmentID
 	runID,err:=s.validateAssignmentLease(r.Context(),workerID,assignmentID,input.LeaseToken);if err!=nil{writeError(w,409,"lease_invalid","Assignment lease is invalid or expired.",false);return}
 	var agentID string;if err=s.db.DB.QueryRowContext(r.Context(),"SELECT agent_id FROM work_runs WHERE id=? AND worker_id=?",runID,workerID).Scan(&agentID);err!=nil{writeError(w,404,"run_not_found","Active run was not found.",false);return}
 	id,err:=randomID("apr");if err!=nil{writeError(w,500,"internal_error","Could not create approval request.",true);return}

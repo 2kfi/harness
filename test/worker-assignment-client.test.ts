@@ -67,7 +67,7 @@ test("assignment client authenticates and exposes the durable Worker protocol",a
     assert.ok(requests.some(request=>request.url.endsWith("/v1/worker/computers")));
     assert.ok(requests.some(request=>request.url.endsWith("/v1/worker/assignments/asgn_test_01/start")&&request.body?.["computer_id"]==="cmp_test_01"));
     assert.ok(requests.some(request=>request.url.endsWith("/v1/worker/assignments/asgn_test_01/complete")));
-    assert.ok(requests.some(request=>request.url.endsWith("/v1/worker/approvals")));
+    assert.ok(requests.some(request=>request.url.endsWith("/v1/worker/approvals")&&request.body?.["assignment_id"]===assignment.id));
     assert.ok(requests.every(request=>!JSON.stringify(request.body??{}).includes("worker-secret")));
   }finally{await fs.rm(root,{recursive:true,force:true});}
 });
