@@ -22,7 +22,7 @@ export interface AssignmentRuntime {
   run(task:string,sessionID:string,options?:AgentRunOptions):Promise<AgentRunResult>;
 }
 
-export type AssignmentRuntimeFactory=(signal:AbortSignal,computerExecutor:ComputerCommandExecutor)=>Promise<AssignmentRuntime>|AssignmentRuntime;
+export type AssignmentRuntimeFactory=(signal:AbortSignal,computerExecutor:ComputerCommandExecutor,workspaceRoot:string)=>Promise<AssignmentRuntime>|AssignmentRuntime;
 
 export interface WorkerAssignmentAgent {
   close():Promise<void>;
