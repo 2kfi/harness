@@ -23,6 +23,8 @@ func jsonBytes(value any) string {
 	return string(data)
 }
 
+func resourceNumber(values map[string]any,key string) int64 { value,ok:=values[key].(float64); if !ok || value < 0 { return 0 }; return int64(value) }
+
 func decodeStringArray(raw string) []string { var value []string; if json.Unmarshal([]byte(raw), &value) != nil || value == nil { return []string{} }; return value }
 
 func decodeJSONMap(raw string) map[string]any {
@@ -356,7 +358,7 @@ func insertRunAndClaim(ctx context.Context,tx *sql.Tx,assignmentID,workerID,agen
 	var requirementsJSON string
 	_ = tx.QueryRowContext(ctx,"SELECT resource_requirements_json FROM work_assignments WHERE id=?",assignmentID).Scan(&requirementsJSON)
 	resources:=decodeObject(requirementsJSON)
-	cpu,memory,disk,vram:=int64(resources["cpu_millicores"].(float64)),int64(resources["memory_bytes"].(float64)),int64(resources["disk_bytes"].(float64)),int64(resources["vram_bytes"].(float64))
+	cpu,memory,disk,vram:=resourceNumber(resources,"cpu_millicores"),resourceNumber(resources,"memory_bytes"),resourceNumber(resources,"disk_bytes"),resourceNumber(resources,"vram_bytes")
 	reservationID,err:=randomID("rsv");if err!=nil{return nil,err}
 	if _,err=tx.ExecContext(ctx,"INSERT INTO resource_reservations(id,assignment_id,worker_id,cpu_millicores,memory_bytes,disk_bytes,vram_bytes,created_at) VALUES(?,?,?,?,?,?,?,?)",reservationID,assignmentID,workerID,cpu,memory,disk,vram,now.Format(time.RFC3339Nano));err!=nil{return nil,err}
 	if err=insertAssignmentEvent(tx,ctx,assignmentID,runID,"claim:"+runID,"claimed","worker",workerID,map[string]any{"agent_id":agentID,"worker_id":workerID,"lease_expires_at":expires.Format(time.RFC3339Nano),"reservation_id":reservationID});err!=nil{return nil,err}
