@@ -68,7 +68,9 @@ const READ_ONLY_ASSIGNMENT_OPERATIONS=new Set(["knowledge_search","workspace_rea
 
 function operationAllowedByWorkerPolicy(tier:ServerAssignment["policy_tier"],operation:string):boolean {
   if(tier==="routine") return ROUTINE_ASSIGNMENT_OPERATIONS.has(operation);
-  if(tier==="restricted"||tier==="protected") return READ_ONLY_ASSIGNMENT_OPERATIONS.has(operation);
+  if(tier==="restricted") return READ_ONLY_ASSIGNMENT_OPERATIONS.has(operation) ||
+    operation==="memory_remember" || operation==="workspace_write";
+  if(tier==="protected") return READ_ONLY_ASSIGNMENT_OPERATIONS.has(operation);
   return false;
 }
 

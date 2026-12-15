@@ -231,7 +231,7 @@ test("restricted Worker policy pauses an Assignment for approval before a write 
     worker_id:"worker_debnet",node_id:"node_debnet",credential:"fake-worker-credential",
   }),{mode:0o600});
   const computer=fakeComputerManager(root);
-  const target={...assignment(),policy_tier:"restricted" as const};
+  const target={...assignment(),policy_tier:"restricted" as const,workspace_resources:[],secret_refs:[]};
   let claimed=false;
   let approvalBody:Record<string,unknown>|undefined;
   const requests:string[]=[];
@@ -253,7 +253,7 @@ test("restricted Worker policy pauses an Assignment for approval before a write 
       config:config(root),computerManager:computer.manager,identityPath,fetcher,pollIntervalMs:60_000,
       runtimeFactory:()=>({
         run:async(_task:string,_session:string,options?:import("../src/agent/runtime.js").AgentRunOptions):Promise<AgentRunResult>=>{
-          await options?.authorizeOperation?.("workspace_write",{path:"AI_out/report.md",content:"sensitive values are omitted from approval details"});
+          await options?.authorizeOperation?.("run_command",{command:"touch private.txt"});
           throw new Error("operation should have paused before runtime continuation");
         },
       }),
@@ -263,11 +263,11 @@ test("restricted Worker policy pauses an Assignment for approval before a write 
     await agent.close();
     assert.ok(approvalBody,"Worker requests approval before executing a restricted write");
     assert.equal(approvalBody["assignment_id"],target.id);
-    assert.equal(approvalBody["operation"],"workspace_write");
+    assert.equal(approvalBody["operation"],"run_command");
     assert.deepEqual(approvalBody["details"],{
-      tool_name:"workspace_write",argument_names:["content","path"],policy_tier:"restricted",
+      tool_name:"run_command",argument_names:["command"],policy_tier:"restricted",
     });
-    assert.ok(!JSON.stringify(approvalBody).includes("sensitive values"),"approval records contain argument names, not values");
+    assert.ok(!JSON.stringify(approvalBody).includes("touch private.txt"),"approval records contain argument names, not values");
     assert.ok(requests.some(route=>route.endsWith("/approvals")));
     assert.ok(!requests.some(route=>route.endsWith("/fail")),"an approval pause must not be reported as a failed task");
     assert.ok(!requests.some(route=>route.endsWith("/complete")),"the task cannot complete before approval");
