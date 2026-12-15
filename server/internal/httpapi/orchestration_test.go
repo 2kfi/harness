@@ -374,3 +374,77 @@ func TestTemporaryAgentOwnershipAndTerminalCleanupPreservePermanentIdentity(t *t
 	response,payload=requestJSON(t,client,server.URL+"/v1/admin/agents/"+temporaryID+"/state",http.MethodPatch,map[string]any{"state":"active"},admin.cookie,admin.csrf,"")
 	if response.StatusCode!=http.StatusConflict { t.Fatalf("archived temporary Agent must not reactivate after its parent ends: status=%d body=%v",response.StatusCode,payload) }
 }
+
+
+func TestSchedulerAccountsForActiveReservationsAndStaleTelemetry(t *testing.T) {
+	server,db,admin:=newTestServer(t)
+	client:=server.Client()
+	worker:=enrollOrchestrationWorker(t,server.URL,client,admin,"Capacity Node")
+	agentID:=createOrchestrationAgent(t,server.URL,client,admin,worker,"Capacity Agent","Build Engineer")
+	now:=time.Now().UTC()
+	inventory:=`{"cpu":{"logical_cores":4,"physical_cores":2},"memory":{"total_bytes":8589934592},"capabilities":[]}`
+	if _,err:=db.DB.Exec("INSERT INTO node_inventory_snapshots(worker_id,collected_at,inventory_json,inventory_hash) VALUES(?,?,?,?)",
+		worker.id,now.Format(time.RFC3339Nano),inventory,"scheduler-inventory-fixture");err!=nil{t.Fatal(err)}
+	insertTelemetry:=func(sampled,received time.Time,availableMemory int64){
+		t.Helper()
+		payload:=map[string]any{
+			"cpu_utilization":0.0,"memory_available_bytes":availableMemory,"storage_available_bytes":8*1024*1024*1024,
+			"gpus":[]any{},"reserved":map[string]any{"cpu_millicores":0,"memory_bytes":0,"disk_bytes":0,"vram_bytes":0},
+			"worker_health":"healthy",
+		}
+		raw,_:=json.Marshal(payload)
+		if _,err:=db.DB.Exec("INSERT INTO node_telemetry(worker_id,sampled_at,received_at,telemetry_json) VALUES(?,?,?,?)",
+			worker.id,sampled.Format(time.RFC3339Nano),received.Format(time.RFC3339Nano),string(raw));err!=nil{t.Fatal(err)}
+	}
+	insertTelemetry(now,now,2*1024*1024*1024)
+
+	createAssignment:=func(key string)string{
+		t.Helper()
+		response,payload:=orchestrationAdminRequest(t,client,server.URL,admin,"/v1/admin/work-assignments",http.MethodPost,map[string]any{
+			"title":"Memory-constrained task","instructions":"Run only when capacity is reserved.",
+			"agent_id":agentID,"policy_tier":"routine","max_attempts":1,"idempotency_key":key,
+			"resource_requirements":map[string]any{"memory_bytes":float64(1500*1024*1024)},
+		})
+		if response.StatusCode!=http.StatusCreated{t.Fatalf("create constrained Assignment: status=%d body=%v",response.StatusCode,payload)}
+		id,_:=payload["id"].(string);return id
+	}
+	first:=createAssignment("capacity-reservation-01")
+	second:=createAssignment("capacity-reservation-02")
+
+	response,payload:=requestJSON(t,client,server.URL+"/v1/worker/assignments/next",http.MethodPost,map[string]any{},nil,"",worker.credential)
+	if response.StatusCode!=http.StatusOK{t.Fatalf("claim first constrained task: status=%d body=%v",response.StatusCode,payload)}
+	claimed,ok:=payload["assignment"].(map[string]any)
+	if !ok||claimed["id"]!=first{t.Fatalf("first task was not scheduled: %v",payload)}
+	if reason,_:=claimed["placement_reason"].(string);!strings.Contains(reason,"active reservations"){
+		t.Fatalf("placement decision did not explain reserved-capacity accounting: %q",reason)
+	}
+
+	response,payload=requestJSON(t,client,server.URL+"/v1/worker/assignments/next",http.MethodPost,map[string]any{},nil,"",worker.credential)
+	if response.StatusCode!=http.StatusOK||payload["assignment"]!=nil{t.Fatalf("scheduler overcommitted the Worker: status=%d body=%v",response.StatusCode,payload)}
+	rejections,ok:=payload["placement_rejections"].([]any)
+	if !ok||len(rejections)==0{t.Fatalf("scheduler did not explain why the second task was rejected: %v",payload)}
+	rejection:=rejections[0].(map[string]any)
+	if rejection["assignment_id"]!=second||!strings.Contains(rejection["reason"].(string),"insufficient memory"){
+		t.Fatalf("capacity rejection reason is not actionable: %v",rejection)
+	}
+
+	stale:=now.Add(-2*time.Hour)
+	insertTelemetry(stale,stale,8*1024*1024*1024)
+	response,payload=requestJSON(t,client,server.URL+"/v1/worker/assignments/next",http.MethodPost,map[string]any{},nil,"",worker.credential)
+	if response.StatusCode!=http.StatusOK||payload["assignment"]!=nil{t.Fatalf("stale telemetry must not authorize resource-constrained placement: %v",payload)}
+	rejections,ok=payload["placement_rejections"].([]any)
+	if !ok||len(rejections)==0||!strings.Contains(rejections[0].(map[string]any)["reason"].(string),"stale"){
+		t.Fatalf("stale telemetry rejection was not explained: %v",payload)
+	}
+
+	fresh:=time.Now().UTC()
+	insertTelemetry(fresh,fresh,4*1024*1024*1024)
+	response,payload=requestJSON(t,client,server.URL+"/v1/worker/assignments/next",http.MethodPost,map[string]any{},nil,"",worker.credential)
+	if response.StatusCode!=http.StatusOK{t.Fatalf("claim after fresh telemetry: status=%d body=%v",response.StatusCode,payload)}
+	claimed,ok=payload["assignment"].(map[string]any)
+	if !ok||claimed["id"]!=second{t.Fatalf("scheduler did not resume after fresh capacity became available: %v",payload)}
+	var activeReservations int
+	if err:=db.DB.QueryRow("SELECT COUNT(*) FROM resource_reservations WHERE worker_id=? AND status='active'",worker.id).Scan(&activeReservations);err!=nil||activeReservations!=2{
+		t.Fatalf("expected two distinct committed reservations, got %d (err=%v)",activeReservations,err)
+	}
+}
