@@ -107,7 +107,18 @@ async function downloadHTTPS(source:string,destination:string,signal?:AbortSigna
     },
   });
   try {
-    await pipeline(Readable.fromWeb(response.body),limit,createWriteStream(temporary,{flags:"wx",mode:0o600}),...(signal?[{signal}]:[]));
+    const body=response.body;
+    const chunks=async function* ():AsyncGenerator<Buffer> {
+      const reader=body.getReader();
+      try {
+        while(true){
+          const item=await reader.read();
+          if(item.done) break;
+          yield Buffer.from(item.value);
+        }
+      } finally { reader.releaseLock(); }
+    };
+    await pipeline(Readable.from(chunks()),limit,createWriteStream(temporary,{flags:"wx",mode:0o600}),...(signal?[{signal}]:[]));
     await fs.rename(temporary,destination);
   } catch(error) {
     await fs.rm(temporary,{force:true});
