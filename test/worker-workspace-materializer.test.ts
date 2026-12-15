@@ -6,6 +6,16 @@ import path from "node:path";
 import { WorkspaceMaterializer } from "../src/worker/workspace-materializer.js";
 import type { ServerWorkspaceResource } from "../src/worker/assignment-client.js";
 
+async function makeTreeWritable(directory:string):Promise<void> {
+  const entries=await fs.readdir(directory,{withFileTypes:true}).catch(()=>[]);
+  for(const entry of entries){
+    const entryPath=path.join(directory,entry.name);
+    if(entry.isDirectory()) await makeTreeWritable(entryPath);
+    else if(!entry.isSymbolicLink()) await fs.chmod(entryPath,0o600).catch(()=>undefined);
+  }
+  await fs.chmod(directory,0o700).catch(()=>undefined);
+}
+
 function localResource(source:string):ServerWorkspaceResource {
   return {
     id:"res_local_1",kind:"local_folder",name:"project files",source,revision:"rev-1",
@@ -32,8 +42,7 @@ test("Workspace materializer copies Worker-local folders without following symli
     const mode=(await fs.stat(path.join(result[0]!.path,"README.md"))).mode&0o777;
     assert.equal(mode&0o222,0,"read-only resources must not be writable inside the task Computer");
   }finally{
-    await fs.chmod(path.join(root,"computer","workspace","project-files"),0o755).catch(()=>undefined);
-    await fs.chmod(path.join(root,"computer","workspace"),0o755).catch(()=>undefined);
+    await makeTreeWritable(path.join(root,"computer")).catch(()=>undefined);
     await fs.rm(root,{recursive:true,force:true});
   }
 });
