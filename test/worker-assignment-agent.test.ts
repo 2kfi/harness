@@ -331,3 +331,48 @@ test("AgentRuntime sanitizes tool-call arguments before durable conversation his
   }],(_operation,args)=>args);
   assert.equal(malformed[0]!.function.arguments,"{}","malformed tool payload text must never be copied verbatim to session history");
 });
+
+
+test("routine Worker policy recognizes the actual built-in knowledge and memory tool names",async()=>{
+  const root=await fs.mkdtemp(path.join(os.tmpdir(),"harness-assignment-routine-policy-"));
+  const identityPath=path.join(root,"worker-identity.json");
+  await fs.writeFile(identityPath,JSON.stringify({
+    worker_id:"worker_debnet",node_id:"node_debnet",credential:"fake-worker-credential",
+  }),{mode:0o600});
+  const computer=fakeComputerManager(root);
+  const target={...assignment(),workspace_resources:[],secret_refs:[]};
+  let claimed=false;
+  const requests:string[]=[];
+  const fetcher:typeof fetch=async(input,init)=>{
+    const url=new URL(String(input));
+    requests.push(url.pathname);
+    if(url.pathname.endsWith("/assignments/next")){
+      if(claimed)return new Response(JSON.stringify({assignment:null}),{status:200});
+      claimed=true;return new Response(JSON.stringify({assignment:target}),{status:200});
+    }
+    return new Response(JSON.stringify({id:"ok"}),{status:200,headers:{"content-type":"application/json"}});
+  };
+  try{
+    const agent=await startWorkerAssignmentAgent({
+      config:config(root),computerManager:computer.manager,identityPath,fetcher,pollIntervalMs:60_000,
+      runtimeFactory:()=>({
+        run:async(_task:string,_session:string,options?:import("../src/agent/runtime.js").AgentRunOptions):Promise<AgentRunResult>=>{
+          await options?.authorizeOperation?.("knowledge_search",{query:"OAuth middleware"});
+          await options?.authorizeOperation?.("knowledge_propose",{title:"Reviewed boundary",content:"Unverified finding"});
+          await options?.authorizeOperation?.("memory_recall",{query:"security audit preferences"});
+          return {sessionId:"run_kaggle_test",text:"Knowledge and memory operations completed.",toolCalls:3};
+        },
+      }),
+    });
+    const deadline=Date.now()+5000;
+    while(!requests.some(route=>route.endsWith("/complete"))&&Date.now()<deadline){
+      await new Promise(resolve=>setTimeout(resolve,10));
+    }
+    await agent.close();
+    assert.ok(requests.some(route=>route.endsWith("/complete")),"routine policy should permit the built-in knowledge and memory operations");
+    assert.ok(!requests.some(route=>route.endsWith("/approvals")),"correctly recognized routine built-ins must not trigger approval");
+    assert.ok(!requests.some(route=>route.endsWith("/fail")),"routine built-in operations must not fail due to policy-name mismatch");
+  }finally{
+    await fs.rm(root,{recursive:true,force:true});
+  }
+});

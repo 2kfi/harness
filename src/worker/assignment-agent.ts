@@ -79,9 +79,10 @@ class AssignmentApprovalRequestedError extends Error {
 }
 
 const ROUTINE_ASSIGNMENT_OPERATIONS=new Set([
-  "knowledge_search","memory_remember","workspace_read","workspace_write","run_command","kaggle_download","agent_send_message","agent_get_messages",
+  "knowledge_search","knowledge_propose","memory_recall","memory_remember",
+  "workspace_read","workspace_write","run_command","kaggle_download","agent_send_message","agent_get_messages",
 ]);
-const READ_ONLY_ASSIGNMENT_OPERATIONS=new Set(["knowledge_search","workspace_read","agent_get_messages"]);
+const READ_ONLY_ASSIGNMENT_OPERATIONS=new Set(["knowledge_search","memory_recall","workspace_read","agent_get_messages"]);
 
 function operationAllowedByWorkerPolicy(tier:ServerAssignment["policy_tier"],operation:string):boolean {
   if(tier==="routine") return ROUTINE_ASSIGNMENT_OPERATIONS.has(operation);
