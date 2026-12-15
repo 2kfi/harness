@@ -1,6 +1,9 @@
 package httpapi
 
 import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"net/http"
 	"strings"
@@ -526,4 +529,123 @@ func TestTeamCommunicationPolicyAndCoordinatorOversightAreEnforced(t *testing.T)
 		"communication_policy":map[string]any{"allowed_message_types":[]string{}},
 	})
 	if response.StatusCode!=http.StatusOK{t.Fatalf("set explicit empty message allowlist: status=%d body=%v",response.StatusCode,payload)}
+}
+
+
+func TestArtifactUploadDownloadIntegrityAndWorkspaceAccess(t *testing.T) {
+	server,db,admin:=newTestServer(t)
+	client:=server.Client()
+	debnet:=enrollOrchestrationWorker(t,server.URL,client,admin,"Debnet")
+	deb3:=enrollOrchestrationWorker(t,server.URL,client,admin,"Deb3")
+	stranger:=enrollOrchestrationWorker(t,server.URL,client,admin,"Unrelated Worker")
+	james:=createOrchestrationAgent(t,server.URL,client,admin,debnet,"James","Security Engineer")
+	specialist:=createOrchestrationAgent(t,server.URL,client,admin,deb3,"Deb3 Specialist","Application Security Specialist")
+
+	response,payload:=orchestrationAdminRequest(t,client,server.URL,admin,"/v1/admin/workspaces",http.MethodPost,map[string]any{
+		"name":"Artifact Transfer Workspace","description":"Cross-Worker artifact portability test.",
+	})
+	if response.StatusCode!=http.StatusCreated{t.Fatalf("create Workspace: status=%d body=%v",response.StatusCode,payload)}
+	workspaceID,_:=payload["id"].(string)
+	for _,agentID:=range []string{james,specialist}{
+		response,payload=orchestrationAdminRequest(t,client,server.URL,admin,"/v1/admin/workspaces/"+workspaceID+"/access",http.MethodPost,map[string]any{
+			"target_type":"agent","target_id":agentID,"access_mode":"read_only",
+		})
+		if response.StatusCode!=http.StatusOK{t.Fatalf("grant Workspace access: status=%d body=%v",response.StatusCode,payload)}
+	}
+	response,payload=orchestrationAdminRequest(t,client,server.URL,admin,"/v1/admin/work-assignments",http.MethodPost,map[string]any{
+		"title":"Publish security report","instructions":"Write a report under AI_out and publish it.",
+		"workspace_id":workspaceID,"agent_id":james,"policy_tier":"routine","max_attempts":1,
+		"idempotency_key":"artifact-transfer-parent-01",
+	})
+	if response.StatusCode!=http.StatusCreated{t.Fatalf("create artifact Assignment: status=%d body=%v",response.StatusCode,payload)}
+	assignmentID,_:=payload["id"].(string)
+
+	response,payload=requestJSON(t,client,server.URL+"/v1/worker/assignments/next",http.MethodPost,map[string]any{},nil,"",debnet.credential)
+	if response.StatusCode!=http.StatusOK{t.Fatalf("claim artifact Assignment: status=%d body=%v",response.StatusCode,payload)}
+	claimed,ok:=payload["assignment"].(map[string]any)
+	if !ok||claimed["id"]!=assignmentID{t.Fatalf("Assignment was not claimed on Debnet: %v",payload)}
+	lease,_:=claimed["lease_token"].(string)
+	computerID:="cmp_0123456789abcdef0123456789abcdef"
+	response,payload=requestJSON(t,client,server.URL+"/v1/worker/computers",http.MethodPost,map[string]any{
+		"id":computerID,"name":"James artifact task","kind":"ephemeral","image":"python:3.12-slim","state":"running",
+		"limits":map[string]any{"cpu_millicores":1000,"memory_bytes":536870912},
+		"network_policy":map[string]any{"mode":"none"},"assignment_id":assignmentID,"agent_id":james,
+	},nil,"",debnet.credential)
+	if response.StatusCode!=http.StatusOK{t.Fatalf("register task Computer: status=%d body=%v",response.StatusCode,payload)}
+	response,payload=requestJSON(t,client,server.URL+"/v1/worker/assignments/"+assignmentID+"/start",http.MethodPost,map[string]any{
+		"lease_token":lease,"computer_id":computerID,"local_run_id":"artifact-transfer-run",
+	},nil,"",debnet.credential)
+	if response.StatusCode!=http.StatusOK{t.Fatalf("start artifact Assignment: status=%d body=%v",response.StatusCode,payload)}
+
+	contentBytes:=[]byte("# Security report\nThe Workspace artifact crossed Workers.\n")
+	sum:=sha256.Sum256(contentBytes)
+	checksum:=hex.EncodeToString(sum[:])
+	upload:=func(relativePath,declaredHash string)(*http.Response,map[string]any){
+		t.Helper()
+		req,err:=http.NewRequest(http.MethodPost,server.URL+"/v1/worker/assignments/"+assignmentID+"/artifacts",bytes.NewReader(contentBytes))
+		if err!=nil{t.Fatal(err)}
+		req.Header.Set("Authorization","Bearer "+debnet.credential)
+		req.Header.Set("Content-Type","text/markdown")
+		req.Header.Set("X-Harness-Assignment-Lease",lease)
+		req.Header.Set("X-Harness-Artifact-Name","security-report.md")
+		req.Header.Set("X-Harness-Artifact-Media-Type","text/markdown")
+		req.Header.Set("X-Harness-Artifact-Path",relativePath)
+		req.Header.Set("X-Harness-Artifact-SHA256",declaredHash)
+		req.Header.Set("X-Harness-Artifact-Size",stringInt(len(contentBytes)))
+		resp,err:=client.Do(req)
+		if err!=nil{t.Fatal(err)}
+		defer resp.Body.Close()
+		var body map[string]any
+		_=json.NewDecoder(resp.Body).Decode(&body)
+		return resp,body
+	}
+	response,payload2:=upload("AI_out/security-report.md",strings.Repeat("0",64))
+	if response.StatusCode!=http.StatusBadRequest||payload2["error"]==nil{t.Fatalf("checksum mismatch must be rejected before persistence: status=%d body=%v",response.StatusCode,payload2)}
+	response,payload2=upload("../outside.txt",checksum)
+	if response.StatusCode!=http.StatusBadRequest{t.Fatalf("artifact path traversal must be rejected: status=%d body=%v",response.StatusCode,payload2)}
+	response,payload2=upload("AI_out/security-report.md",checksum)
+	if response.StatusCode!=http.StatusCreated{t.Fatalf("upload artifact: status=%d body=%v",response.StatusCode,payload2)}
+	artifactID,_:=payload2["id"].(string)
+	if payload2["version"]!=float64(1)||payload2["checksum_sha256"]!=checksum||payload2["workspace_id"]!=workspaceID{
+		t.Fatalf("artifact provenance or version metadata mismatch: %v",payload2)
+	}
+	var stored []byte
+	if err:=db.DB.QueryRow("SELECT content FROM work_artifact_blobs WHERE artifact_id=?",artifactID).Scan(&stored);err!=nil||!bytes.Equal(stored,contentBytes){
+		t.Fatalf("artifact bytes were not durably stored: err=%v content=%q",err,stored)
+	}
+
+	download:=func(workerCredential string)(*http.Response,[]byte){
+		t.Helper()
+		req,err:=http.NewRequest(http.MethodGet,server.URL+"/v1/worker/artifacts/"+artifactID,nil)
+		if err!=nil{t.Fatal(err)}
+		req.Header.Set("Authorization","Bearer "+workerCredential)
+		resp,err:=client.Do(req)
+		if err!=nil{t.Fatal(err)}
+		body,_:=io.ReadAll(resp.Body);_=resp.Body.Close()
+		return resp,body
+	}
+	response,downloaded:=download(deb3.credential)
+	if response.StatusCode!=http.StatusOK||!bytes.Equal(downloaded,contentBytes)||
+		response.Header.Get("X-Harness-Artifact-SHA256")!=checksum||response.Header.Get("X-Harness-Artifact-Version")!="1"{
+		t.Fatalf("authorized Deb3 download failed integrity or metadata checks: status=%d headers=%v body=%q",response.StatusCode,response.Header,downloaded)
+	}
+	response,_=download(stranger.credential)
+	if response.StatusCode!=http.StatusForbidden{t.Fatalf("unrelated Worker must not download the artifact: status=%d",response.StatusCode)}
+
+	response,payload=requestJSON(t,client,server.URL+"/v1/worker/assignments/"+assignmentID+"/complete",http.MethodPost,map[string]any{
+		"lease_token":lease,"result":map[string]any{"summary":"Report uploaded."},
+	},nil,"",debnet.credential)
+	if response.StatusCode!=http.StatusOK||payload["artifacts"]!=float64(1){t.Fatalf("complete Assignment should report uploaded artifact count: status=%d body=%v",response.StatusCode,payload)}
+	response,payload=orchestrationAdminRequest(t,client,server.URL,admin,"/v1/admin/artifacts?assignment_id="+assignmentID,http.MethodGet,map[string]any{})
+	if response.StatusCode!=http.StatusOK{t.Fatalf("list artifact metadata: status=%d body=%v",response.StatusCode,payload)}
+	artifactList,ok:=payload["artifacts"].([]any)
+	if !ok||len(artifactList)!=1{t.Fatalf("artifact metadata missing from admin inventory: %v",payload)}
+	response,payload=orchestrationAdminRequest(t,client,server.URL,admin,"/v1/admin/artifacts/"+artifactID,http.MethodDelete,map[string]any{})
+	if response.StatusCode!=http.StatusOK{t.Fatalf("delete artifact: status=%d body=%v",response.StatusCode,payload)}
+	response,_=download(deb3.credential)
+	if response.StatusCode!=http.StatusNotFound{t.Fatalf("deleted artifact should no longer be downloadable: status=%d",response.StatusCode)}
+}
+
+func stringInt(value int)string {
+	return fmt.Sprintf("%d",value)
 }
