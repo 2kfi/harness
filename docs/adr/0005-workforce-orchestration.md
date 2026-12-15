@@ -1,31 +1,33 @@
 # ADR 0005: Durable workforce orchestration and Worker execution bridge
 
-- Status: Accepted for the Harness 2.0 first vertical slice
+- Status: Accepted; implemented first workforce slice, with integration gates documented
 - Date: 2026-12-15
 - Depends on: ADR 0001 control-plane foundations, PR2 fleet identity, PR3 model registry, PR4 Computer/Secret Service
 
 ## Context
 
-Harness needs durable Agent, Team, Workspace, Assignment, Run, Message, and Approval state across multiple Workers. A Worker may disconnect while an Assignment is leased or executing. The Server must remain authoritative without becoming a shell executor or normal inference proxy.
+Harness needs durable Agent, Team, Workspace, Assignment, Run, Message, Artifact, and Approval state across multiple Workers. A Worker may disconnect while an Assignment is leased or executing. The Server must remain authoritative without becoming a shell executor or normal inference proxy.
 
 ## Decision
 
-1. Persist workforce identities, Workspace resource references, Assignments, Runs, leases, ordered events, messages, approvals, Computer registrations, and resource reservations in the existing SQLite Server store.
+1. Persist workforce identities, Workspace resource references, Assignments, Runs, leases, ordered events, durable Agent messages, approvals, artifact metadata and blobs, Computer registrations, and resource reservations in existing SQLite.
 2. Keep Agent identity separate from execution identity. Agent name and role are distinct; a Worker is attached to a Node; Computers are managed environments on a Node.
 3. Treat an Assignment as durable intent and a Run as one bounded execution attempt.
-4. Use Worker-initiated authenticated polling/claim, short bounded leases, hashed lease tokens, renewal, and idempotent event keys.
+4. Use Worker-initiated authenticated polling/claim, short bounded leases, hashed lease tokens, renewal, and idempotent event keys. Lease-protected state changes use compare-and-set checks and transactions.
 5. Pin model profile provenance when a Worker claims an Assignment; do not switch a model mid-Run.
-6. Execute task work only inside PR4-managed disposable Computers, with Workspace resources explicitly materialized for the task.
-7. Store agent-to-agent messages on the Server and deliver them through authenticated Worker inboxes. Enforce shared Team/Workspace/Assignment communication scope.
-8. Keep approval records and human decisions on the Server, while preserving Worker-local enforcement as the final permission boundary.
-9. Prefer explicit unsupported errors to pretending that unsupported resource types, transports, or artifact paths work.
+6. Execute task work only through the existing AgentRuntime and PR4-managed disposable Computers. The Go Server does not run shell commands or proxy ordinary model-token traffic.
+7. Store Agent messages on the Server before delivery. Enforce Team communication policy and explicit Workspace/Assignment scope independently of prompts. Keep an encrypted/non-secret Worker identity separate from the outbox, and persist offline outbound messages locally with idempotency keys.
+8. Keep approval records and human decisions on the Server, while enforcing autonomy tiers and operation-level authorization in the Worker immediately before tool execution.
+9. Resolve workload Secret References through PR4 Secret Service, bind grants to Worker/Assignment/lease/purpose, and inject values only into disposable Computers. Use fixed non-shell workload operations for secret-bearing tasks.
+10. Store cross-Worker artifact bytes in SQLite in this slice, verify integrity on upload/download, track provenance/version, and apply bounded retention. Keep Worker-local folders Worker-local.
+11. Prefer explicit unsupported errors to pretending that unsupported resource types, transports, or artifact paths work.
 
 ## Consequences
 
-- The Server retains durable history across Worker disconnects and can recover expired leases.
-- Workers can operate from their last valid local state while disconnected, but this first orchestration slice requires an online claim to begin new work.
-- SQLite remains the single-Server persistence boundary; multi-Server consensus and distributed databases are out of scope.
-- The first scheduler is capability/resource-aware and explainable, but is not globally optimal.
-- Some lifecycle states are reserved in schema before all public transition endpoints exist.
-- Workspace materialization currently supports HTTPS Git, Worker-local folders, bounded HTTPS downloads, and built-in Environment Profile references; artifact/object-store transfer is not yet complete.
-- Approval decisions are durable, but full protected-operation enforcement and real multi-Worker validation remain integration work.
+- Server state survives Worker disconnects. Expired leases can be recovered and reservations released before a new claim.
+- Worker outboxes survive process restarts; message delivery is at-least-once and uses stable idempotency keys. Inbound items are acknowledged after the associated Assignment has completed.
+- Temporary Agents have explicit live parent Assignments and are archived on terminal parent paths; permanent Agent identity and Computer data are excluded from this cleanup.
+- SQLite remains a single-Server persistence boundary; multi-Server consensus and object storage are not introduced.
+- Scheduling is explainable and capacity aware, but not a global optimizer and does not implement sophisticated soft-preference scoring.
+- Local-folder resources remain Worker-local; portable cross-Worker file transfer uses the artifact API.
+- Real Debnet/Deb3 hardware acceptance remains a separate integration gate; CI proves API/service behavior using fake external dependencies, not attached physical nodes.

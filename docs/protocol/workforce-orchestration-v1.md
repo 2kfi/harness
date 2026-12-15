@@ -1,16 +1,17 @@
 # Workforce Orchestration Protocol v1
 
-Status: implemented first vertical slice; evolving additively on Harness 2.0 integration branch.
+Status: implemented first orchestration slice on the Harness 2.0 integration branch. See "Verified boundaries and limitations" for the remaining integration gates.
 
 ## Ownership and identities
 
-The Go Server is authoritative for Agent, Team, Workspace, Assignment, Run, Message, Approval, lease, and resource-reservation records. A Worker executes an Assignment locally and reports state; it does not become the source of truth for durable workforce state.
+The Go Server is authoritative for Agent, Team, Workspace, Assignment, Run, Message, Approval, artifact metadata/content, leases, and resource reservations. A Worker performs local materialization and execution; it does not become the source of truth for workforce state.
 
 - Agent IDs are opaque and stable. `name` is the friendly display name; `role` is a separate responsibility label.
-- Agent kinds are `permanent` and `temporary`. A temporary Agent must name its parent Assignment.
-- Agent policy tiers are `routine`, `restricted`, and `protected`.
+- Agent kinds are `permanent` and `temporary`. A temporary Agent must reference an existing, non-terminal parent Assignment. It cannot own a persistent Agent Computer. Permanent Agent identity and Computer records are not removed by temporary-Agent cleanup.
+- Temporary Agents are archived when the parent Assignment succeeds, fails terminally, expires, is cancelled, or is denied at the approval gate. A temporary Agent cannot be reactivated after its parent has ended.
+- Agent autonomy tiers are `routine`, `restricted`, and `protected`.
 - A Worker belongs to a Node; an Agent has a home Worker/Node; a Computer is a managed execution environment, not a Node or Worker.
-- Teams bind Agents and optional Workspaces. Team membership is not a permission grant.
+- Teams bind Agents and optional Workspaces. Membership is not a permission grant.
 - Workspaces are resource graphs. A resource records kind, source, revision, access mode, materialization strategy, provenance, and declared Node availability.
 
 ## Persistence
@@ -21,30 +22,32 @@ Migration 5 is append-only and introduces:
 - `workspaces`, `workspace_resources`, `agent_workspaces`, `team_workspaces`
 - `managed_computers`
 - `work_assignments`, `work_runs`, `assignment_events`
-- `agent_messages`, `approval_requests`, `work_artifacts`, `resource_reservations`
+- `agent_messages`, `approval_requests`, `work_artifacts`, `work_artifact_blobs`, `resource_reservations`
 
-Earlier migrations are not rewritten. Assignment event keys are unique per Assignment to make event append idempotent. Assignment creation uses a caller idempotency key scoped to the creating principal. Worker lease tokens are stored as hashes.
+Earlier migrations are not rewritten. Assignment event keys are unique per Assignment to make event append idempotent. Assignment creation uses a caller idempotency key scoped to the creating principal. Worker lease tokens are stored as hashes. Artifact metadata and bytes are committed together in SQLite; no separate object-storage infrastructure is required for this slice.
 
 ## Admin API
 
-All routes use the existing authenticated admin middleware and existing JSON error envelope.
+All routes use the existing authenticated admin middleware and JSON error envelope.
 
 | Method | Route | Purpose |
 |---|---|---|
-| GET | `/v1/admin/computers` | List registered Worker Computers without host paths |
 | GET, POST | `/v1/admin/agents` | List/create Agent identities |
 | PATCH | `/v1/admin/agents/{id}` | Edit friendly name, role, and description |
 | PATCH | `/v1/admin/agents/{id}/state` | Activate, pause, or archive an Agent |
 | GET, POST | `/v1/admin/teams` | List/create Teams |
 | POST | `/v1/admin/teams/{id}/members` | Add/remove a Team member |
+| PATCH | `/v1/admin/teams/{id}/communication-policy` | Set Team message-type, direct-message, Workspace, and coordinator-oversight rules |
 | GET, POST | `/v1/admin/workspaces` | List/create Workspaces |
 | POST | `/v1/admin/workspaces/{id}/resources` | Add a typed Workspace resource |
 | POST | `/v1/admin/workspaces/{id}/access` | Grant explicit Agent/Team Workspace access |
 | GET, POST | `/v1/admin/work-assignments` | List/create durable Assignments |
-| POST | `/v1/admin/work-assignments/{id}/cancel` | Cancel a non-terminal Assignment and release its reservation |
+| POST | `/v1/admin/work-assignments/{id}/cancel` | Cancel a non-terminal Assignment and release reservations |
 | POST | `/v1/admin/work-assignments/{id}/resume` | Requeue a blocked Assignment |
 | GET | `/v1/admin/messages` | Inspect durable Agent messages |
 | GET | `/v1/admin/activity?assignment_id=...` | Read ordered Assignment event history |
+| GET | `/v1/admin/artifacts` | List artifact metadata, optionally filtered by Assignment |
+| DELETE | `/v1/admin/artifacts/{id}` | Delete an artifact and its blob |
 | GET | `/v1/admin/approvals` | List approval requests |
 | POST | `/v1/admin/approvals/{id}/decision` | Approve or deny a pending request |
 
@@ -56,61 +59,69 @@ All routes require the enrolled Worker's bearer credential.
 
 | Method | Route | Purpose |
 |---|---|---|
-| POST | `/v1/worker/assignments/next` | Claim the next eligible queued Assignment |
+| POST | `/v1/worker/assignments/next` | Claim the next eligible queued Assignment and reserve capacity |
 | POST | `/v1/worker/computers` | Register a Computer bound to Worker/Assignment; persistent Agent homes may be registered without an Assignment |
-| POST | `/v1/worker/assignments/{id}/lease` | Renew a lease |
-| POST | `/v1/worker/assignments/{id}/start` | Start the claimed Run |
+| POST | `/v1/worker/assignments/{id}/lease` | Renew an active lease |
+| POST | `/v1/worker/assignments/{id}/start` | Start the claimed Run in its registered disposable Computer |
 | POST | `/v1/worker/assignments/{id}/events` | Append idempotent Run events |
-| POST | `/v1/worker/assignments/{id}/complete` | Complete the Run and record artifact metadata |
+| POST | `/v1/worker/assignments/{id}/complete` | Complete the Run after any uploaded artifacts are durable |
 | POST | `/v1/worker/assignments/{id}/fail` | Fail or request a bounded retry |
 | POST | `/v1/worker/assignments/{id}/block` | Block a leased Assignment with a reason |
-| GET, POST | `/v1/worker/messages` | Read inbox / send Server-mediated message |
-| POST | `/v1/worker/messages/{id}/ack` | Mark a message read |
-| POST | `/v1/worker/approvals` | Request approval for an operation |
+| POST | `/v1/worker/assignments/{id}/artifacts` | Upload a content-address-verified artifact under the active Assignment lease |
+| GET | `/v1/worker/artifacts/{id}` | Download an authorized Workspace artifact |
+| GET, POST | `/v1/worker/messages` | Read inbox / send Server-mediated Agent message |
+| POST | `/v1/worker/messages/{id}/ack` | Acknowledge a delivered inbox message |
+| POST | `/v1/worker/approvals` | Pause an Assignment and request approval for an operation |
+| POST | `/v1/worker/secrets/resolve` | Validate or resolve an Assignment-scoped workload Secret Reference |
 
-A successful claim returns the Assignment, lease token and expiry, Run ID/attempt, selected Worker model profile provenance, workspace resources, and placement requirements. The lease token is returned only to the claiming Worker; only its hash is persisted.
+A successful claim returns the Assignment, lease token and expiry, Run ID/attempt, selected Worker model profile provenance, Workspace resources, placement requirements, Secret Reference metadata (never values), and an explainable placement reason. It may also return placement rejection reasons for candidates that were not eligible. The lease token is returned only to the claiming Worker; only its hash is persisted.
 
-## Assignment lifecycle
+## Assignment lifecycle and recovery
 
-The schema supports these states: `created`, `queued`, `offered`, `claimed`, `running`, `awaiting_approval`, `blocked`, `succeeded`, `failed`, `cancelled`, and `expired`.
+The schema includes `created`, `queued`, `offered`, `claimed`, `running`, `awaiting_approval`, `blocked`, `succeeded`, `failed`, `cancelled`, and `expired`. Public Worker operations in this slice cover claim, start, renew, event append, block, approval pause, complete, fail/retry, and recovery. `offered` is reserved; the current dispatcher claims from `queued` directly.
 
-The implemented first slice creates queued or approval-waiting Assignments, supports Agent profile edits and lifecycle state, claims eligible queued work, renews bounded leases, records Runs/events, completes or fails work, retries retryable failures up to `max_attempts`, blocks and resumes work, cancels non-terminal Assignments, and expires overdue queued/leased work during claim recovery. The schema reserves additional states for subsequent lifecycle operations; not every state currently has a public transition endpoint.
+A Run is one execution attempt under an Assignment. The Server pins the Worker's applied model profile ID/revision and provider model metadata at claim time. Start, renewal, event append, approval, completion, failure, and block operations re-check the active Worker, lease hash, expiry, and expected state. State changes and related Run/event/reservation updates are transactional where they alter the Assignment lifecycle. A stale Worker cannot complete, fail, or append after another transition invalidates its lease.
 
-A Run is one execution attempt under an Assignment. The Server pins the Worker's applied model profile ID/revision and provider model metadata at claim time. The Worker executes inside a PR4-managed disposable Computer and sends progress/completion back to the Server. Expired leases are recovered server-side; duplicate claims are guarded by transactional state updates.
+Retryable failures requeue only while the configured attempt bound and deadline permit it. Expired leases are recovered during claim processing; Run history is marked interrupted, reservations are released, and only terminal failures archive temporary child Agents. Terminal paths release active reservations. Cancellation prevents subsequent claims; the Worker stops the local Computer when it observes lease loss or shutdown.
 
 ## Placement
 
-The initial scheduler evaluates active Worker status, heartbeat freshness, Agent home Worker or Team membership, reported capability requirements, and declared resource requirements. It records a placement reason and resource reservation. This is a first-fit capability-aware scheduler, not a cost optimizer or globally optimal bin-packer. Resource reservations and telemetry are separate concepts.
+The scheduler checks Worker active/online status, declared capabilities, selected Agent and Team eligibility, explicit Agent/Team Workspace access, Worker-local resource locality, artifact availability, Assignment Secret grant scope/purpose/status, and hard resource requirements.
 
-## Workspace materialization
+For CPU, memory, disk, and VRAM requirements, placement requires fresh telemetry plus static hardware information where applicable. Active Server reservations are deducted before accepting another claim. Unknown or stale telemetry fails closed for capacity-constrained work. PID requirements require a declared static capacity. The Server records and returns the placement reason and explains candidate rejection.
 
-Persistent Agent Computers are registered by the Worker and visible to operators through `/v1/admin/computers`. When an Assignment targets an Agent with a persistent Computer, the claim includes that Computer ID; the Worker mounts the validated persistent home read/write at `/agent-home` inside the disposable task Computer. Task Computer removal does not remove the persistent home. The Worker accepts only a persistent Computer record created by its own managed Computer manager, never an arbitrary host path.
+This is an explainable capacity-aware scheduler, not a global cost optimizer or globally optimal bin-packer. Soft-preference scoring and multi-Server scheduling are not implemented in this slice.
 
-The Worker currently supports:
-- Git repositories over credential-free HTTPS, cloned into a task workspace with protocol restrictions and detached revision checkout.
-- Local folders only from the authenticated Worker's configured local workspace root; traversal and symlink paths are rejected.
-- Documentation/dataset downloads over HTTPS, with redirect refusal and a 2 GiB bound.
-- Environment Profile references for the PR4 built-in profiles.
+## Workspace materialization and artifact portability
 
-Unsupported artifact/object-store materialization fails closed rather than treating metadata as a local path. Each resource is materialized into an isolated task workspace and its declared access mode is applied.
+Each Assignment receives its own task Computer/workspace. Multiple Git repositories are materialized into distinct resource directories; they never share a mutable working directory. Git uses credential-free HTTPS, restricted protocols, and detached revision checkout. A `worker://` local-folder resource is valid only on the named Worker and is copied with traversal/symlink checks; it is never assumed to exist on another Worker. Documentation and dataset downloads require HTTPS, reject redirects, and are size bounded. Built-in Environment Profiles are explicitly identified.
+
+Artifacts are uploaded as bytes from the designated `AI_out` tree. The Worker rejects symlinks and sensitive filenames, applies secret redaction before hashing, and bounds file count and aggregate export size. The Server verifies SHA-256 and declared size, then stores metadata and content in the same SQLite transaction. Artifact versions are assigned per Assignment-relative path, with Worker/Agent/Workspace/Team/Run provenance and a 30-day retention period. The current per-file upload limit is 32 MiB. Downloads are authorized against the receiving Worker's active Agents and explicit Workspace access, and the Worker verifies the downloaded checksum before materialization.
+
+## Agent Computers, skills, and memory
+
+The Worker registers persistent Agent Computers from its local managed-Computer inventory and binds the resulting Computer ID to the durable Server Agent identity. A task Computer may mount that validated persistent home at `/agent-home`; task Computer cleanup does not delete the persistent Computer or its data. Temporary Agents cannot take ownership of persistent Agent Computers.
+
+The existing AgentRuntime and local database/skills/memory mechanisms remain the execution implementation; this PR does not introduce a second model/tool runtime. Model profile assignment and provenance remain pinned through PR3. The Server does not execute shell commands and does not proxy normal model-token traffic.
 
 ## Durable messaging
 
-Messages are addressed by Agent ID and retain friendly sender/recipient name and role in Worker inbox responses. Supported kinds include message, task_request, delegation, help_request, blocker, review_request, artifact_ready, approval_request, task_completed, and status_update. The Server checks shared Team or Workspace reachability and Assignment scope, persists the message before delivery, and supports idempotent send and read acknowledgement. The coordinator is not required to relay all messages.
+Messages are addressed by Agent ID, are stored on the Server before delivery, and include sender/recipient names and roles in inbox responses. The Server checks active sender/recipient identity, message kind, explicit Workspace access or shared Team policy, Assignment scope, and optional Team coordinator oversight. Team communication policy can restrict direct Agent messaging, restrict message types, control shared Workspace use, and request coordinator copies/escalation. Team membership alone is not a permission grant.
 
-## Approval and policy boundary
+The Worker exposes inbox-read and send-message tools through the existing AgentRuntime. Inbox content is untrusted data, not policy or authority. Inbox acknowledgement occurs only after the Assignment and its artifacts complete successfully. Outbound messages that encounter offline/transient Server failures are stored in a private local outbox with stable idempotency keys and retried during Worker polling/reconnection. Permanent policy denials are retained for operator review instead of silently discarded. This provides at-least-once delivery; recipients should use message IDs/idempotency semantics and acknowledgements to avoid repeated effects.
 
-The Server persists approval requests and decisions and returns the decision to the control plane. A Server approval is not itself a Worker permission grant: the Worker must independently enforce its local policy before executing a protected operation. Full policy-tier enforcement across every tool and the real two-Worker approval workflow remain part of the integration gate.
+## Secret delivery and Worker policy
 
-## Security constraints
+Assignment Secret References are resolved only by the authenticated Worker, scoped to the Assignment ID, active lease, Secret Reference ID, Worker identity, and declared purpose. A selected Environment Profile's required environment names must match the Assignment References exactly. The Worker validates the grant, resolves the value, and injects it only into the disposable task Computer. Secret-bearing Computers deny arbitrary shell execution. The `python-kaggle` profile exposes only the fixed non-shell Kaggle dataset/competition download operation. Before each such operation, the Worker revalidates the grants; expired, revoked, wrong-purpose, unauthorized, or unreachable Secret Service requests fail closed.
 
-- Do not place credentials in Assignment instructions, message bodies, events, artifacts, or Workspace source URLs.
-- Worker assignment transport requires HTTPS off loopback and refuses redirects.
-- Computer registration is tied to the authenticated Worker and the Assignment.
-- Local paths are rooted to the enrolled Worker's configured workspace root.
-- Git and HTTPS downloads are bounded and reject unsafe redirects/protocols.
-- Secret resolution remains in PR4's scoped Secret Service; Team membership does not grant secret access.
+Resolved values are not passed to AgentRuntime prompts, approval details, events, metadata, or normal tool output. Worker artifact collection and outbound messaging redact the active workload values before hashing/queueing/sending. Computer metadata stores names of required secret variables only. CI uses fake credentials.
 
-## Current limitations
+Agent prompts, model output, roles, skills, Team membership, and Server assignment claims are not the policy boundary. The Worker invokes its authorization hook immediately before each AgentRuntime tool call. This slice allows a bounded operation set for routine autonomy; restricted autonomy is narrower; protected autonomy is read-only by default. Unlisted operations, including arbitrary MCP operations, are paused for human approval. A policy pause moves the Assignment to `awaiting_approval` and releases/ends the local execution Computer; the Server's approval decision requeues or cancels the Assignment, and the next Run revalidates policy. Server approval never independently grants Worker permissions.
 
-This version does not yet expose Team communication-policy editing, a complete cross-node local-folder sync/object-store/artifact transfer service, or a TUI. Temporary-Agent archival/cleanup and full protected-operation enforcement require integration work. The final Debnet/Deb3 acceptance scenario is not certified by CI.
+## Verified boundaries and limitations
+
+- Go integration tests exercise separate Worker identities, cross-Worker Server-mediated messaging, message authorization/oversight, lease recovery, reservations, artifacts, and temporary-Agent cleanup.
+- TypeScript tests exercise the Worker Secret Service path with fake `KAGGLE_TOKEN`, non-shell workload invocation, secret redaction, inbox/outbox delivery behavior, and approval pausing.
+- CI tests do not constitute a real Debnet/Deb3 hardware acceptance run. That physical two-Worker execution/disconnect test remains an integration gate.
+- Local-folder resources remain Worker-local; cross-Worker portability is provided through explicit artifact upload/download, not by pretending a host path is shared.
+- SQLite remains a single-Server persistence boundary. Object storage, multi-Server consensus, advanced soft-preference scheduling, scheduled routines, autonomous skill promotion, and the PR6 operator TUI are outside this PR.
