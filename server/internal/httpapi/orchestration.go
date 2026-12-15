@@ -536,7 +536,7 @@ func (s *Server) createWorkAssignment(w http.ResponseWriter,r *http.Request) {
 }
 
 func insertAssignmentEvent(db interface { ExecContext(context.Context,string,...any) (sql.Result,error) },ctx context.Context,assignmentID,runID,eventKey,eventType,actorType,actorID string,payload any) error {
-	_,err:=db.ExecContext(ctx,"INSERT OR IGNORE INTO assignment_events(assignment_id,run_id,event_key,event_type,actor_type,actor_id,payload_json,created_at) VALUES(?,?,?,?,?,?,?,?)",
+	_,err:=db.ExecContext(ctx,"INSERT INTO assignment_events(assignment_id,run_id,event_key,event_type,actor_type,actor_id,payload_json,created_at) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(assignment_id,event_key) DO NOTHING",
 		assignmentID,runID,eventKey,eventType,actorType,actorID,jsonBytes(payload),time.Now().UTC().Format(time.RFC3339Nano))
 	return err
 }
@@ -569,7 +569,7 @@ func insertRunAndClaim(ctx context.Context,tx *sql.Tx,assignmentID,workerID,agen
 	if err!=nil{return nil,err}
 	offeredCount,_:=offered.RowsAffected()
 	if offeredCount!=1{return nil,sql.ErrNoRows}
-	if err=insertAssignmentEvent(tx,ctx,assignmentID,runID,"offer:"+runID,"assignment.offered","scheduler","server",
+	if err=insertAssignmentEvent(tx,ctx,assignmentID,runID,"offer:"+runID,"assignment.offered","system","server",
 		map[string]any{"worker_id":workerID,"placement_reason":placementReason});err!=nil{return nil,err}
 	result,err:=tx.ExecContext(ctx,`UPDATE work_assignments SET state='claimed',computer_id=?,attempt=attempt+1,lease_token_hash=?,lease_expires_at=?,updated_at=?
 		WHERE id=? AND state='offered' AND assigned_worker_id=?`,
