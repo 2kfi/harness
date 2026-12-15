@@ -767,8 +767,11 @@ func (s *Server) renewAssignmentLease(w http.ResponseWriter,r *http.Request){
 	workerID:=workerIDFromContext(r);assignmentID:=r.PathValue("id")
 	if _,err:=s.validateAssignmentLease(r.Context(),workerID,assignmentID,input.LeaseToken);err!=nil{writeError(w,409,"lease_invalid","Assignment lease is invalid or expired.",false);return}
 	expires:=time.Now().UTC().Add(time.Duration(input.ExtendSeconds)*time.Second).Format(time.RFC3339Nano)
-	_,err:=s.db.DB.ExecContext(r.Context(),"UPDATE work_assignments SET lease_expires_at=?,updated_at=? WHERE id=? AND assigned_worker_id=?",expires,time.Now().UTC().Format(time.RFC3339Nano),assignmentID,workerID)
+	now:=time.Now().UTC().Format(time.RFC3339Nano)
+	result,err:=s.db.DB.ExecContext(r.Context(),"UPDATE work_assignments SET lease_expires_at=?,updated_at=? WHERE id=? AND assigned_worker_id=? AND lease_token_hash=? AND lease_expires_at>? AND state IN ('claimed','running')",expires,now,assignmentID,workerID,hashSecret(input.LeaseToken),now)
 	if err!=nil{writeError(w,500,"internal_error","Could not renew Assignment lease.",true);return}
+	changed,_:=result.RowsAffected()
+	if changed!=1{writeError(w,409,"lease_invalid","Assignment lease is no longer active.",false);return}
 	writeJSON(w,200,map[string]any{"assignment_id":assignmentID,"lease_expires_at":expires})
 }
 
@@ -813,7 +816,10 @@ func (s *Server) completeAssignment(w http.ResponseWriter,r *http.Request){
 	runID,err:=s.validateAssignmentLease(r.Context(),workerID,assignmentID,input.LeaseToken);if err!=nil{writeError(w,409,"lease_invalid","Assignment lease is invalid or expired.",false);return}
 	for _,artifact:=range input.Artifacts{clean:=path.Clean(artifact.RelativePath);if requireText(artifact.Name,200,"artifact.name")!=nil||artifact.MediaType==""||len(artifact.MediaType)>128||artifact.RelativePath==""||path.IsAbs(artifact.RelativePath)||clean=="."||clean==".."||strings.HasPrefix(clean,"../")||clean!=artifact.RelativePath||artifact.Size<0||artifact.Size>1<<40||len(artifact.Checksum)>128{writeError(w,400,"invalid_artifact","Artifact metadata must use a safe workspace-relative path and bounded metadata.",false);return}}
 	now:=time.Now().UTC().Format(time.RFC3339Nano);tx,err:=s.db.DB.BeginTx(r.Context(),nil);if err!=nil{writeError(w,500,"internal_error","Could not begin completion transaction.",true);return};defer tx.Rollback()
-	if _,err=tx.ExecContext(r.Context(),"UPDATE work_assignments SET state='succeeded',lease_token_hash='',lease_expires_at='',result_json=?,updated_at=? WHERE id=? AND assigned_worker_id=?",jsonBytes(input.Result),now,assignmentID,workerID);err!=nil{writeError(w,500,"internal_error","Could not complete Assignment.",true);return}
+	result,updateErr:=tx.ExecContext(r.Context(),"UPDATE work_assignments SET state='succeeded',lease_token_hash='',lease_expires_at='',result_json=?,updated_at=? WHERE id=? AND assigned_worker_id=? AND state IN ('claimed','running') AND lease_token_hash=? AND lease_expires_at>?",jsonBytes(input.Result),now,assignmentID,workerID,hashSecret(input.LeaseToken),now)
+	if updateErr!=nil{writeError(w,500,"internal_error","Could not complete Assignment.",true);return}
+	changed,_:=result.RowsAffected()
+	if changed!=1{writeError(w,409,"lease_invalid","Assignment has already transitioned or its lease is no longer active.",false);return}
 	if _,err=tx.ExecContext(r.Context(),"UPDATE work_runs SET state='completed',result_json=?,finished_at=?,updated_at=? WHERE id=?",jsonBytes(input.Result),now,now,runID);err!=nil{writeError(w,500,"internal_error","Could not complete run history.",true);return}
 	for _,artifact:=range input.Artifacts{id,_:=randomID("art");_,err=tx.ExecContext(r.Context(),`INSERT INTO work_artifacts(id,assignment_id,run_id,worker_id,name,media_type,relative_path,checksum_sha256,size_bytes,provenance_json,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
 		id,assignmentID,runID,workerID,artifact.Name,artifact.MediaType,artifact.RelativePath,artifact.Checksum,artifact.Size,jsonBytes(map[string]any{"worker_id":workerID,"run_id":runID}),now);if err!=nil{writeError(w,500,"internal_error","Could not record artifact metadata.",true);return}}
@@ -887,8 +893,8 @@ func (s *Server) blockAssignment(w http.ResponseWriter,r *http.Request) {
 	if err!=nil { writeError(w,409,"lease_invalid","Assignment lease is invalid or expired.",false);return }
 	now:=time.Now().UTC().Format(time.RFC3339Nano)
 	tx,err:=s.db.DB.BeginTx(r.Context(),nil);if err!=nil { writeError(w,500,"internal_error","Could not begin Assignment block.",true);return };defer tx.Rollback()
-	result,err:=tx.ExecContext(r.Context(),"UPDATE work_assignments SET state='blocked',lease_token_hash='',lease_expires_at='',updated_at=? WHERE id=? AND assigned_worker_id=? AND state IN ('claimed','running')",now,assignmentID,workerID)
-	if err!=nil { writeError(w,500,"internal_error","Could not block Assignment.",true);return };changed,_:=result.RowsAffected();if changed!=1 { writeError(w,409,"assignment_not_active","Only an active leased Assignment can be blocked.",false);return }
+	result,err:=tx.ExecContext(r.Context(),"UPDATE work_assignments SET state='blocked',lease_token_hash='',lease_expires_at='',updated_at=? WHERE id=? AND assigned_worker_id=? AND state IN ('claimed','running') AND lease_token_hash=? AND lease_expires_at>?",now,assignmentID,workerID,hashSecret(input.LeaseToken),now)
+	if err!=nil { writeError(w,500,"internal_error","Could not block Assignment.",true);return };changed,_:=result.RowsAffected();if changed!=1 { writeError(w,409,"lease_invalid","Assignment lease is no longer active or was already transitioned.",false);return }
 	if _,err=tx.ExecContext(r.Context(),"UPDATE work_runs SET state='interrupted',error_json=?,finished_at=?,updated_at=? WHERE id=? AND state IN ('claimed','running')",jsonBytes(map[string]any{"code":"BLOCKED","reason":input.Reason}),now,now,runID);err!=nil { writeError(w,500,"internal_error","Could not interrupt blocked Run.",true);return }
 	if _,err=tx.ExecContext(r.Context(),"UPDATE resource_reservations SET status='released',released_at=? WHERE assignment_id=? AND status='active'",now,assignmentID);err!=nil { writeError(w,500,"internal_error","Could not release blocked Assignment reservation.",true);return }
 	if err=insertAssignmentEvent(tx,r.Context(),assignmentID,runID,"block:"+runID,"assignment.blocked","worker",workerID,map[string]any{"reason":input.Reason});err!=nil { writeError(w,500,"internal_error","Could not record blocked Assignment.",true);return }
