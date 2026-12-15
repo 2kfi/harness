@@ -651,3 +651,72 @@ func TestArtifactUploadDownloadIntegrityAndWorkspaceAccess(t *testing.T) {
 func stringInt(value int)string {
 	return fmt.Sprintf("%d",value)
 }
+
+
+func TestTeamCommunicationPolicyAndCoordinatorOversight(t *testing.T) {
+	server,_,admin:=newTestServer(t)
+	client:=server.Client()
+	debnet:=enrollOrchestrationWorker(t,server.URL,client,admin,"Debnet")
+	deb3:=enrollOrchestrationWorker(t,server.URL,client,admin,"Deb3")
+	james:=createOrchestrationAgent(t,server.URL,client,admin,debnet,"James","Security Engineer")
+	specialist:=createOrchestrationAgent(t,server.URL,client,admin,deb3,"Specialist","Application Security Specialist")
+	coordinator:=createOrchestrationAgent(t,server.URL,client,admin,deb3,"Coordinator","Security Coordinator")
+
+	policy:=map[string]any{
+		"allow_agent_to_agent":true,
+		"allow_shared_workspace":false,
+		"allowed_message_types":[]string{"help_request","blocker"},
+		"coordinator_oversight":false,
+		"escalate_kinds":[]string{"help_request"},
+	}
+	response,payload:=orchestrationAdminRequest(t,client,server.URL,admin,"/v1/admin/teams",http.MethodPost,map[string]any{
+		"name":"Scoped Security Team","purpose":"Controlled cross-Worker security reviews",
+		"coordinator_agent_id":coordinator,"agent_ids":[]string{james,specialist,coordinator},
+		"communication_policy":policy,
+	})
+	if response.StatusCode!=http.StatusCreated{t.Fatalf("create policy Team: status=%d body=%v",response.StatusCode,payload)}
+	teamID,_:=payload["id"].(string)
+
+	send:=func(kind,key string)(*http.Response,map[string]any){
+		t.Helper()
+		return requestJSON(t,client,server.URL+"/v1/worker/messages",http.MethodPost,map[string]any{
+			"from_agent_id":james,"to_agent_id":specialist,"kind":kind,"body":"Review the requested boundary.",
+			"idempotency_key":key,
+		},nil,"",debnet.credential)
+	}
+	response,payload=send("message","policy-disallowed-message")
+	if response.StatusCode!=http.StatusBadRequest{t.Fatalf("message kind outside Team allowlist should be rejected: status=%d body=%v",response.StatusCode,payload)}
+	response,payload=send("help_request","policy-help-request-01")
+	if response.StatusCode!=http.StatusCreated{t.Fatalf("allowed help request should be delivered: status=%d body=%v",response.StatusCode,payload)}
+	if payload["coordinator_oversight_copies"]!=float64(1){t.Fatalf("escalated help request should create coordinator oversight: %v",payload)}
+
+	response,payload=requestJSON(t,client,server.URL+"/v1/worker/messages",http.MethodGet,map[string]any{},nil,"",deb3.credential)
+	if response.StatusCode!=http.StatusOK{t.Fatalf("read specialist and coordinator inboxes: status=%d body=%v",response.StatusCode,payload)}
+	messages,ok:=payload["messages"].([]any)
+	if !ok||len(messages)!=2{t.Fatalf("expected original message plus durable coordinator copy: %v",payload)}
+	seenSpecialist,seenCoordinator:=false,false
+	for _,raw:=range messages{
+		message:=raw.(map[string]any)
+		switch message["to_agent_id"]{
+		case specialist:seenSpecialist=true
+		case coordinator:
+			seenCoordinator=true
+			if !strings.Contains(message["body"].(string),"Coordinator oversight copy"){t.Fatalf("coordinator inbox copy is missing its audit context: %v",message)}
+		}
+	}
+	if !seenSpecialist||!seenCoordinator{t.Fatalf("oversight recipients were not both delivered: %v",messages)}
+
+	disabled:=map[string]any{"communication_policy":map[string]any{
+		"allow_agent_to_agent":false,
+		"allow_shared_workspace":false,
+		"allowed_message_types":[]string{"help_request"},
+	}}
+	response,payload=orchestrationAdminRequest(t,client,server.URL,admin,"/v1/admin/teams/"+teamID+"/communication-policy",http.MethodPatch,disabled)
+	if response.StatusCode!=http.StatusOK{t.Fatalf("update Team communication policy: status=%d body=%v",response.StatusCode,payload)}
+	response,payload=send("help_request","policy-direct-disabled")
+	if response.StatusCode!=http.StatusForbidden{t.Fatalf("Team policy must deny direct Agent messages independently of prompts: status=%d body=%v",response.StatusCode,payload)}
+
+	invalid:=map[string]any{"communication_policy":map[string]any{"allowed_message_types":[]string{"shell_exec"}}}
+	response,payload=orchestrationAdminRequest(t,client,server.URL,admin,"/v1/admin/teams/"+teamID+"/communication-policy",http.MethodPatch,invalid)
+	if response.StatusCode!=http.StatusBadRequest{t.Fatalf("invalid message policy must be rejected: status=%d body=%v",response.StatusCode,payload)}
+}
