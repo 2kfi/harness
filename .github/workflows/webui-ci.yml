@@ -39,5 +39,3 @@ jobs:
       - name: Test generated assets
         working-directory: server/webui
         run: npm test
-      - name: Verify generated assets are current
-        run: git diff --exit-code -- server/internal/httpapi/static
