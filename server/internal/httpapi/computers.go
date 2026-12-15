@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"fmt"
 	"net/http"
 	"time"
 )
@@ -46,4 +47,19 @@ func (s *Server) reportWorkerComputer(w http.ResponseWriter,r *http.Request) {
 	if err!=nil{writeError(w,409,"computer_registration_conflict","Computer could not be registered for this Worker.",false);return}
 	s.recordAudit("worker",workerID,"computer."+input.State,input.ID,map[string]any{"assignment_id":input.AssignmentID,"agent_id":input.AgentID,"kind":input.Kind})
 	writeJSON(w,200,map[string]any{"id":input.ID,"worker_id":workerID,"node_id":nodeID,"state":input.State,"updated_at":now})
+}
+
+func (s *Server) listAdminComputers(w http.ResponseWriter,r *http.Request) {
+	limit:=100
+	if raw:=r.URL.Query().Get("limit");raw!="" { var n int; if _,err:=fmt.Sscanf(raw,"%d",&n);err!=nil||n<1||n>500 { writeError(w,400,"invalid_limit","limit must be between 1 and 500.",false);return };limit=n }
+	rows,err:=s.db.DB.QueryContext(r.Context(),`SELECT id,worker_id,node_id,agent_id,assignment_id,name,kind,runtime,image,state,limits_json,network_policy_json,created_at,updated_at FROM managed_computers ORDER BY updated_at DESC,id LIMIT ?`,limit)
+	if err!=nil { writeError(w,500,"internal_error","Could not list managed Computers.",true);return };defer rows.Close()
+	items:=[]map[string]any{}
+	for rows.Next(){
+		var id,worker,node,agent,assignment,name,kind,runtime,image,state,limits,network,created,updated string
+		if err:=rows.Scan(&id,&worker,&node,&agent,&assignment,&name,&kind,&runtime,&image,&state,&limits,&network,&created,&updated);err!=nil { writeError(w,500,"internal_error","Could not read managed Computer records.",true);return }
+		items=append(items,map[string]any{"id":id,"worker_id":worker,"node_id":node,"agent_id":agent,"assignment_id":assignment,"name":name,"kind":kind,"runtime":runtime,"image":image,"state":state,"limits":decodeObject(limits),"network_policy":decodeObject(network),"created_at":created,"updated_at":updated})
+	}
+	if err:=rows.Err();err!=nil { writeError(w,500,"internal_error","Could not read managed Computer records.",true);return }
+	writeJSON(w,200,map[string]any{"computers":items})
 }
