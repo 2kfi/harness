@@ -52,6 +52,26 @@ export interface ComputerCommandExecutor {
   runCommand(input: ComputerCommand): Promise<ComputerCommandResult>;
 }
 
+export type ComputerWorkloadOperation = "kaggle_dataset_download" | "kaggle_competition_download";
+
+export interface ComputerWorkloadOperationInput {
+  operation: ComputerWorkloadOperation;
+  resourceId: string;
+  destination?: string;
+}
+
+export interface ComputerWorkloadOperationResult {
+  operation: ComputerWorkloadOperation;
+  destination: string;
+  exitCode: number;
+  status: "completed" | "failed";
+}
+
+/** Only fixed, non-shell operations may run inside a secret-bearing workload Computer. */
+export interface ComputerWorkloadExecutor {
+  runWorkloadOperationIn(id: string,input: ComputerWorkloadOperationInput): Promise<ComputerWorkloadOperationResult>;
+}
+
 export interface ContainerRuntimeInfo {
   available: boolean;
   rootless: boolean;
