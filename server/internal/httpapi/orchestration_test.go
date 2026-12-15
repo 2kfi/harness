@@ -793,3 +793,97 @@ func TestWorkerApprovalPauseReleasesRunAndReservationsBeforeDecision(t *testing.
 	if nextRun["attempt"]!=float64(2){t.Fatalf("approval resume should create the next bounded Run attempt: %v",nextRun)}
 	if reclaimed["lease_token"]==lease{t.Fatal("approval retry reused the previous lease token")}
 }
+
+
+func TestSchedulerHardModelRequirementAndSoftTeamPreference(t *testing.T) {
+	server,db,admin:=newTestServer(t)
+	client:=server.Client()
+	preferred:=enrollOrchestrationWorker(t,server.URL,client,admin,"Preferred Node")
+	fallback:=enrollOrchestrationWorker(t,server.URL,client,admin,"Fallback Node")
+	preferredAgent:=createOrchestrationAgent(t,server.URL,client,admin,preferred,"Preferred Specialist","Application Security Specialist")
+	fallbackAgent:=createOrchestrationAgent(t,server.URL,client,admin,fallback,"Fallback Specialist","Application Security Specialist")
+	now:=time.Now().UTC().Format(time.RFC3339Nano)
+	for _,worker:=range []orchestrationWorker{preferred,fallback}{
+		if _,err:=db.DB.Exec("UPDATE workers SET last_seen_at=? WHERE id=?",now,worker.id);err!=nil{t.Fatal(err)}
+	}
+	response,payload:=orchestrationAdminRequest(t,client,server.URL,admin,"/v1/admin/teams",http.MethodPost,map[string]any{
+		"name":"Placement Team","purpose":"Validate soft Worker preference behavior",
+		"coordinator_agent_id":preferredAgent,"agent_ids":[]string{preferredAgent,fallbackAgent},
+	})
+	if response.StatusCode!=http.StatusCreated{t.Fatalf("create placement Team: status=%d body=%v",response.StatusCode,payload)}
+	teamID,_:=payload["id"].(string)
+
+	createTeamAssignment:=func(key string)string{
+		t.Helper()
+		response,payload:=orchestrationAdminRequest(t,client,server.URL,admin,"/v1/admin/work-assignments",http.MethodPost,map[string]any{
+			"title":"Preferred placement test","instructions":"Run on a preferred Worker when it is online and eligible.",
+			"team_id":teamID,"policy_tier":"routine","max_attempts":2,"idempotency_key":key,
+			"soft_preferences":map[string]any{"preferred_worker_id":preferred.id},
+		})
+		if response.StatusCode!=http.StatusCreated{t.Fatalf("create preferred Team Assignment: status=%d body=%v",response.StatusCode,payload)}
+		id,_:=payload["id"].(string);return id
+	}
+	first:=createTeamAssignment("soft-preference-online-01")
+	response,payload=requestJSON(t,client,server.URL+"/v1/worker/assignments/next",http.MethodPost,map[string]any{},nil,"",fallback.credential)
+	if response.StatusCode!=http.StatusOK||payload["assignment"]!=nil{
+		t.Fatalf("fallback Worker should yield to an eligible preferred Worker: status=%d body=%v",response.StatusCode,payload)
+	}
+	rejections,ok:=payload["placement_rejections"].([]any)
+	if !ok||len(rejections)==0||!strings.Contains(rejections[0].(map[string]any)["reason"].(string),"yielding to preferred placement"){
+		t.Fatalf("scheduler did not explain soft preference yield: %v",payload)
+	}
+	response,payload=requestJSON(t,client,server.URL+"/v1/worker/assignments/next",http.MethodPost,map[string]any{},nil,"",preferred.credential)
+	if response.StatusCode!=http.StatusOK{t.Fatalf("preferred Worker claim: status=%d body=%v",response.StatusCode,payload)}
+	claimed,ok:=payload["assignment"].(map[string]any)
+	if !ok||claimed["id"]!=first||claimed["agent_id"]!=preferredAgent{
+		t.Fatalf("preferred Worker did not receive its preferred Team Assignment: %v",payload)
+	}
+	if !strings.Contains(claimed["placement_reason"].(string),"soft placement preference matched"){
+		t.Fatalf("successful preferred placement was not explained: %v",claimed)
+	}
+
+	second:=createTeamAssignment("soft-preference-fallback-02")
+	stale:=time.Now().UTC().Add(-2*time.Hour).Format(time.RFC3339Nano)
+	if _,err:=db.DB.Exec("UPDATE workers SET last_seen_at=? WHERE id=?",stale,preferred.id);err!=nil{t.Fatal(err)}
+	if _,err:=db.DB.Exec("UPDATE workers SET last_seen_at=? WHERE id=?",time.Now().UTC().Format(time.RFC3339Nano),fallback.id);err!=nil{t.Fatal(err)}
+	response,payload=requestJSON(t,client,server.URL+"/v1/worker/assignments/next",http.MethodPost,map[string]any{},nil,"",fallback.credential)
+	if response.StatusCode!=http.StatusOK{t.Fatalf("fallback claim when preferred Worker is offline: status=%d body=%v",response.StatusCode,payload)}
+	claimed,ok=payload["assignment"].(map[string]any)
+	if !ok||claimed["id"]!=second||claimed["agent_id"]!=fallbackAgent{
+		t.Fatalf("scheduler did not fall back from an offline preferred Worker: %v",payload)
+	}
+	if !strings.Contains(claimed["placement_reason"].(string),"soft preference fallback"){
+		t.Fatalf("scheduler did not explain preferred Worker fallback: %v",claimed)
+	}
+
+	providerID:="pc_scheduler_model"
+	profileID:="model_scheduler_required"
+	if _,err:=db.DB.Exec(`INSERT INTO provider_connections(id,name,provider_family,dialect,base_url,health_status,created_at,updated_at)
+		VALUES(?,?,?,?,?,?,?,?)`,providerID,"Scheduler Provider","openai","openai_compatible","https://provider.example/v1","healthy",now,now);err!=nil{t.Fatal(err)}
+	if _,err:=db.DB.Exec(`INSERT INTO model_profiles(id,name,provider_connection_id,provider_model_id,dialect,context_window_tokens,output_limit_tokens,tool_calling,revision,created_at,updated_at)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?)`,profileID,"Scheduler Required Model",providerID,"security-model","openai_compatible",8192,1024,"native",1,now,now);err!=nil{t.Fatal(err)}
+	response,payload=orchestrationAdminRequest(t,client,server.URL,admin,"/v1/admin/work-assignments",http.MethodPost,map[string]any{
+		"title":"Hard model compatibility","instructions":"Run only with the required centrally assigned model.",
+		"agent_id":fallbackAgent,"policy_tier":"routine","max_attempts":1,"idempotency_key":"hard-model-required-01",
+		"required_model_profile_id":profileID,"required_model_profile_revision":"1",
+	})
+	if response.StatusCode!=http.StatusCreated{t.Fatalf("create hard-model Assignment: status=%d body=%v",response.StatusCode,payload)}
+	modelAssignmentID,_:=payload["id"].(string)
+
+	response,payload=requestJSON(t,client,server.URL+"/v1/worker/assignments/next",http.MethodPost,map[string]any{},nil,"",fallback.credential)
+	if response.StatusCode!=http.StatusOK||payload["assignment"]!=nil{
+		t.Fatalf("Worker without required model profile must be rejected: status=%d body=%v",response.StatusCode,payload)
+	}
+	rejections,ok=payload["placement_rejections"].([]any)
+	if !ok||len(rejections)==0||!strings.Contains(rejections[0].(map[string]any)["reason"].(string),"model profile mismatch"){
+		t.Fatalf("hard model rejection was not explained: %v",payload)
+	}
+	if _,err:=db.DB.Exec(`UPDATE workers SET applied_model_profile_id=?,applied_model_profile_revision='1',
+		applied_provider_dialect='openai_compatible',applied_provider_model_id='security-model' WHERE id=?`,profileID,fallback.id);err!=nil{t.Fatal(err)}
+	response,payload=requestJSON(t,client,server.URL+"/v1/worker/assignments/next",http.MethodPost,map[string]any{},nil,"",fallback.credential)
+	if response.StatusCode!=http.StatusOK{t.Fatalf("claim after applying required model: status=%d body=%v",response.StatusCode,payload)}
+	claimed,ok=payload["assignment"].(map[string]any)
+	if !ok||claimed["id"]!=modelAssignmentID||claimed["run"].(map[string]any)["model_profile_id"]!=profileID{
+		t.Fatalf("compatible Worker did not receive hard-model Assignment with pinned provenance: %v",payload)
+	}
+}
