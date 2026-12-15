@@ -77,6 +77,10 @@ export async function startWorkerService(
     throw new Error("Remote Worker exposure requires TLS certificate and key files; refusing plaintext HTTP.");
   }
 
+  if(config.controlPlane?.enabled && !config.computers?.enabled && !options.computerExecutor) {
+    throw new Error("A control-plane enrolled Worker cannot run host shell commands. Enable managed Computers and a rootless container runtime, or inject a scoped Computer executor.");
+  }
+
   let computerManager:ManagedComputerManager|undefined;
   let managedComputerID:string|undefined;
   let computerExecutor:ComputerCommandExecutor|undefined=options.computerExecutor;
