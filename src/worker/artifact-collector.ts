@@ -65,11 +65,12 @@ function redactArtifact(content:Buffer,secrets:string[]):Buffer {
 
 function isSensitiveName(name:string):boolean {
   const lower=name.toLowerCase();
-  return lower.startsWith(".") ||
-    /^id_rsa(?:$|\\.)/.test(lower) ||
-    /^id_ed25519(?:$|\\.)/.test(lower) ||
-    /^credentials?(?:$|\\.)/.test(lower) ||
-    /\\.(?:pem|key|p12|pfx)$/.test(lower);
+  if(lower.startsWith("."))return true;
+  const sensitivePrefixes=["credential","secret","token","password","id_rsa","id_ed25519"];
+  if(sensitivePrefixes.some(prefix=>
+    lower===prefix||lower.startsWith(prefix+".")||lower.startsWith(prefix+"-")||lower.startsWith(prefix+"_")
+  ))return true;
+  return [".pem",".key",".p12",".pfx"].some(extension=>lower.endsWith(extension));
 }
 
 export async function collectAIOutArtifacts(workspaceRoot:string,secrets:string[]=[]):Promise<CollectedWorkArtifact[]> {
