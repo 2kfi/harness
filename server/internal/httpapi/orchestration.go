@@ -835,27 +835,65 @@ func (s *Server) completeAssignment(w http.ResponseWriter,r *http.Request){
 
 func (s *Server) failAssignment(w http.ResponseWriter,r *http.Request){
 	if !allowJSON(w,r){return}
-	var input struct{LeaseToken string `json:"lease_token"`;Code string `json:"code"`;Message string `json:"message"`;Retryable bool `json:"retryable"`}
-	if decodeJSON(r,&input,16*1024)!=nil||!validIdentifier(input.Code,96)||len(input.Message)>1000{writeError(w,400,"invalid_failure","Stable error code and bounded message are required.",false);return}
-	workerID:=workerIDFromContext(r);assignmentID:=r.PathValue("id")
-	runID,err:=s.validateAssignmentLease(r.Context(),workerID,assignmentID,input.LeaseToken);if err!=nil{writeError(w,409,"lease_invalid","Assignment lease is invalid or expired.",false);return}
-	var attempt,max int;var deadline string
-	if err=s.db.DB.QueryRowContext(r.Context(),"SELECT attempt,max_attempts,deadline_at FROM work_assignments WHERE id=?",assignmentID).Scan(&attempt,&max,&deadline);err!=nil{writeError(w,404,"assignment_not_found","Assignment not found.",false);return}
-	next:="failed";if input.Retryable&&attempt<max{next="queued"};if deadline!=""{d,e:=time.Parse(time.RFC3339Nano,deadline);if e==nil&&!d.After(time.Now()){next="expired"}}
-	now:=time.Now().UTC().Format(time.RFC3339Nano)
-	_,err=s.db.DB.ExecContext(r.Context(),"UPDATE work_assignments SET state=?,assigned_worker_id=CASE WHEN ?='queued' THEN '' ELSE assigned_worker_id END,lease_token_hash='',lease_expires_at='',last_error_json=?,updated_at=? WHERE id=?",next,next,jsonBytes(map[string]any{"code":input.Code,"message":input.Message,"retryable":input.Retryable}),now,assignmentID)
-	if err==nil{_,err=s.db.DB.ExecContext(r.Context(),"UPDATE work_runs SET state='failed',error_json=?,finished_at=?,updated_at=? WHERE id=?",jsonBytes(map[string]any{"code":input.Code,"message":input.Message}),now,now,runID)}
-	if err==nil{_,err=s.db.DB.ExecContext(r.Context(),"UPDATE resource_reservations SET status='released',released_at=? WHERE assignment_id=? AND status='active'",now,assignmentID)}
-	if err!=nil{writeError(w,500,"internal_error","Could not record Assignment failure.",true);return}
-	if next=="failed" || next=="expired" {
-		if err=archiveTemporaryAgents(r.Context(),s.db.DB,assignmentID,now);err!=nil{writeError(w,500,"internal_error","Could not archive temporary Agents after terminal failure.",true);return}
+	var input struct{
+		LeaseToken string `json:"lease_token"`
+		Code string `json:"code"`
+		Message string `json:"message"`
+		Retryable bool `json:"retryable"`
 	}
-	_=insertAssignmentEvent(s.db.DB,r.Context(),assignmentID,runID,"run-failed:"+runID,"assignment."+next,"worker",workerID,map[string]any{"code":input.Code,"retryable":input.Retryable})
+	if decodeJSON(r,&input,16*1024)!=nil||!validIdentifier(input.Code,96)||len(input.Message)>1000{
+		writeError(w,400,"invalid_failure","Stable error code and bounded message are required.",false);return
+	}
+	workerID:=workerIDFromContext(r);assignmentID:=r.PathValue("id")
+	runID,err:=s.validateAssignmentLease(r.Context(),workerID,assignmentID,input.LeaseToken)
+	if err!=nil{writeError(w,409,"lease_invalid","Assignment lease is invalid or expired.",false);return}
+
+	nowTime:=time.Now().UTC()
+	now:=nowTime.Format(time.RFC3339Nano)
+	tx,err:=s.db.DB.BeginTx(r.Context(),nil)
+	if err!=nil{writeError(w,500,"internal_error","Could not begin Assignment failure transaction.",true);return}
+	defer tx.Rollback()
+
+	var attempt,max int
+	var deadline string
+	if err=tx.QueryRowContext(r.Context(),"SELECT attempt,max_attempts,deadline_at FROM work_assignments WHERE id=? AND assigned_worker_id=?",assignmentID,workerID).Scan(&attempt,&max,&deadline);err!=nil{
+		writeError(w,409,"assignment_not_active","Assignment is no longer owned by this Worker.",false);return
+	}
+	next:="failed"
+	if input.Retryable&&attempt<max{next="queued"}
+	if deadline!=""{
+		if parsed,e:=time.Parse(time.RFC3339Nano,deadline);e==nil&&!parsed.After(nowTime){next="expired"}
+	}
+	result,err:=tx.ExecContext(r.Context(),`UPDATE work_assignments SET state=?,
+		assigned_worker_id=CASE WHEN ?='queued' THEN '' ELSE assigned_worker_id END,
+		lease_token_hash='',lease_expires_at='',last_error_json=?,updated_at=?
+		WHERE id=? AND assigned_worker_id=? AND state IN ('claimed','running')
+		AND lease_token_hash=? AND lease_expires_at>?`,
+		next,next,jsonBytes(map[string]any{"code":input.Code,"message":input.Message,"retryable":input.Retryable}),
+		now,assignmentID,workerID,hashSecret(input.LeaseToken),now)
+	if err!=nil{writeError(w,500,"internal_error","Could not record Assignment failure.",true);return}
+	changed,_:=result.RowsAffected()
+	if changed!=1{writeError(w,409,"lease_invalid","Assignment lease is no longer active or was already transitioned.",false);return}
+
+	if _,err=tx.ExecContext(r.Context(),"UPDATE work_runs SET state='failed',error_json=?,finished_at=?,updated_at=? WHERE id=? AND worker_id=? AND state IN ('claimed','running')",
+		jsonBytes(map[string]any{"code":input.Code,"message":input.Message}),now,now,runID,workerID);err!=nil{
+		writeError(w,500,"internal_error","Could not update Assignment Run history.",true);return
+	}
+	if _,err=tx.ExecContext(r.Context(),"UPDATE resource_reservations SET status='released',released_at=? WHERE assignment_id=? AND status='active'",now,assignmentID);err!=nil{
+		writeError(w,500,"internal_error","Could not release Assignment reservations.",true);return
+	}
+	if next=="failed"||next=="expired"{
+		if err=archiveTemporaryAgents(r.Context(),tx,assignmentID,now);err!=nil{
+			writeError(w,500,"internal_error","Could not archive temporary Agents after terminal failure.",true);return
+		}
+	}
+	if err=insertAssignmentEvent(tx,r.Context(),assignmentID,runID,"run-failed:"+runID,"assignment."+next,"worker",workerID,map[string]any{"code":input.Code,"retryable":input.Retryable});err!=nil{
+		writeError(w,500,"internal_error","Could not append Assignment failure event.",true);return
+	}
+	if err=tx.Commit();err!=nil{writeError(w,500,"internal_error","Could not commit Assignment failure.",true);return}
 	s.recordAudit("worker",workerID,"assignment."+next,assignmentID,map[string]any{"run_id":runID,"error_code":input.Code})
 	writeJSON(w,200,map[string]any{"assignment_id":assignmentID,"run_id":runID,"state":next})
 }
-
-
 
 func (s *Server) cancelWorkAssignment(w http.ResponseWriter,r *http.Request) {
 	id:=r.PathValue("id");user:=userFromContext(r);now:=time.Now().UTC().Format(time.RFC3339Nano)
