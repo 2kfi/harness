@@ -33,7 +33,7 @@ const MAX_BYTES=8*1024*1024;
 function isTransient(error:unknown):boolean {
   if(error&&typeof error==="object"&&"status" in error){
     const status=(error as {status?:unknown}).status;
-    return typeof status==="number"&&(status===0||status>=500);
+    return typeof status==="number"&&(status===0||status===408||status===429||status>=500);
   }
   return true;
 }
