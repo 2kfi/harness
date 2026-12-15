@@ -356,6 +356,9 @@ export async function startWorkerAssignmentAgent(options:WorkerAssignmentAgentOp
           }
         },
       };
+      // The Server run must transition to running only after the disposable
+      // Computer is registered and environment/secret authorization is complete.
+      await client.start(assignment,computer.id,assignment.run.run_id);
       const runtime=await options.runtimeFactory(controller.signal,executor,computer.workspacePath);
       validateModelSnapshot(assignment,runtime);
       let eventQueue=Promise.resolve();
