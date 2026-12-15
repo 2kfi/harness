@@ -66,7 +66,7 @@ function redactArtifact(content:Buffer,secrets:string[]):Buffer {
 function isSensitiveName(name:string):boolean {
   const lower=name.toLowerCase();
   if(lower.startsWith("."))return true;
-  const sensitivePrefixes=["credential","secret","token","password","id_rsa","id_ed25519"];
+  const sensitivePrefixes=["credential","credentials","secret","secrets","token","tokens","password","passwords","id_rsa","id_ed25519"];
   if(sensitivePrefixes.some(prefix=>
     lower===prefix||lower.startsWith(prefix+".")||lower.startsWith(prefix+"-")||lower.startsWith(prefix+"_")
   ))return true;
