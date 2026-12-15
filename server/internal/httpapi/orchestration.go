@@ -778,32 +778,78 @@ func (s *Server) renewAssignmentLease(w http.ResponseWriter,r *http.Request){
 func (s *Server) startAssignmentRun(w http.ResponseWriter,r *http.Request){
 	if !allowJSON(w,r){return}
 	var input struct{LeaseToken string `json:"lease_token"`;LocalRunID string `json:"local_run_id"`;ComputerID string `json:"computer_id"`}
-	if decodeJSON(r,&input,8*1024)!=nil||len(input.LocalRunID)>128||len(input.ComputerID)>128{writeError(w,400,"invalid_run_start","A valid lease token and bounded local run/Computer IDs are required.",false);return}
+	if decodeJSON(r,&input,8*1024)!=nil||len(input.LocalRunID)>128||len(input.ComputerID)>128{
+		writeError(w,400,"invalid_run_start","A valid lease token and bounded local run/Computer IDs are required.",false);return
+	}
 	workerID:=workerIDFromContext(r);assignmentID:=r.PathValue("id")
-	runID,err:=s.validateAssignmentLease(r.Context(),workerID,assignmentID,input.LeaseToken);if err!=nil{writeError(w,409,"lease_invalid","Assignment lease is invalid or expired.",false);return}
-	now:=time.Now().UTC().Format(time.RFC3339Nano)
+	runID,err:=s.validateAssignmentLease(r.Context(),workerID,assignmentID,input.LeaseToken)
+	if err!=nil{writeError(w,409,"lease_invalid","Assignment lease is invalid or expired.",false);return}
 	if input.ComputerID==""{writeError(w,400,"computer_required","An Assignment must start inside an explicitly registered managed Computer.",false);return}
 	var agentID string
-	if err=s.db.DB.QueryRowContext(r.Context(),"SELECT agent_id FROM work_runs WHERE id=? AND worker_id=?",runID,workerID).Scan(&agentID);err!=nil{writeError(w,404,"run_not_found","Active Assignment run was not found.",false);return}
+	if err=s.db.DB.QueryRowContext(r.Context(),"SELECT agent_id FROM work_runs WHERE id=? AND worker_id=?",runID,workerID).Scan(&agentID);err!=nil{
+		writeError(w,404,"run_not_found","Active Assignment run was not found.",false);return
+	}
 	var count int
-	if err=s.db.DB.QueryRowContext(r.Context(),"SELECT COUNT(*) FROM managed_computers WHERE id=? AND worker_id=? AND state='running' AND kind='ephemeral' AND assignment_id=? AND agent_id=?",input.ComputerID,workerID,assignmentID,agentID).Scan(&count);err!=nil||count!=1{writeError(w,403,"computer_not_authorized","The ephemeral Computer is not registered for this Assignment, Agent, and Worker.",false);return}
-	_,err=s.db.DB.ExecContext(r.Context(),"UPDATE work_assignments SET state='running',computer_id=CASE WHEN ?<>'' THEN ? ELSE computer_id END,updated_at=? WHERE id=? AND assigned_worker_id=?",input.ComputerID,input.ComputerID,now,assignmentID,workerID)
-	if err==nil{_,err=s.db.DB.ExecContext(r.Context(),"UPDATE work_runs SET state='running',local_run_id=?,computer_id=CASE WHEN ?<>'' THEN ? ELSE computer_id END,started_at=?,updated_at=? WHERE id=?",input.LocalRunID,input.ComputerID,input.ComputerID,now,now,runID)}
-	if err!=nil{writeError(w,500,"internal_error","Could not start Assignment run.",true);return}
-	_=insertAssignmentEvent(s.db.DB,r.Context(),assignmentID,runID,"run-start:"+runID,"run.started","worker",workerID,map[string]any{"computer_id":input.ComputerID})
+	if err=s.db.DB.QueryRowContext(r.Context(),"SELECT COUNT(*) FROM managed_computers WHERE id=? AND worker_id=? AND state='running' AND kind='ephemeral' AND assignment_id=? AND agent_id=?",input.ComputerID,workerID,assignmentID,agentID).Scan(&count);err!=nil||count!=1{
+		writeError(w,403,"computer_not_authorized","The ephemeral Computer is not registered for this Assignment, Agent, and Worker.",false);return
+	}
+	now:=time.Now().UTC().Format(time.RFC3339Nano)
+	tx,err:=s.db.DB.BeginTx(r.Context(),nil)
+	if err!=nil{writeError(w,500,"internal_error","Could not begin Assignment start transaction.",true);return}
+	defer tx.Rollback()
+	updated,err:=tx.ExecContext(r.Context(),`UPDATE work_assignments SET state='running',
+		computer_id=?,updated_at=?
+		WHERE id=? AND assigned_worker_id=? AND state IN ('claimed','running')
+		AND lease_token_hash=? AND lease_expires_at>?`,
+		input.ComputerID,now,assignmentID,workerID,hashSecret(input.LeaseToken),now)
+	if err!=nil{writeError(w,500,"internal_error","Could not start Assignment.",true);return}
+	changed,_:=updated.RowsAffected()
+	if changed!=1{writeError(w,409,"lease_invalid","Assignment lease is no longer active or was already transitioned.",false);return}
+	runUpdate,err:=tx.ExecContext(r.Context(),`UPDATE work_runs SET state='running',local_run_id=?,computer_id=?,started_at=CASE WHEN started_at='' THEN ? ELSE started_at END,updated_at=?
+		WHERE id=? AND worker_id=? AND state IN ('claimed','running')`,input.LocalRunID,input.ComputerID,now,now,runID,workerID)
+	if err!=nil{writeError(w,500,"internal_error","Could not start Assignment Run.",true);return}
+	runChanged,_:=runUpdate.RowsAffected()
+	if runChanged!=1{writeError(w,409,"run_not_active","Assignment Run is no longer startable.",false);return}
+	if err=insertAssignmentEvent(tx,r.Context(),assignmentID,runID,"run-start:"+runID,"run.started","worker",workerID,map[string]any{"computer_id":input.ComputerID});err!=nil{
+		writeError(w,500,"internal_error","Could not persist Assignment start event.",true);return
+	}
+	if err=tx.Commit();err!=nil{writeError(w,500,"internal_error","Could not commit Assignment start.",true);return}
 	writeJSON(w,200,map[string]any{"assignment_id":assignmentID,"run_id":runID,"state":"running"})
 }
 
 func (s *Server) appendAssignmentEvents(w http.ResponseWriter,r *http.Request){
 	if !allowJSON(w,r){return}
-	var input struct{LeaseToken string `json:"lease_token"`;Events []struct{EventID string `json:"event_id"`;Type string `json:"type"`;Payload map[string]any `json:"payload"`} `json:"events"`}
-	if decodeJSON(r,&input,64*1024)!=nil||len(input.Events)==0||len(input.Events)>100{writeError(w,400,"invalid_events","Between one and 100 bounded events are required.",false);return}
+	var input struct{
+		LeaseToken string `json:"lease_token"`
+		Events []struct{EventID string `json:"event_id"`;Type string `json:"type"`;Payload map[string]any `json:"payload"`} `json:"events"`
+	}
+	if decodeJSON(r,&input,64*1024)!=nil||len(input.Events)==0||len(input.Events)>100{
+		writeError(w,400,"invalid_events","Between one and 100 bounded events are required.",false);return
+	}
 	workerID:=workerIDFromContext(r);assignmentID:=r.PathValue("id")
-	runID,err:=s.validateAssignmentLease(r.Context(),workerID,assignmentID,input.LeaseToken);if err!=nil{writeError(w,409,"lease_invalid","Assignment lease is invalid or expired.",false);return}
+	runID,err:=s.validateAssignmentLease(r.Context(),workerID,assignmentID,input.LeaseToken)
+	if err!=nil{writeError(w,409,"lease_invalid","Assignment lease is invalid or expired.",false);return}
 	allowed:=map[string]bool{"message.delta":true,"tool.started":true,"tool.completed":true,"run.progress":true,"run.blocked":true,"artifact.created":true,"approval.requested":true,"agent.message":true}
-	for _,event:=range input.Events{if !validIdentifier(event.EventID,128)||!allowed[event.Type]||len(event.Payload)>32{writeError(w,400,"invalid_event","Event ID, type or payload is invalid.",false);return}}
-	tx,err:=s.db.DB.BeginTx(r.Context(),nil);if err!=nil{writeError(w,500,"internal_error","Could not begin event transaction.",true);return};defer tx.Rollback()
-	for _,event:=range input.Events{if err=insertAssignmentEvent(tx,r.Context(),assignmentID,runID,event.EventID,event.Type,"worker",workerID,event.Payload);err!=nil{writeError(w,500,"internal_error","Could not persist Assignment event.",true);return}}
+	for _,event:=range input.Events{
+		if !validIdentifier(event.EventID,128)||!allowed[event.Type]||len(event.Payload)>32{
+			writeError(w,400,"invalid_event","Event ID, type or payload is invalid.",false);return
+		}
+	}
+	now:=time.Now().UTC().Format(time.RFC3339Nano)
+	tx,err:=s.db.DB.BeginTx(r.Context(),nil)
+	if err!=nil{writeError(w,500,"internal_error","Could not begin event transaction.",true);return}
+	defer tx.Rollback()
+	var active int
+	err=tx.QueryRowContext(r.Context(),`SELECT COUNT(*) FROM work_assignments
+		WHERE id=? AND assigned_worker_id=? AND state IN ('claimed','running')
+		AND lease_token_hash=? AND lease_expires_at>?`,assignmentID,workerID,hashSecret(input.LeaseToken),now).Scan(&active)
+	if err!=nil{writeError(w,500,"internal_error","Could not revalidate event lease.",true);return}
+	if active!=1{writeError(w,409,"lease_invalid","Assignment lease expired or transitioned before event persistence.",false);return}
+	for _,event:=range input.Events{
+		if err=insertAssignmentEvent(tx,r.Context(),assignmentID,runID,event.EventID,event.Type,"worker",workerID,event.Payload);err!=nil{
+			writeError(w,500,"internal_error","Could not persist Assignment event.",true);return
+		}
+	}
 	if err=tx.Commit();err!=nil{writeError(w,500,"internal_error","Could not commit Assignment events.",true);return}
 	writeJSON(w,202,map[string]any{"accepted":len(input.Events),"run_id":runID})
 }
@@ -1127,18 +1173,59 @@ func (s *Server) listAdminMessages(w http.ResponseWriter,r *http.Request) {
 
 func (s *Server) requestApproval(w http.ResponseWriter,r *http.Request) {
 	if !allowJSON(w,r){return}
-	var input struct{AssignmentID string `json:"assignment_id"`;LeaseToken string `json:"lease_token"`;Operation string `json:"operation"`;Details map[string]any `json:"details"`;RiskReason string `json:"risk_reason"`}
-	if decodeJSON(r,&input,24*1024)!=nil||!validIdentifier(input.AssignmentID,128)||requireText(input.Operation,128,"operation")!=nil||requireText(input.RiskReason,1000,"risk_reason")!=nil||len(input.Details)>32{writeError(w,400,"invalid_approval_request","Operation, risk reason and bounded details are required.",false);return}
+	var input struct{
+		AssignmentID string `json:"assignment_id"`
+		LeaseToken string `json:"lease_token"`
+		Operation string `json:"operation"`
+		Details map[string]any `json:"details"`
+		RiskReason string `json:"risk_reason"`
+	}
+	if decodeJSON(r,&input,24*1024)!=nil||!validIdentifier(input.AssignmentID,128)||requireText(input.Operation,128,"operation")!=nil||requireText(input.RiskReason,1000,"risk_reason")!=nil||len(input.Details)>32{
+		writeError(w,400,"invalid_approval_request","Assignment ID, operation, risk reason and bounded details are required.",false);return
+	}
 	workerID:=workerIDFromContext(r);assignmentID:=input.AssignmentID
-	runID,err:=s.validateAssignmentLease(r.Context(),workerID,assignmentID,input.LeaseToken);if err!=nil{writeError(w,409,"lease_invalid","Assignment lease is invalid or expired.",false);return}
-	var agentID string;if err=s.db.DB.QueryRowContext(r.Context(),"SELECT agent_id FROM work_runs WHERE id=? AND worker_id=?",runID,workerID).Scan(&agentID);err!=nil{writeError(w,404,"run_not_found","Active run was not found.",false);return}
-	id,err:=randomID("apr");if err!=nil{writeError(w,500,"internal_error","Could not create approval request.",true);return}
+	runID,err:=s.validateAssignmentLease(r.Context(),workerID,assignmentID,input.LeaseToken)
+	if err!=nil{writeError(w,409,"lease_invalid","Assignment lease is invalid or expired.",false);return}
 	now:=time.Now().UTC().Format(time.RFC3339Nano)
-	_,err=s.db.DB.ExecContext(r.Context(),`INSERT INTO approval_requests(id,assignment_id,run_id,requested_by_agent_id,worker_id,operation,details_json,risk_reason,status,requested_at) VALUES(?,?,?,?,?,?,?,?,'pending',?)`,
-		id,assignmentID,runID,agentID,workerID,input.Operation,jsonBytes(input.Details),input.RiskReason,now)
+	tx,err:=s.db.DB.BeginTx(r.Context(),nil)
+	if err!=nil{writeError(w,500,"internal_error","Could not begin approval transaction.",true);return}
+	defer tx.Rollback()
+	var agentID string
+	if err=tx.QueryRowContext(r.Context(),"SELECT agent_id FROM work_runs WHERE id=? AND worker_id=?",runID,workerID).Scan(&agentID);err!=nil{
+		writeError(w,404,"run_not_found","Active run was not found.",false);return
+	}
+	var active int
+	if err=tx.QueryRowContext(r.Context(),`SELECT COUNT(*) FROM work_assignments
+		WHERE id=? AND assigned_worker_id=? AND state IN ('claimed','running')
+		AND lease_token_hash=? AND lease_expires_at>?`,assignmentID,workerID,hashSecret(input.LeaseToken),now).Scan(&active);err!=nil{
+		writeError(w,500,"internal_error","Could not revalidate approval lease.",true);return
+	}
+	if active!=1{writeError(w,409,"lease_invalid","Assignment lease is no longer active.",false);return}
+	var existingID string
+	err=tx.QueryRowContext(r.Context(),`SELECT id FROM approval_requests
+		WHERE assignment_id=? AND run_id=? AND operation=? AND status='pending'
+		ORDER BY requested_at LIMIT 1`,assignmentID,runID,input.Operation).Scan(&existingID)
+	if err==nil{
+		if err=tx.Commit();err!=nil{writeError(w,500,"internal_error","Could not commit approval lookup.",true);return}
+		writeJSON(w,200,map[string]any{"id":existingID,"assignment_id":assignmentID,"run_id":runID,"operation":input.Operation,"status":"pending","idempotent_replay":true})
+		return
+	}
+	if err!=sql.ErrNoRows{writeError(w,500,"internal_error","Could not inspect pending approvals.",true);return}
+	id,err:=randomID("apr")
+	if err!=nil{writeError(w,500,"internal_error","Could not create approval request.",true);return}
+	_,err=tx.ExecContext(r.Context(),`INSERT INTO approval_requests(id,assignment_id,run_id,requested_by_agent_id,worker_id,operation,details_json,risk_reason,status,requested_at)
+		VALUES(?,?,?,?,?,?,?,?,'pending',?)`,id,assignmentID,runID,agentID,workerID,input.Operation,jsonBytes(input.Details),input.RiskReason,now)
 	if err!=nil{writeError(w,500,"internal_error","Could not persist approval request.",true);return}
-	_,_=s.db.DB.ExecContext(r.Context(),"UPDATE work_assignments SET state='awaiting_approval',updated_at=? WHERE id=?",now,assignmentID)
-	_=insertAssignmentEvent(s.db.DB,r.Context(),assignmentID,runID,"approval:"+id,"approval.requested","worker",workerID,map[string]any{"approval_id":id,"operation":input.Operation,"risk_reason":input.RiskReason})
+	updated,err:=tx.ExecContext(r.Context(),`UPDATE work_assignments SET state='awaiting_approval',updated_at=?
+		WHERE id=? AND assigned_worker_id=? AND state IN ('claimed','running') AND lease_token_hash=? AND lease_expires_at>?`,
+		now,assignmentID,workerID,hashSecret(input.LeaseToken),now)
+	if err!=nil{writeError(w,500,"internal_error","Could not pause Assignment for approval.",true);return}
+	changed,_:=updated.RowsAffected()
+	if changed!=1{writeError(w,409,"lease_invalid","Assignment was transitioned before the approval could be recorded.",false);return}
+	if err=insertAssignmentEvent(tx,r.Context(),assignmentID,runID,"approval:"+id,"approval.requested","worker",workerID,map[string]any{
+		"approval_id":id,"operation":input.Operation,"risk_reason":input.RiskReason,
+	});err!=nil{writeError(w,500,"internal_error","Could not record approval event.",true);return}
+	if err=tx.Commit();err!=nil{writeError(w,500,"internal_error","Could not commit approval request.",true);return}
 	s.recordAudit("worker",workerID,"approval.requested",id,map[string]any{"assignment_id":assignmentID,"operation":input.Operation})
 	writeJSON(w,201,map[string]any{"id":id,"assignment_id":assignmentID,"run_id":runID,"operation":input.Operation,"details":input.Details,"risk_reason":input.RiskReason,"status":"pending","requested_at":now})
 }
