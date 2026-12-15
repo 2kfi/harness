@@ -149,7 +149,7 @@ test("managed Computer command paths cannot escape the assigned workspace",async
 });
 
 
-test("task Computer receives scoped secrets through a short-lived private env file and redacts output",async()=>{
+test("task Computer receives scoped secrets only through a fixed non-shell workload operation",async()=>{
   const root=await fs.mkdtemp(path.join(os.tmpdir(),"harness-computer-secrets-"));
   const runtime=new FakeRuntime();
   try {
@@ -187,7 +187,7 @@ test("task Computer receives scoped secrets through a short-lived private env fi
     const workloadCall=runtime.calls.filter(call=>call.method==="exec").at(-1)!.args as string[];
     assert.ok(workloadCall.includes("/workspace/.venv/bin/kaggle"));
     assert.ok(!workloadCall.includes("sh"),"secret workload execution must not invoke a shell");
-    assert.ok(!workloadCall.some(value=>value.includes("kaggle-secret-value")));
+    assert.ok(!workloadCall.some(value=>String(value).includes("kaggle-secret-value")));
     await assert.rejects(
       ()=>manager.runWorkloadOperationIn(task.id,{operation:"kaggle_dataset_download",resourceId:"../../etc/passwd"}),
       (error:unknown)=>error instanceof ComputerRuntimeError && error.code==="COMPUTER_WORKLOAD_ARGUMENT_INVALID",
@@ -205,7 +205,7 @@ test("task Computer receives scoped secrets through a short-lived private env fi
       operation:"kaggle_competition_download",resourceId:"playground-series-example",
     });
     assert.equal(refreshed.status,"completed");
-    assert.ok(!runtime.calls.filter(call=>call.method==="exec").at(-1)!.args.some(value=>value.includes("rotated-kaggle-secret")));
+    assert.ok(!runtime.calls.filter(call=>call.method==="exec").at(-1)!.args.some(value=>String(value).includes("rotated-kaggle-secret")));
   } finally {
     await fs.rm(root,{recursive:true,force:true});
   }
