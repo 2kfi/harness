@@ -216,7 +216,7 @@ func parseTeamCommunicationPolicy(raw string)(teamCommunicationPolicy,error){
 
 func teamPolicyAllows(policy teamCommunicationPolicy,kind string)bool{
 	if policy.AllowAgentToAgent!=nil&&!*policy.AllowAgentToAgent{return false}
-	if len(policy.AllowedMessageTypes)==0{return true}
+	if policy.AllowedMessageTypes==nil{return true}
 	for _,allowed:=range policy.AllowedMessageTypes{if allowed==kind{return true}}
 	return false
 }
