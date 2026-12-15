@@ -16,10 +16,18 @@ import {
 class FakeRuntime implements ContainerRuntime {
   readonly calls:Array<{method:string;args:unknown[]}>=[];
   readonly containers=new Map<string,{running:boolean;image:string}>();
+  readonly environmentFiles:Array<{path:string;contents:string;mode:number}>=[];
+  execStdout="executed";
   rootless=true;
   async info():Promise<ContainerRuntimeInfo> { return {available:true,rootless:this.rootless,version:"fake"}; }
   async create(args:string[]):Promise<string> {
     this.calls.push({method:"create",args});
+    const envIndex=args.indexOf("--env-file");
+    if(envIndex>=0) {
+      const file=args[envIndex+1]!;
+      const stat=await fs.stat(file);
+      this.environmentFiles.push({path:file,contents:await fs.readFile(file,"utf8"),mode:stat.mode & 0o777});
+    }
     const nameIndex=args.indexOf("--name");
     const name=args[nameIndex+1]!;
     const image=args.find(value=>value.includes(":") && !value.startsWith("--")) ?? "python:3.12-slim";
@@ -49,7 +57,7 @@ class FakeRuntime implements ContainerRuntime {
   }
   async exec(id:string,args:string[],options:{cwd:string;timeoutMs:number;signal?:AbortSignal}):Promise<ComputerCommandResult> {
     this.calls.push({method:"exec",args:[id,...args,options.cwd,options.timeoutMs]});
-    return {stdout:"executed",stderr:"",exitCode:0,truncated:false};
+    return {stdout:this.execStdout,stderr:"",exitCode:0,truncated:false};
   }
 }
 
@@ -135,6 +143,73 @@ test("managed Computer command paths cannot escape the assigned workspace",async
     const computer=await manager.create({name:"safe",kind:"persistent_agent",image:"python:3.12-slim"});
     await assert.rejects(()=>manager.runCommandIn(computer.id,{command:"id",cwd:"/etc"}),(error:unknown)=>error instanceof ComputerRuntimeError && error.code==="COMPUTER_PATH_DENIED");
     await assert.rejects(()=>manager.runCommandIn(computer.id,{command:"id",cwd:"/workspace/../../host"}),(error:unknown)=>error instanceof ComputerRuntimeError && error.code==="COMPUTER_PATH_DENIED");
+  } finally {
+    await fs.rm(root,{recursive:true,force:true});
+  }
+});
+
+
+test("task Computer receives scoped secrets through a short-lived private env file and redacts output",async()=>{
+  const root=await fs.mkdtemp(path.join(os.tmpdir(),"harness-computer-secrets-"));
+  const runtime=new FakeRuntime();
+  try {
+    const manager=new ManagedComputerManager(runtime,{
+      rootDirectory:root,requireRootless:true,allowedImages:["python:3.12-slim"],
+    });
+    await manager.initialize();
+    const task=await manager.create({
+      name:"Kaggle task",kind:"ephemeral_task",image:"python:3.12-slim",
+      secrets:{KAGGLE_TOKEN:"kaggle-secret-value"},
+    });
+    const create=runtime.calls.find(call=>call.method==="create")!.args as string[];
+    const envIndex=create.indexOf("--env-file");
+    assert.ok(envIndex>=0,"Docker create must receive a private env-file path");
+    assert.ok(!create.some(value=>value.includes("kaggle-secret-value")),"secret value must not appear in Docker CLI arguments");
+    assert.equal(runtime.environmentFiles.length,1);
+    assert.equal(runtime.environmentFiles[0]!.contents,"KAGGLE_TOKEN=kaggle-secret-value\\n");
+    assert.equal(runtime.environmentFiles[0]!.mode,0o600);
+    await assert.rejects(()=>fs.stat(runtime.environmentFiles[0]!.path),{code:"ENOENT"});
+    const metadata=await fs.readFile(path.join(root,"metadata",task.id+".json"),"utf8");
+    assert.ok(!metadata.includes("kaggle-secret-value"),"Computer metadata must not contain secret values");
+    assert.deepEqual(task.requiredSecretEnvironmentKeys,["KAGGLE_TOKEN"]);
+
+    runtime.execStdout="downloaded with kaggle-secret-value";
+    const result=await manager.runCommandIn(task.id,{command:"kaggle datasets list",cwd:"/workspace"});
+    assert.equal(result.stdout,"downloaded with [REDACTED]");
+
+    await manager.stop(task.id);
+    await assert.rejects(
+      ()=>manager.start(task.id),
+      (error:unknown)=>error instanceof ComputerRuntimeError && error.code==="COMPUTER_SECRET_REFRESH_REQUIRED",
+    );
+    await manager.start(task.id,{KAGGLE_TOKEN:"rotated-kaggle-secret"});
+    assert.equal(runtime.environmentFiles.length,2);
+    assert.equal(runtime.environmentFiles[1]!.contents,"KAGGLE_TOKEN=rotated-kaggle-secret\\n");
+    runtime.execStdout="rotated-kaggle-secret";
+    const refreshed=await manager.runCommandIn(task.id,{command:"true"});
+    assert.equal(refreshed.stdout,"[REDACTED]");
+  } finally {
+    await fs.rm(root,{recursive:true,force:true});
+  }
+});
+
+test("workload secrets are rejected for persistent Computers and unsafe environment names",async()=>{
+  const root=await fs.mkdtemp(path.join(os.tmpdir(),"harness-computer-secret-policy-"));
+  const runtime=new FakeRuntime();
+  try {
+    const manager=new ManagedComputerManager(runtime,{
+      rootDirectory:root,allowedImages:["python:3.12-slim"],
+    });
+    await manager.initialize();
+    await assert.rejects(
+      ()=>manager.create({name:"persistent",kind:"persistent_agent",image:"python:3.12-slim",secrets:{KAGGLE_TOKEN:"not-allowed"}}),
+      (error:unknown)=>error instanceof ComputerRuntimeError && error.code==="COMPUTER_SECRET_SCOPE_INVALID",
+    );
+    await assert.rejects(
+      ()=>manager.create({name:"task",kind:"ephemeral_task",image:"python:3.12-slim",secrets:{PATH:"override"}}),
+      (error:unknown)=>error instanceof ComputerRuntimeError && error.code==="COMPUTER_SECRET_ENV_INVALID",
+    );
+    assert.equal(runtime.calls.filter(call=>call.method==="create").length,0);
   } finally {
     await fs.rm(root,{recursive:true,force:true});
   }
