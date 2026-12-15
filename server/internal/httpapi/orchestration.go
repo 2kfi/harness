@@ -1199,6 +1199,7 @@ func (s *Server) sendAgentMessage(w http.ResponseWriter,r *http.Request) {
 	if err!=nil{writeError(w,500,"internal_error","Could not validate shared Workspace access.",true);return}
 
 	type oversight struct{teamID,coordinatorID string}
+	type teamCandidate struct{teamID,policyJSON,coordinatorID string;workspaceCount int}
 	oversightTargets:=[]oversight{}
 	teamReachable:=false
 	rows,err:=s.db.DB.QueryContext(r.Context(),`SELECT t.id,t.communication_policy_json,t.coordinator_agent_id,
@@ -1208,29 +1209,41 @@ func (s *Server) sendAgentMessage(w http.ResponseWriter,r *http.Request) {
 		JOIN team_members recipient ON recipient.team_id=t.id AND recipient.agent_id=?
 		ORDER BY t.id`,fromAgentID,input.ToAgentID)
 	if err!=nil{writeError(w,500,"internal_error","Could not inspect Team communication policy.",true);return}
+	teamCandidates:=[]teamCandidate{}
 	for rows.Next(){
-		var teamID,policyJSON,coordinatorID string
-		var workspaceCount int
-		if err=rows.Scan(&teamID,&policyJSON,&coordinatorID,&workspaceCount);err!=nil{_=rows.Close();writeError(w,500,"internal_error","Could not read Team communication policy.",true);return}
-		policy,e:=parseTeamCommunicationPolicy(policyJSON)
-		if e!=nil{_=rows.Close();writeError(w,500,"team_communication_policy_invalid","Stored Team communication policy is invalid; messages are denied.",false);return}
+		var candidate teamCandidate
+		if err=rows.Scan(&candidate.teamID,&candidate.policyJSON,&candidate.coordinatorID,&candidate.workspaceCount);err!=nil{
+			_=rows.Close();writeError(w,500,"internal_error","Could not read Team communication policy.",true);return
+		}
+		teamCandidates=append(teamCandidates,candidate)
+	}
+	if err=rows.Err();err!=nil{_=rows.Close();writeError(w,500,"internal_error","Could not read Team communication policies.",true);return}
+	if err=rows.Close();err!=nil{writeError(w,500,"internal_error","Could not close Team communication policy query.",true);return}
+	// Do follow-up policy/Agent queries only after closing the result set. SQLite
+	// test/embedded configurations may use one connection; nested queries while
+	// rows remain open otherwise deadlock the request indefinitely.
+	for _,candidate:=range teamCandidates{
+		policy,e:=parseTeamCommunicationPolicy(candidate.policyJSON)
+		if e!=nil{writeError(w,500,"team_communication_policy_invalid","Stored Team communication policy is invalid; messages are denied.",false);return}
 		if !teamPolicyAllows(policy,input.Kind){continue}
 		teamReachable=true
-		if workspaceCount>0&&input.WorkspaceID!=""&&policy.AllowSharedWorkspace!=nil&&!*policy.AllowSharedWorkspace{
+		if candidate.workspaceCount>0&&input.WorkspaceID!=""&&policy.AllowSharedWorkspace!=nil&&!*policy.AllowSharedWorkspace{
 			// Direct Agent Workspace grants remain valid; the Team's own Workspace
 			// binding is not treated as an independent permission.
 			var direct int
-			_=s.db.DB.QueryRowContext(r.Context(),"SELECT COUNT(*) FROM agent_workspaces a JOIN agent_workspaces b ON b.workspace_id=a.workspace_id WHERE a.agent_id=? AND b.agent_id=? AND a.workspace_id=?",fromAgentID,input.ToAgentID,input.WorkspaceID).Scan(&direct)
+			if err:=s.db.DB.QueryRowContext(r.Context(),"SELECT COUNT(*) FROM agent_workspaces a JOIN agent_workspaces b ON b.workspace_id=a.workspace_id WHERE a.agent_id=? AND b.agent_id=? AND a.workspace_id=?",fromAgentID,input.ToAgentID,input.WorkspaceID).Scan(&direct);err!=nil{
+				writeError(w,500,"internal_error","Could not validate direct Workspace grants.",true);return
+			}
 			if direct==0{teamReachable=false}
 		}
-		if teamPolicyWantsOversight(policy,input.Kind)&&coordinatorID!=""&&coordinatorID!=fromAgentID&&coordinatorID!=input.ToAgentID{
+		if teamPolicyWantsOversight(policy,input.Kind)&&candidate.coordinatorID!=""&&candidate.coordinatorID!=fromAgentID&&candidate.coordinatorID!=input.ToAgentID{
 			var active int
-			_=s.db.DB.QueryRowContext(r.Context(),"SELECT COUNT(*) FROM agents WHERE id=? AND state='active'",coordinatorID).Scan(&active)
-			if active==1{oversightTargets=append(oversightTargets,oversight{teamID:teamID,coordinatorID:coordinatorID})}
+			if err:=s.db.DB.QueryRowContext(r.Context(),"SELECT COUNT(*) FROM agents WHERE id=? AND state='active'",candidate.coordinatorID).Scan(&active);err!=nil{
+				writeError(w,500,"internal_error","Could not validate Team coordinator identity.",true);return
+			}
+			if active==1{oversightTargets=append(oversightTargets,oversight{teamID:candidate.teamID,coordinatorID:candidate.coordinatorID})}
 		}
 	}
-	if err=rows.Err();err!=nil{_=rows.Close();writeError(w,500,"internal_error","Could not read Team communication policies.",true);return}
-	_=rows.Close()
 
 	// Direct Agent-to-Agent Workspace grants are separate from Team membership.
 	// Team-scoped Workspace bindings are governed by each Team's allow_shared_workspace rule.
