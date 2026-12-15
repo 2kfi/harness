@@ -685,7 +685,7 @@ func TestTeamCommunicationPolicyAndCoordinatorOversight(t *testing.T) {
 		},nil,"",debnet.credential)
 	}
 	response,payload=send("message","policy-disallowed-message")
-	if response.StatusCode!=http.StatusBadRequest{t.Fatalf("message kind outside Team allowlist should be rejected: status=%d body=%v",response.StatusCode,payload)}
+	if response.StatusCode!=http.StatusForbidden{t.Fatalf("message kind outside Team allowlist should be forbidden: status=%d body=%v",response.StatusCode,payload)}
 	response,payload=send("help_request","policy-help-request-01")
 	if response.StatusCode!=http.StatusCreated{t.Fatalf("allowed help request should be delivered: status=%d body=%v",response.StatusCode,payload)}
 	if payload["coordinator_oversight_copies"]!=float64(1){t.Fatalf("escalated help request should create coordinator oversight: %v",payload)}
