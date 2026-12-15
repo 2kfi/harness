@@ -33,6 +33,10 @@ export interface ServerAssignment {
   required_capabilities?:string[];
   resource_requirements?:Record<string,number>;
   secret_refs?:ServerAssignmentSecretRef[];
+  required_model_profile_id?:string;
+  required_model_profile_revision?:string;
+  soft_preferences?:Record<string,string>;
+  placement_reason?:string;
   lease_token:string;
   run:{
     run_id:string;
