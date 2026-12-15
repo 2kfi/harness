@@ -64,7 +64,12 @@ function redactArtifact(content:Buffer,secrets:string[]):Buffer {
 }
 
 function isSensitiveName(name:string):boolean {
-  return name.startsWith(".")||/^(?:\.env(?:\.|$)|id_rsa|id_ed25519|credentials?(?:\.|$)|.*\.(?:pem|key|p12|pfx))$/i.test(name);
+  const lower=name.toLowerCase();
+  return lower.startsWith(".") ||
+    /^id_rsa(?:$|\\.)/.test(lower) ||
+    /^id_ed25519(?:$|\\.)/.test(lower) ||
+    /^credentials?(?:$|\\.)/.test(lower) ||
+    /\\.(?:pem|key|p12|pfx)$/.test(lower);
 }
 
 export async function collectAIOutArtifacts(workspaceRoot:string,secrets:string[]=[]):Promise<CollectedWorkArtifact[]> {
