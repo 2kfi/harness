@@ -40,3 +40,17 @@ test("Team communication policy requests match the Server JSON contract", async 
   const js = gunzipSync(await readStatic("app.js.gz")).toString("utf8");
   assert.match(js, /communication_policy:\s*policy/);
 });
+
+test("embedded assets decode to the exact current frontend build", async () => {
+  const [embeddedHTML, sourceHTML, embeddedJS, compiledJS, embeddedCSS, sourceCSS] = await Promise.all([
+    readStatic("index.html"),
+    readFile(resolve(root, "index.html")),
+    readStatic("app.js.gz"),
+    readFile(resolve(root, ".build/app.js")),
+    readStatic("styles.css.gz"),
+    readFile(resolve(root, "styles.css"))
+  ]);
+  assert.deepEqual(embeddedHTML, sourceHTML, "embedded HTML must match the current source");
+  assert.deepEqual(gunzipSync(embeddedJS), compiledJS, "embedded JavaScript must match the current TypeScript build");
+  assert.deepEqual(gunzipSync(embeddedCSS), sourceCSS, "embedded CSS must match the current source stylesheet");
+});
