@@ -253,9 +253,10 @@ export async function startWorkerAssignmentAgent(options:WorkerAssignmentAgentOp
     }catch(error){
       {
         const message=error instanceof Error?error.message:"Assignment execution failed.";
-        const code=error instanceof WorkerAssignmentRequestError?error.code:
-          message.includes("model snapshot")?"MODEL_SNAPSHOT_MISMATCH":
-          message.includes("Workspace")?"WORKSPACE_MATERIALIZATION_FAILED":"ASSIGNMENT_EXECUTION_FAILED";
+        const typedCode=error instanceof Error && "code" in error && typeof error.code==="string"
+          ?error.code:undefined;
+        const code=typedCode??(message.includes("model snapshot")?"MODEL_SNAPSHOT_MISMATCH":
+          message.includes("Workspace")?"WORKSPACE_MATERIALIZATION_FAILED":"ASSIGNMENT_EXECUTION_FAILED");
         try{await client.fail(assignment.id,assignment.lease_token,code,message,true);}
         catch{/* Lease recovery will retry if the Worker is disconnected. */}
       }
