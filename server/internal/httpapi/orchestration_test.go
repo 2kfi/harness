@@ -903,7 +903,7 @@ func TestSchedulerHardModelRequirementAndSoftTeamPreference(t *testing.T) {
 		if _,err:=db.DB.Exec("UPDATE workers SET last_seen_at=? WHERE id=?",fresh,worker.id);err!=nil{t.Fatal(err)}
 	}
 	var fallbackNodeID string
-	if err:=db.DB.QueryRow("SELECT node_id FROM workers WHERE id=?",fallback.id).Scan(&fallbackNodeID);err!=nil{t.Fatal(err)}
+	if err:=db.DB.QueryRow("SELECT id FROM nodes WHERE worker_id=?",fallback.id).Scan(&fallbackNodeID);err!=nil{t.Fatal(err)}
 	createPreferredAssignment:=func(key string,preferences map[string]any)string{
 		t.Helper()
 		response,payload:=orchestrationAdminRequest(t,client,server.URL,admin,"/v1/admin/work-assignments",http.MethodPost,map[string]any{
