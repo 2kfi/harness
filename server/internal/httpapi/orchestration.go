@@ -406,14 +406,14 @@ func (s *Server) listWorkAssignments(w http.ResponseWriter,r *http.Request) {
 	writeJSON(w,200,map[string]any{"assignments":items})
 }
 
-func insertRunAndClaim(ctx context.Context,tx *sql.Tx,assignmentID,workerID,agentID,computerID,leaseToken string,attempt int)(map[string]any,error){
+func insertRunAndClaim(ctx context.Context,tx *sql.Tx,assignmentID,workerID,agentID,computerID,leaseToken string,attempt int,placementReason string)(map[string]any,error){
 	now:=time.Now().UTC();expires:=now.Add(assignmentLeaseTTL)
 	var profileID,profileRev,dialect,modelID string
 	err:=tx.QueryRowContext(ctx,`SELECT w.applied_model_profile_id,COALESCE(CAST(m.revision AS TEXT),w.applied_model_profile_revision),w.applied_provider_dialect,w.applied_provider_model_id FROM workers w LEFT JOIN model_profiles m ON m.id=w.applied_model_profile_id WHERE w.id=? AND w.status='active'`,workerID).Scan(&profileID,&profileRev,&dialect,&modelID)
 	if err!=nil{return nil,err}
 	runID,err:=randomID("run");if err!=nil{return nil,err}
 	result,err:=tx.ExecContext(ctx,`UPDATE work_assignments SET state='claimed',assigned_worker_id=?,computer_id=?,attempt=attempt+1,lease_token_hash=?,lease_expires_at=?,placement_reason=?,updated_at=? WHERE id=? AND state='queued'`,
-		workerID,computerID,hashSecret(leaseToken),expires.Format(time.RFC3339Nano),"Selected by an online eligible Worker with matching Agent/team scope.",now.Format(time.RFC3339Nano),assignmentID)
+		workerID,computerID,hashSecret(leaseToken),expires.Format(time.RFC3339Nano),placementReason,now.Format(time.RFC3339Nano),assignmentID)
 	if err!=nil{return nil,err};changed,_:=result.RowsAffected();if changed!=1{return nil,sql.ErrNoRows}
 	var attemptNo int
 	if err=tx.QueryRowContext(ctx,"SELECT attempt FROM work_assignments WHERE id=?",assignmentID).Scan(&attemptNo);err!=nil{return nil,err}
@@ -438,27 +438,32 @@ func (s *Server) claimNextAssignment(w http.ResponseWriter,r *http.Request) {
 	var workerStatus string;var lastSeen sql.NullString;var capabilitiesJSON string
 	if err=tx.QueryRowContext(r.Context(),"SELECT status,last_seen_at,capabilities_json FROM workers WHERE id=?",workerID).Scan(&workerStatus,&lastSeen,&capabilitiesJSON);err!=nil||workerStatus!="active"{writeError(w,403,"worker_inactive","Worker is not active.",false);return}
 	if lastSeen.Valid{last,parseErr:=time.Parse(time.RFC3339Nano,lastSeen.String);if parseErr==nil&&time.Since(last)>time.Duration(s.cfg.WorkerOfflineSecs)*time.Second{writeError(w,409,"worker_offline","Worker heartbeat is stale; it cannot claim work.",true);return}}
-	rows,err:=tx.QueryContext(r.Context(),`SELECT a.id,a.title,a.instructions,a.workspace_id,a.agent_id,a.team_id,a.policy_tier,a.attempt,a.max_attempts,a.required_capabilities_json,a.resource_requirements_json,a.deadline_at
+	rows,err:=tx.QueryContext(r.Context(),`SELECT a.id,a.title,a.instructions,a.workspace_id,a.agent_id,a.team_id,a.policy_tier,a.attempt,a.max_attempts,a.required_capabilities_json,a.resource_requirements_json,a.deadline_at,a.secret_refs_json
 		FROM work_assignments a WHERE a.state='queued'
 		AND (a.agent_id IN (SELECT id FROM agents WHERE home_worker_id=? AND state='active')
 		OR a.team_id IN (SELECT tm.team_id FROM team_members tm JOIN agents ag ON ag.id=tm.agent_id WHERE ag.home_worker_id=? AND ag.state='active'))
 		ORDER BY CASE WHEN a.agent_id<>'' THEN 0 ELSE 1 END,a.created_at,a.id LIMIT 100`,workerID,workerID)
 	if err!=nil{writeError(w,500,"internal_error","Could not read queued Assignments.",true);return}
-	type candidate struct{id,title,instructions,workspace,agent,team,tier,caps,resources,deadline string;attempt,maxAttempts int}
+	type candidate struct{id,title,instructions,workspace,agent,team,tier,caps,resources,deadline,secretRefs string;attempt,maxAttempts int}
 	candidates:=[]candidate{}
-	for rows.Next(){var v candidate;if err=rows.Scan(&v.id,&v.title,&v.instructions,&v.workspace,&v.agent,&v.team,&v.tier,&v.attempt,&v.maxAttempts,&v.caps,&v.resources,&v.deadline);err!=nil{_=rows.Close();writeError(w,500,"internal_error","Could not decode queued Assignments.",true);return};candidates=append(candidates,v)}
+	for rows.Next(){var v candidate;if err=rows.Scan(&v.id,&v.title,&v.instructions,&v.workspace,&v.agent,&v.team,&v.tier,&v.attempt,&v.maxAttempts,&v.caps,&v.resources,&v.deadline,&v.secretRefs);err!=nil{_=rows.Close();writeError(w,500,"internal_error","Could not decode queued Assignments.",true);return};candidates=append(candidates,v)}
 	_=rows.Close()
 	var selected map[string]any
+	placementRejections:=[]map[string]any{}
 	for _,candidate:=range candidates{
 		if candidate.deadline!=""{deadline,e:=time.Parse(time.RFC3339Nano,candidate.deadline);if e==nil&&now.After(deadline){_,_=tx.ExecContext(r.Context(),"UPDATE work_assignments SET state='expired',updated_at=? WHERE id=? AND state='queued'",now.Format(time.RFC3339Nano),candidate.id);_=archiveTemporaryAgents(r.Context(),tx,candidate.id,now.Format(time.RFC3339Nano));_=insertAssignmentEvent(tx,r.Context(),candidate.id,"","deadline:"+candidate.id,"expired","system","server",map[string]any{"reason":"deadline_elapsed"});continue}}
-		if !workerMeetsRequirements(r.Context(),tx,workerID,capabilitiesJSON,candidate.caps,candidate.resources){continue}
+		eligible,placementReason:=workerMeetsRequirements(r.Context(),tx,workerID,capabilitiesJSON,candidate.id,candidate.workspace,candidate.secretRefs,candidate.caps,candidate.resources,time.Duration(s.cfg.WorkerOfflineSecs)*time.Second)
+		if !eligible {
+			placementRejections=append(placementRejections,map[string]any{"assignment_id":candidate.id,"worker_id":workerID,"eligible":false,"reason":placementReason})
+			continue
+		}
 		agentID:=candidate.agent
 		if agentID==""{_ = tx.QueryRowContext(r.Context(),`SELECT a.id FROM team_members tm JOIN agents a ON a.id=tm.agent_id WHERE tm.team_id=? AND a.home_worker_id=? AND a.state='active' ORDER BY tm.member_role='coordinator' DESC,a.created_at,a.id LIMIT 1`,candidate.team,workerID).Scan(&agentID)}
 		if agentID==""{continue}
 		var computerID string
 		_ = tx.QueryRowContext(r.Context(),"SELECT computer_id FROM agents WHERE id=? AND home_worker_id=?",agentID,workerID).Scan(&computerID)
 		leaseToken,e:=randomSecret();if e!=nil{writeError(w,500,"internal_error","Could not create Assignment lease.",true);return}
-		run,e:=insertRunAndClaim(r.Context(),tx,candidate.id,workerID,agentID,computerID,leaseToken,candidate.attempt+1)
+		run,e:=insertRunAndClaim(r.Context(),tx,candidate.id,workerID,agentID,computerID,leaseToken,candidate.attempt+1,placementReason)
 		if e==sql.ErrNoRows{continue};if e!=nil{writeError(w,500,"internal_error","Could not claim Assignment.",true);return}
 		workspace:=[]map[string]any{}
 		if candidate.workspace!=""{rr,qe:=tx.QueryContext(r.Context(),"SELECT id,kind,name,source,revision,access_mode,materialization,provenance_json,available_node_ids_json FROM workspace_resources WHERE workspace_id=? ORDER BY name COLLATE NOCASE",candidate.workspace);if qe==nil{for rr.Next(){var id,kind,name,source,revision,access,materialization,provenance,nodes string;if rr.Scan(&id,&kind,&name,&source,&revision,&access,&materialization,&provenance,&nodes)==nil{workspace=append(workspace,map[string]any{"id":id,"kind":kind,"name":name,"source":source,"revision":revision,"access_mode":access,"materialization":materialization,"provenance":decodeObject(provenance),"available_node_ids":decodeStringArray(nodes)})}};_=rr.Close()}}
@@ -467,33 +472,143 @@ func (s *Server) claimNextAssignment(w http.ResponseWriter,r *http.Request) {
 		var secretRefs []map[string]string
 		_ = json.Unmarshal([]byte(secretRefsJSON),&secretRefs)
 		if secretRefs==nil { secretRefs=[]map[string]string{} }
-		selected=map[string]any{"id":candidate.id,"title":candidate.title,"instructions":candidate.instructions,"workspace_id":candidate.workspace,"agent_id":agentID,"agent_home_computer_id":computerID,"team_id":candidate.team,"policy_tier":candidate.tier,"state":"claimed","workspace_resources":workspace,"required_capabilities":decodeStringArray(candidate.caps),"resource_requirements":decodeObject(candidate.resources),"secret_refs":secretRefs,"lease_token":leaseToken,"run":run}
+		selected=map[string]any{"id":candidate.id,"title":candidate.title,"instructions":candidate.instructions,"workspace_id":candidate.workspace,"agent_id":agentID,"agent_home_computer_id":computerID,"team_id":candidate.team,"policy_tier":candidate.tier,"state":"claimed","workspace_resources":workspace,"required_capabilities":decodeStringArray(candidate.caps),"resource_requirements":decodeObject(candidate.resources),"secret_refs":secretRefs,"placement_reason":placementReason,"lease_token":leaseToken,"run":run}
 		break
 	}
 	if err=tx.Commit();err!=nil{writeError(w,500,"internal_error","Could not commit Worker claim.",true);return}
-	writeJSON(w,200,map[string]any{"assignment":selected})
+	writeJSON(w,200,map[string]any{"assignment":selected,"placement_rejections":placementRejections})
 }
 
-func workerMeetsRequirements(ctx context.Context,tx *sql.Tx,workerID,capabilitiesJSON,requiredCapabilitiesJSON,requirementsJSON string)bool{
-	var required []string;_ = json.Unmarshal([]byte(requiredCapabilitiesJSON),&required)
+func workerMeetsRequirements(ctx context.Context,tx *sql.Tx,workerID,assignmentID,workspaceID,secretRefsJSON,capabilitiesJSON,requiredCapabilitiesJSON,requirementsJSON string,telemetryMaxAge time.Duration)(bool,string){
+	required:=[]string{}
+	if err:=json.Unmarshal([]byte(requiredCapabilitiesJSON),&required);err!=nil{return false,"required capability document is invalid"}
 	capabilities:=decodeObject(capabilitiesJSON)
-	for _,requiredCapability:=range required{if !containsStringRecursive(capabilities,requiredCapability){return false}}
-	requirements:=decodeObject(requirementsJSON)
-	var latest string
-	_ = tx.QueryRowContext(ctx,"SELECT telemetry_json FROM node_telemetry WHERE worker_id=? ORDER BY id DESC LIMIT 1",workerID).Scan(&latest)
-	telemetry:=decodeObject(latest)
-	for key,raw:=range requirements{
-		required,ok:=raw.(float64);if !ok||required<=0{continue}
-		field:=key
-		if key=="memory_bytes"{field="memory_available_bytes"}
-		if key=="disk_bytes"{field="storage_available_bytes"}
-		if key=="vram_bytes"{field="available_vram_bytes"}
-		available,ok:=telemetry[field].(float64)
-		if (key=="cpu_millicores"||key=="pids"){continue}
-		if !ok||available<required{return false}
+	for _,name:=range required{
+		if !containsStringRecursive(capabilities,name){return false,"Worker is missing required capability: "+name}
 	}
-	return true
+
+	var nodeID string
+	if err:=tx.QueryRowContext(ctx,"SELECT id FROM nodes WHERE worker_id=?",workerID).Scan(&nodeID);err!=nil{return false,"Worker has no enrolled Node identity"}
+
+	if workspaceID!=""{
+		rows,err:=tx.QueryContext(ctx,"SELECT kind,source,available_node_ids_json FROM workspace_resources WHERE workspace_id=? ORDER BY id",workspaceID)
+		if err!=nil{return false,"Workspace resource graph could not be inspected"}
+		for rows.Next(){
+			var kind,source,availableJSON string
+			if err:=rows.Scan(&kind,&source,&availableJSON);err!=nil{_=rows.Close();return false,"Workspace resource graph is unreadable"}
+			if kind=="local_folder"{
+				prefix:="worker://"+workerID+"/"
+				if !strings.HasPrefix(source,prefix){_=rows.Close();return false,"Worker-local folder is not materialized on this Worker"}
+				var availableNodes []string
+				if err:=json.Unmarshal([]byte(availableJSON),&availableNodes);err!=nil{_=rows.Close();return false,"local-folder availability metadata is invalid"}
+				if len(availableNodes)>0{
+					found:=false
+					for _,availableNode:=range availableNodes{if availableNode==nodeID{found=true;break}}
+					if !found{_=rows.Close();return false,"Workspace local folder is not declared available on this Node"}
+				}
+			}
+			if kind=="artifact"{_=rows.Close();return false,"Workspace artifact transfer is not available on this Worker yet"}
+		}
+		if err:=rows.Err();err!=nil{_=rows.Close();return false,"Workspace resource graph could not be read"}
+		_=rows.Close()
+	}
+
+	var secretRefs []struct{SecretRefID string `json:"secret_ref_id"`;Purpose string `json:"purpose"`}
+	if secretRefsJSON!=""{
+		if err:=json.Unmarshal([]byte(secretRefsJSON),&secretRefs);err!=nil{return false,"Assignment Secret Reference metadata is invalid"}
+	}
+	for _,ref:=range secretRefs{
+		var count int
+		err:=tx.QueryRowContext(ctx,`SELECT COUNT(*) FROM secret_grants g JOIN secrets s ON s.id=g.secret_id
+			WHERE g.secret_id=? AND g.scope_kind='assignment' AND g.scope_id=? AND g.purpose=?
+			AND s.revoked_at='' AND g.revoked_at='' AND (g.expires_at='' OR g.expires_at>?)`,
+			ref.SecretRefID,assignmentID,ref.Purpose,time.Now().UTC().Format(time.RFC3339Nano)).Scan(&count)
+		if err!=nil||count==0{return false,"Assignment Secret grant is missing, revoked, expired, or has the wrong purpose"}
+	}
+
+	requirements:=decodeObject(requirementsJSON)
+	resourceKeys:=[]string{"cpu_millicores","memory_bytes","disk_bytes","vram_bytes","pids"}
+	needsTelemetry:=false
+	for _,key:=range resourceKeys{
+		if value,ok:=requirements[key].(float64);ok&&value>0{needsTelemetry=true}
+	}
+	if !needsTelemetry{
+		return true,"eligible: Worker active and online; required capabilities, Workspace locality, and Assignment Secret grants verified; no live capacity constraint requested"
+	}
+
+	var telemetryJSON,sampledAt,receivedAt string
+	err:=tx.QueryRowContext(ctx,"SELECT telemetry_json,sampled_at,received_at FROM node_telemetry WHERE worker_id=? ORDER BY id DESC LIMIT 1",workerID).Scan(&telemetryJSON,&sampledAt,&receivedAt)
+	if err!=nil{return false,"live resource telemetry is unavailable; capacity-constrained work fails closed"}
+	received,err1:=time.Parse(time.RFC3339Nano,receivedAt)
+	sampled,err2:=time.Parse(time.RFC3339Nano,sampledAt)
+	now:=time.Now().UTC()
+	if err1!=nil||err2!=nil||received.After(now.Add(30*time.Second))||sampled.After(now.Add(30*time.Second))||
+		telemetryMaxAge<=0||now.Sub(received)>telemetryMaxAge||now.Sub(sampled)>telemetryMaxAge{
+		return false,"live resource telemetry is stale; capacity-constrained work fails closed"
+	}
+	telemetry:=decodeObject(telemetryJSON)
+	inventoryJSON:=""
+	if err:=tx.QueryRowContext(ctx,"SELECT inventory_json FROM node_inventory_snapshots WHERE worker_id=? ORDER BY id DESC LIMIT 1",workerID).Scan(&inventoryJSON);err!=nil{
+		return false,"static hardware inventory is unavailable for the requested resource constraints"
+	}
+	inventory:=decodeObject(inventoryJSON)
+	cpuInventory:=decodeJSONMap(jsonBytes(inventory["cpu"]))
+	logicalCores,ok:=cpuInventory["logical_cores"].(float64)
+	if value,needed:=requirements["cpu_millicores"].(float64);needed&&value>0{
+		if !ok||logicalCores<=0{return false,"static logical CPU core count is unknown"}
+		utilization,ok:=telemetry["cpu_utilization"].(float64)
+		if !ok||utilization<0||utilization>100{return false,"live CPU utilization is unavailable"}
+		var reserved int64
+		if err:=tx.QueryRowContext(ctx,"SELECT COALESCE(SUM(cpu_millicores),0) FROM resource_reservations WHERE worker_id=? AND status='active'",workerID).Scan(&reserved);err!=nil{return false,"active CPU reservations could not be read"}
+		available:=logicalCores*1000*(1-utilization/100)-float64(reserved)
+		if available<value{return false,fmt.Sprintf("insufficient CPU after active reservations: %.0f millicores available, %.0f required",available,value)}
+	}
+	if value,needed:=requirements["memory_bytes"].(float64);needed&&value>0{
+		available,ok:=telemetry["memory_available_bytes"].(float64)
+		if !ok{return false,"live available-memory telemetry is missing"}
+		var reserved int64
+		if err:=tx.QueryRowContext(ctx,"SELECT COALESCE(SUM(memory_bytes),0) FROM resource_reservations WHERE worker_id=? AND status='active'",workerID).Scan(&reserved);err!=nil{return false,"active memory reservations could not be read"}
+		if observed:=decodeJSONMap(jsonBytes(telemetry["reserved"]));observed["memory_bytes"]!=nil{
+			if v,ok:=observed["memory_bytes"].(float64);ok&&int64(v)>reserved{reserved=int64(v)}
+		}
+		available-=float64(reserved)
+		if available<value{return false,fmt.Sprintf("insufficient memory after active reservations: %.0f bytes available, %.0f required",available,value)}
+	}
+	if value,needed:=requirements["disk_bytes"].(float64);needed&&value>0{
+		available,ok:=telemetry["storage_available_bytes"].(float64)
+		if !ok{return false,"live available-storage telemetry is missing"}
+		var reserved int64
+		if err:=tx.QueryRowContext(ctx,"SELECT COALESCE(SUM(disk_bytes),0) FROM resource_reservations WHERE worker_id=? AND status='active'",workerID).Scan(&reserved);err!=nil{return false,"active disk reservations could not be read"}
+		if available-float64(reserved)<value{return false,fmt.Sprintf("insufficient disk after active reservations: %.0f bytes available, %.0f required",available-float64(reserved),value)}
+	}
+	if value,needed:=requirements["vram_bytes"].(float64);needed&&value>0{
+		gpus,ok:=telemetry["gpus"].([]any)
+		if !ok{return false,"live GPU availability telemetry is missing"}
+		available:=float64(0)
+		for _,raw:=range gpus{gpu,ok:=raw.(map[string]any);if !ok{continue};if v,ok:=gpu["available_vram_bytes"].(float64);ok{available+=v}}
+		var reserved int64
+		if err:=tx.QueryRowContext(ctx,"SELECT COALESCE(SUM(vram_bytes),0) FROM resource_reservations WHERE worker_id=? AND status='active'",workerID).Scan(&reserved);err!=nil{return false,"active VRAM reservations could not be read"}
+		available-=float64(reserved)
+		if available<value{return false,fmt.Sprintf("insufficient VRAM after active reservations: %.0f bytes available, %.0f required",available,value)}
+	}
+	if value,needed:=requirements["pids"].(float64);needed&&value>0{
+		var maxPIDs float64
+		found:=false
+		for _,raw:=range inventory["capabilities"].([]any){
+			capability,ok:=raw.(map[string]any);if !ok{continue}
+			constraints,ok:=capability["constraints"].(map[string]any);if !ok{continue}
+			if name,_:=capability["name"].(string);name=="computer.pids"{
+				if max,ok:=constraints["max_pids"].(float64);ok{maxPIDs=max;found=true}
+			}
+		}
+		if !found{return false,"Worker did not advertise a static PID capacity"}
+		var reserved int64
+		if err:=tx.QueryRowContext(ctx,"SELECT COUNT(*) FROM managed_computers WHERE worker_id=? AND kind='ephemeral' AND state IN ('created','running')",workerID).Scan(&reserved);err!=nil{return false,"active Computer count could not be read"}
+		if maxPIDs-float64(reserved)<value{return false,fmt.Sprintf("insufficient PID capacity: %.0f slots available, %.0f required",maxPIDs-float64(reserved),value)}
+	}
+	return true,"eligible: fresh telemetry confirms requested resources remain available after active reservations; hardware, Workspace, and Secret requirements satisfied"
 }
+
 
 func containsStringRecursive(value any,needle string)bool{
 	switch v:=value.(type){
