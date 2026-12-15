@@ -802,12 +802,14 @@ func (s *Server) completeAssignment(w http.ResponseWriter,r *http.Request){
 	if _,err=tx.ExecContext(r.Context(),"UPDATE work_runs SET state='completed',result_json=?,finished_at=?,updated_at=? WHERE id=?",jsonBytes(input.Result),now,now,runID);err!=nil{writeError(w,500,"internal_error","Could not complete run history.",true);return}
 	for _,artifact:=range input.Artifacts{id,_:=randomID("art");_,err=tx.ExecContext(r.Context(),`INSERT INTO work_artifacts(id,assignment_id,run_id,worker_id,name,media_type,relative_path,checksum_sha256,size_bytes,provenance_json,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
 		id,assignmentID,runID,workerID,artifact.Name,artifact.MediaType,artifact.RelativePath,artifact.Checksum,artifact.Size,jsonBytes(map[string]any{"worker_id":workerID,"run_id":runID}),now);if err!=nil{writeError(w,500,"internal_error","Could not record artifact metadata.",true);return}}
+	var artifactCount int
+	if err=tx.QueryRowContext(r.Context(),"SELECT COUNT(*) FROM work_artifacts WHERE assignment_id=?",assignmentID).Scan(&artifactCount);err!=nil{writeError(w,500,"internal_error","Could not count Assignment artifacts.",true);return}
 	_,_=tx.ExecContext(r.Context(),"UPDATE resource_reservations SET status='released',released_at=? WHERE assignment_id=? AND status='active'",now,assignmentID)
 	if err=archiveTemporaryAgents(r.Context(),tx,assignmentID,now);err!=nil{writeError(w,500,"internal_error","Could not archive temporary Agents owned by the completed Assignment.",true);return}
-	_=insertAssignmentEvent(tx,r.Context(),assignmentID,runID,"run-complete:"+runID,"assignment.succeeded","worker",workerID,map[string]any{"artifact_count":len(input.Artifacts)})
+	_=insertAssignmentEvent(tx,r.Context(),assignmentID,runID,"run-complete:"+runID,"assignment.succeeded","worker",workerID,map[string]any{"artifact_count":artifactCount})
 	if err=tx.Commit();err!=nil{writeError(w,500,"internal_error","Could not commit Assignment completion.",true);return}
-	s.recordAudit("worker",workerID,"assignment.succeeded",assignmentID,map[string]any{"run_id":runID,"artifact_count":len(input.Artifacts)})
-	writeJSON(w,200,map[string]any{"assignment_id":assignmentID,"run_id":runID,"state":"succeeded","artifacts":len(input.Artifacts)})
+	s.recordAudit("worker",workerID,"assignment.succeeded",assignmentID,map[string]any{"run_id":runID,"artifact_count":artifactCount})
+	writeJSON(w,200,map[string]any{"assignment_id":assignmentID,"run_id":runID,"state":"succeeded","artifacts":artifactCount})
 }
 
 func (s *Server) failAssignment(w http.ResponseWriter,r *http.Request){
