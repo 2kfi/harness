@@ -31,6 +31,7 @@ All routes use the existing authenticated admin middleware and existing JSON err
 
 | Method | Route | Purpose |
 |---|---|---|
+| GET | `/v1/admin/computers` | List registered Worker Computers without host paths |
 | GET, POST | `/v1/admin/agents` | List/create Agent identities |
 | PATCH | `/v1/admin/agents/{id}` | Edit friendly name, role, and description |
 | PATCH | `/v1/admin/agents/{id}/state` | Activate, pause, or archive an Agent |
@@ -56,7 +57,7 @@ All routes require the enrolled Worker's bearer credential.
 | Method | Route | Purpose |
 |---|---|---|
 | POST | `/v1/worker/assignments/next` | Claim the next eligible queued Assignment |
-| POST | `/v1/worker/computers` | Register a Computer bound to Worker/Assignment |
+| POST | `/v1/worker/computers` | Register a Computer bound to Worker/Assignment; persistent Agent homes may be registered without an Assignment |
 | POST | `/v1/worker/assignments/{id}/lease` | Renew a lease |
 | POST | `/v1/worker/assignments/{id}/start` | Start the claimed Run |
 | POST | `/v1/worker/assignments/{id}/events` | Append idempotent Run events |
@@ -82,6 +83,8 @@ A Run is one execution attempt under an Assignment. The Server pins the Worker's
 The initial scheduler evaluates active Worker status, heartbeat freshness, Agent home Worker or Team membership, reported capability requirements, and declared resource requirements. It records a placement reason and resource reservation. This is a first-fit capability-aware scheduler, not a cost optimizer or globally optimal bin-packer. Resource reservations and telemetry are separate concepts.
 
 ## Workspace materialization
+
+Persistent Agent Computers are registered by the Worker and visible to operators through `/v1/admin/computers`. When an Assignment targets an Agent with a persistent Computer, the claim includes that Computer ID; the Worker mounts the validated persistent home read/write at `/agent-home` inside the disposable task Computer. Task Computer removal does not remove the persistent home. The Worker accepts only a persistent Computer record created by its own managed Computer manager, never an arbitrary host path.
 
 The Worker currently supports:
 - Git repositories over credential-free HTTPS, cloned into a task workspace with protocol restrictions and detached revision checkout.
