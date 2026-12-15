@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { collectAIOutArtifacts } from "../src/worker/artifact-collector.js";
 import type { HarnessConfig } from "../src/config.js";
 import type { AgentRunResult } from "../src/agent/runtime.js";
 import type { ComputerRecord } from "../src/worker/computers/types.js";
@@ -85,7 +86,8 @@ test("Worker resolves Assignment-scoped python-kaggle Secret and injects it only
 
   const target=assignment();
   const computer=fakeComputerManager(root);
-  const requests:Array<{path:string;body?:Record<string,unknown>;authorization?:string}>=[];
+  const requests:Array<{path:string;body?:Record<string,unknown>;authorization?:string;headers:Record<string,string>}>=[];
+  const artifactBodies:Buffer[]=[];
   let claimCount=0;
   let completed!:()=>void;
   const completion=new Promise<void>(resolve=>{completed=resolve;});
@@ -93,10 +95,14 @@ test("Worker resolves Assignment-scoped python-kaggle Secret and injects it only
     const url=new URL(String(input));
     const body=typeof init?.body==="string"?JSON.parse(init.body) as Record<string,unknown>:undefined;
     const headers=(init?.headers??{}) as Record<string,string>;
-    requests.push({path:url.pathname,body,authorization:headers.authorization});
+    requests.push({path:url.pathname,body,authorization:headers.authorization,headers});
     if(url.pathname==="/v1/worker/assignments/next"){
       claimCount++;
       return new Response(JSON.stringify({assignment:claimCount===1?target:null}),{status:200});
+    }
+    if(url.pathname.endsWith("/artifacts")){
+      artifactBodies.push(Buffer.from(init?.body as Uint8Array));
+      return new Response(JSON.stringify({id:"art_fake_report"}),{status:201,headers:{"content-type":"application/json"}});
     }
     if(url.pathname==="/v1/worker/secrets/resolve"){
       assert.equal(headers.authorization,"Bearer fake-worker-credential");
@@ -116,11 +122,13 @@ test("Worker resolves Assignment-scoped python-kaggle Secret and injects it only
     const agent=await startWorkerAssignmentAgent({
       config:config(root),computerManager:computer.manager,
       identityPath,fetcher,pollIntervalMs:60_000,
-      runtimeFactory:(_signal,_executor)=>{
+      runtimeFactory:(_signal,_executor,workspaceRoot)=>{
         // The runtime receives only the normal Computer command interface, never secret values.
         assert.ok(!JSON.stringify(_executor).includes(fakeCredential));
         return {run:async(task:string):Promise<AgentRunResult>=>{
           assert.ok(!task.includes(fakeCredential),"credential must not enter Agent context");
+          await fs.mkdir(path.join(workspaceRoot,"AI_out"),{recursive:true});
+          await fs.writeFile(path.join(workspaceRoot,"AI_out","kaggle-report.md"),"KAGGLE_TOKEN="+fakeCredential+"\nEnvironment prepared.");
           return {sessionId:"run_kaggle_test",text:"Environment prepared.",toolCalls:0};
         }};
       },
@@ -139,7 +147,12 @@ test("Worker resolves Assignment-scoped python-kaggle Secret and injects it only
     assert.equal(secretRequests[0]!.body?.["validate_only"],true);
     assert.equal(secretRequests[1]!.body?.["validate_only"],false);
     assert.ok(requests.some(request=>request.path.endsWith("/start")));
+    assert.ok(requests.some(request=>request.path.endsWith("/artifacts")));
     assert.ok(requests.some(request=>request.path.endsWith("/complete")));
+    assert.equal(artifactBodies.length,1);
+    assert.ok(artifactBodies[0]!.toString("utf8").includes("[REDACTED]"));
+    assert.ok(!artifactBodies[0]!.toString("utf8").includes(fakeCredential));
+    assert.equal(requests.find(request=>request.path.endsWith("/artifacts"))?.headers["x-harness-artifact-path"],"AI_out/kaggle-report.md");
     assert.ok(requests.every(request=>!JSON.stringify(request.body??{}).includes(fakeCredential)));
   }finally{
     await fs.rm(root,{recursive:true,force:true});
@@ -184,4 +197,18 @@ test("Worker fails closed when Assignment Secret authorization is revoked or una
   }finally{
     await fs.rm(root,{recursive:true,force:true});
   }
+});
+
+
+test("AI_out artifact collector redacts secrets and rejects symbolic links",async()=>{
+  const root=await fs.mkdtemp(path.join(os.tmpdir(),"harness-ai-out-redaction-"));
+  try{
+    await fs.mkdir(path.join(root,"AI_out"),{recursive:true});
+    await fs.writeFile(path.join(root,"AI_out","report.md"),"token=fake-kaggle-token-never-log");
+    const artifacts=await collectAIOutArtifacts(root,[fakeCredential]);
+    assert.equal(artifacts.length,1);
+    assert.ok(artifacts[0]!.content.toString("utf8").includes("[REDACTED]"));
+    await fs.symlink(path.join(root,"AI_out","report.md"),path.join(root,"AI_out","linked-report.md"));
+    await assert.rejects(()=>collectAIOutArtifacts(root,[fakeCredential]),/symbolic link/);
+  }finally{await fs.rm(root,{recursive:true,force:true});}
 });
