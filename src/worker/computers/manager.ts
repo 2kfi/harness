@@ -137,7 +137,7 @@ function validateSecretEnvironment(secrets:Record<string,string>|undefined,kind:
   let totalBytes=0;
   for(const [key,value] of entries) {
     if(!/^[A-Z][A-Z0-9_]{0,63}$/.test(key) || BLOCKED_SECRET_ENVIRONMENT_KEYS.has(key) ||
-      typeof value!=="string" || !value || /[\\r\\n\\0]/.test(value) || Buffer.byteLength(value,"utf8")>64*1024) {
+      typeof value!=="string" || !value || /[\r\n\0]/.test(value) || Buffer.byteLength(value,"utf8")>64*1024) {
       throw new ComputerRuntimeError("COMPUTER_SECRET_ENV_INVALID","A workload secret has an invalid environment name or value.");
     }
     totalBytes+=Buffer.byteLength(key,"utf8")+Buffer.byteLength(value,"utf8")+2;
@@ -222,7 +222,7 @@ export class ManagedComputerManager implements ComputerManager,ComputerCommandEx
     const secretEntries=Object.entries(secrets);
     if(secretEntries.length) {
       envFile=path.join(this.metadataDirectory,record.id+"-"+randomUUID()+".env");
-      const contents=secretEntries.map(([key,value])=>key+"="+value).join("\\n")+"\\n";
+      const contents=secretEntries.map(([key,value])=>key+"="+value).join("\n")+"\n";
       try {
         await fs.writeFile(envFile,contents,{mode:0o600,flag:"wx"});
         try { await fs.chmod(envFile,0o600); } catch { /* Directory ACLs supersede POSIX mode bits. */ }
@@ -394,7 +394,12 @@ export class ManagedComputerManager implements ComputerManager,ComputerCommandEx
   async runCommand(input:ComputerCommand):Promise<ComputerCommandResult> {
     const records=(await this.list()).filter(record=>record.state==="running");
     if(records.length!==1) throw new ComputerRuntimeError("COMPUTER_SELECTION_REQUIRED","A run must be bound to exactly one managed Computer before command execution.");
-    const record=records[0]!;
+    return this.runCommandIn(records[0]!.id,input);
+  }
+
+  async runCommandIn(id:string,input:ComputerCommand):Promise<ComputerCommandResult> {
+    const record=await this.readRecord(id);
+    if(record.state!=="running") throw new ComputerRuntimeError("COMPUTER_NOT_RUNNING","Managed Computer is not running.");
     const cwd=input.cwd ?? "/workspace";
     const normalized=path.posix.normalize(cwd);
     if((normalized!=="/workspace" && !normalized.startsWith("/workspace/")) ||
@@ -409,20 +414,5 @@ export class ManagedComputerManager implements ComputerManager,ComputerCommandEx
       ...(input.signal?{signal:input.signal}:{}),
     });
     return redactComputerOutput(result,this.activeSecretValues.get(id) ?? []);
-  }
-
-  async runCommandIn(id:string,input:ComputerCommand):Promise<ComputerCommandResult> {
-    const record=await this.readRecord(id);
-    if(record.state!=="running") throw new ComputerRuntimeError("COMPUTER_NOT_RUNNING","Managed Computer is not running.");
-    const cwd=input.cwd ?? "/workspace";
-    const normalized=path.posix.normalize(cwd);
-    if((normalized!=="/workspace" && !normalized.startsWith("/workspace/")) ||
-      normalized!==cwd || cwd.includes("\0")) {
-      throw new ComputerRuntimeError("COMPUTER_PATH_DENIED","Computer command working directory must remain inside /workspace.");
-    }
-    return this.runtime.exec("harness-"+record.id,["sh","-lc",input.command],{
-      cwd,timeoutMs:Math.max(1000,Math.min(input.timeoutMs ?? record.resources.timeoutMs,record.resources.timeoutMs)),
-      ...(input.signal?{signal:input.signal}:{}),
-    });
   }
 }
