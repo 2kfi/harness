@@ -122,6 +122,35 @@ function validateResourceLimits(input:Partial<ComputerRecord["resources"]>|undef
   return result;
 }
 
+const BLOCKED_SECRET_ENVIRONMENT_KEYS = new Set([
+  "PATH","HOME","PWD","IFS","SHELL","LD_PRELOAD","LD_LIBRARY_PATH","NODE_OPTIONS",
+  "PYTHONPATH","PYTHONHOME","BASH_ENV","ENV","DOCKER_HOST","HARNESS_HOME",
+  "HARNESS_SERVER_ENROLLMENT_TOKEN","HARNESS_CONTROL_PLANE_TOKEN",
+]);
+
+function validateSecretEnvironment(secrets:Record<string,string>|undefined,kind:ComputerRecord["kind"]):Record<string,string> {
+  const values=secrets ?? {};
+  const entries=Object.entries(values);
+  if(entries.length && kind!=="ephemeral_task") {
+    throw new ComputerRuntimeError("COMPUTER_SECRET_SCOPE_INVALID","Workload secrets may only be injected into disposable task Computers.");
+  }
+  let totalBytes=0;
+  for(const [key,value] of entries) {
+    if(!/^[A-Z][A-Z0-9_]{0,63}$/.test(key) || BLOCKED_SECRET_ENVIRONMENT_KEYS.has(key) ||
+      typeof value!=="string" || !value || /[\\r\\n\\0]/.test(value) || Buffer.byteLength(value,"utf8")>64*1024) {
+      throw new ComputerRuntimeError("COMPUTER_SECRET_ENV_INVALID","A workload secret has an invalid environment name or value.");
+    }
+    totalBytes+=Buffer.byteLength(key,"utf8")+Buffer.byteLength(value,"utf8")+2;
+  }
+  if(totalBytes>256*1024) throw new ComputerRuntimeError("COMPUTER_SECRET_ENV_TOO_LARGE","Workload secret environment exceeds the configured limit.");
+  return Object.fromEntries(entries);
+}
+
+function redactComputerOutput(result:ComputerCommandResult,secrets:string[]):ComputerCommandResult {
+  const redact=(input:string)=>secrets.reduce((value,secret)=>secret?value.split(secret).join("[REDACTED]"):value,input);
+  return {...result,stdout:redact(result.stdout),stderr:redact(result.stderr)};
+}
+
 function safeName(name:string):string {
   const value=name.trim().toLowerCase().replace(/[^a-z0-9-]+/g,"-").replace(/^-+|-+$/g,"").slice(0,48);
   return value || "computer";
@@ -132,6 +161,7 @@ export class ManagedComputerManager implements ComputerManager,ComputerCommandEx
   private readonly homesDirectory:string;
   private readonly cacheDirectory:string;
   private readonly allowedImages:Set<string>;
+  private readonly activeSecretValues=new Map<string,string[]>();
 
   constructor(
     private readonly runtime:ContainerRuntime,
@@ -183,10 +213,22 @@ export class ManagedComputerManager implements ComputerManager,ComputerCommandEx
     await fs.rename(temporary,destination);
   }
 
-  private async createContainer(record:ComputerRecord):Promise<string> {
+  private async createContainer(record:ComputerRecord,secrets:Record<string,string>={}):Promise<string> {
     const info=await this.runtime.info();
     if(!info.available || (this.options.requireRootless ?? true)&&!info.rootless) {
       throw new ComputerRuntimeError("ROOTLESS_RUNTIME_REQUIRED","A rootless Docker runtime is required for managed computers.");
+    }
+    let envFile:string|undefined;
+    const secretEntries=Object.entries(secrets);
+    if(secretEntries.length) {
+      envFile=path.join(this.metadataDirectory,record.id+"-"+randomUUID()+".env");
+      const contents=secretEntries.map(([key,value])=>key+"="+value).join("\\n")+"\\n";
+      try {
+        await fs.writeFile(envFile,contents,{mode:0o600,flag:"wx"});
+        try { await fs.chmod(envFile,0o600); } catch { /* Directory ACLs supersede POSIX mode bits. */ }
+      } catch(error) {
+        throw new ComputerRuntimeError("COMPUTER_SECRET_FILE_FAILED","Could not prepare protected workload environment.");
+      }
     }
     const args=[
       "--name","harness-"+record.id,
@@ -207,11 +249,16 @@ export class ManagedComputerManager implements ComputerManager,ComputerCommandEx
       "--mount","type=bind,src="+this.cachePath("pip")+",dst=/cache/pip",
       "--mount","type=bind,src="+this.cachePath("npm")+",dst=/cache/npm",
       "--mount","type=bind,src="+this.cachePath("go")+",dst=/cache/go",
+      ...(envFile?["--env-file",envFile]:[]),
       "--workdir","/workspace",
       record.image,
       "sleep","infinity",
     ];
-    return this.runtime.create(args);
+    try {
+      return await this.runtime.create(args);
+    } finally {
+      if(envFile) await fs.rm(envFile,{force:true}).catch(()=>undefined);
+    }
   }
 
   async create(input:CreateComputerInput):Promise<ComputerRecord> {
@@ -220,6 +267,7 @@ export class ManagedComputerManager implements ComputerManager,ComputerCommandEx
     if(!info.available || (this.options.requireRootless ?? true)&&!info.rootless) throw new ComputerRuntimeError("ROOTLESS_RUNTIME_REQUIRED","A rootless Docker runtime is required for managed computers.");
     const id="cmp_"+randomUUID();
     const workspacePath=this.homePath(id);
+    const secrets=validateSecretEnvironment(input.secrets,input.kind);
     const resources=validateResourceLimits(input.resources,this.options);
     await fs.mkdir(workspacePath,{recursive:false,mode:0o700});
     for(const name of ["pip","npm","go"]) await fs.mkdir(this.cachePath(name),{recursive:true,mode:0o700});
@@ -227,15 +275,18 @@ export class ManagedComputerManager implements ComputerManager,ComputerCommandEx
     const record:ComputerRecord={
       id,name:safeName(input.name),kind:input.kind,state:"created",image:input.image,
       createdAt:now,updatedAt:now,workspacePath,resources,networkPolicy:"none",rootless:true,
+      ...(Object.keys(secrets).length?{requiredSecretEnvironmentKeys:Object.keys(secrets).sort()}:{})
     };
     try {
-      const containerId=await this.createContainer(record);
+      const containerId=await this.createContainer(record,secrets);
       await this.runtime.start(containerId);
       record.state="running";
       record.updatedAt=new Date().toISOString();
       await this.writeRecord(record);
+      this.activeSecretValues.set(id,Object.values(secrets));
       return record;
     } catch(error) {
+      this.activeSecretValues.delete(id);
       await fs.rm(workspacePath,{recursive:true,force:true});
       throw error;
     }
@@ -251,13 +302,28 @@ export class ManagedComputerManager implements ComputerManager,ComputerCommandEx
     return record;
   }
 
-  async start(id:string):Promise<ComputerRecord> {
+  async start(id:string,secrets:Record<string,string>={}):Promise<ComputerRecord> {
     const record=await this.readRecord(id);
-    try { await this.runtime.start("harness-"+id); }
-    catch { 
-      const replacement=await this.createContainer(record);
-      await this.runtime.start(replacement);
+    const resolved=validateSecretEnvironment(secrets,record.kind);
+    const required=record.requiredSecretEnvironmentKeys ?? [];
+    if(required.length && required.some(key=>!(key in resolved))) {
+      throw new ComputerRuntimeError("COMPUTER_SECRET_REFRESH_REQUIRED","This Computer requires its scoped workload secrets to be re-resolved before it can start.");
     }
+    if(required.length) {
+      // Recreate secret-bearing task containers so rotated/revoked credentials
+      // are never silently reused from an earlier container configuration.
+      try { await this.runtime.stop("harness-"+id,5); } catch { /* Removal below remains authoritative. */ }
+      try { await this.runtime.remove("harness-"+id,true); } catch(error) { if(!isMissingContainer(error)) throw error; }
+      const replacement=await this.createContainer(record,resolved);
+      await this.runtime.start(replacement);
+    } else {
+      try { await this.runtime.start("harness-"+id); }
+      catch {
+        const replacement=await this.createContainer(record);
+        await this.runtime.start(replacement);
+      }
+    }
+    this.activeSecretValues.set(id,Object.values(resolved));
     record.state="running";record.updatedAt=new Date().toISOString();
     await this.writeRecord(record);
     return record;
@@ -271,17 +337,23 @@ export class ManagedComputerManager implements ComputerManager,ComputerCommandEx
     return record;
   }
 
-  async reset(id:string):Promise<ComputerRecord> { return this.rebuild(id); }
+  async reset(id:string,secrets:Record<string,string>={}):Promise<ComputerRecord> { return this.rebuild(id,secrets); }
 
-  async rebuild(id:string):Promise<ComputerRecord> {
+  async rebuild(id:string,secrets:Record<string,string>={}):Promise<ComputerRecord> {
     const record=await this.readRecord(id);
+    const resolved=validateSecretEnvironment(secrets,record.kind);
+    const required=record.requiredSecretEnvironmentKeys ?? [];
+    if(required.length && required.some(key=>!(key in resolved))) {
+      throw new ComputerRuntimeError("COMPUTER_SECRET_REFRESH_REQUIRED","This Computer requires its scoped workload secrets to be re-resolved before it can be rebuilt.");
+    }
     try { await this.runtime.stop("harness-"+id,5); } catch(error) {
       if(!isMissingContainer(error)) { /* force removal below remains authoritative */ }
     }
     try { await this.runtime.remove("harness-"+id,true); }
     catch(error) { if(!isMissingContainer(error)) throw error; }
-    const newID=await this.createContainer(record);
+    const newID=await this.createContainer(record,resolved);
     await this.runtime.start(newID);
+    this.activeSecretValues.set(id,Object.values(resolved));
     record.state="running";record.updatedAt=new Date().toISOString();
     await this.writeRecord(record);
     return record;
@@ -296,6 +368,7 @@ export class ManagedComputerManager implements ComputerManager,ComputerCommandEx
     }
     try { await this.runtime.remove("harness-"+id,true); }
     catch(error) { if(!isMissingContainer(error)) throw error; }
+    this.activeSecretValues.delete(id);
     if(record.kind==="persistent_agent" && options.purgePersistentState!==true) {
       // Keep the identity/home record recoverable. A later start/rebuild recreates
       // only the container while preserving the separately managed home.
@@ -328,10 +401,14 @@ export class ManagedComputerManager implements ComputerManager,ComputerCommandEx
       normalized!==cwd || cwd.includes("\0")) {
       throw new ComputerRuntimeError("COMPUTER_PATH_DENIED","Computer command working directory must remain inside /workspace.");
     }
-    return this.runtime.exec("harness-"+record.id,["sh","-lc",input.command],{
+    if((record.requiredSecretEnvironmentKeys?.length ?? 0)>0 && !this.activeSecretValues.has(id)) {
+      throw new ComputerRuntimeError("COMPUTER_SECRET_REFRESH_REQUIRED","Secret-bearing Computer must be re-authorized after Worker restart before commands can run.");
+    }
+    const result=await this.runtime.exec("harness-"+record.id,["sh","-lc",input.command],{
       cwd,timeoutMs:Math.max(1000,Math.min(input.timeoutMs ?? record.resources.timeoutMs,record.resources.timeoutMs)),
       ...(input.signal?{signal:input.signal}:{}),
     });
+    return redactComputerOutput(result,this.activeSecretValues.get(id) ?? []);
   }
 
   async runCommandIn(id:string,input:ComputerCommand):Promise<ComputerCommandResult> {
