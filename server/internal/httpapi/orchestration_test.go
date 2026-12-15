@@ -1,0 +1,216 @@
+package httpapi
+
+import (
+	"encoding/json"
+	"net/http"
+	"testing"
+	"time"
+)
+
+type orchestrationWorker struct {
+	id string
+	nodeID string
+	credential string
+}
+
+func enrollOrchestrationWorker(t *testing.T,serverURL string,client *http.Client,admin testSession,name string) orchestrationWorker {
+	t.Helper()
+	response,payload:=requestJSON(t,client,serverURL+"/v1/admin/enrollment-tokens",http.MethodPost,map[string]any{},admin.cookie,admin.csrf,"")
+	if response.StatusCode!=http.StatusCreated { t.Fatalf("create enrollment token: status=%d body=%v",response.StatusCode,payload) }
+	token,_:=payload["token"].(string)
+	response,payload=requestJSON(t,client,serverURL+"/v1/workers/enroll",http.MethodPost,map[string]any{
+		"enrollment_token":token,"display_name":name,
+		"inventory":map[string]any{"worker_version":"0.3.0","capabilities":[]string{"sessions","runs","worker-api-v1","node-inventory"},"mcp_servers":[]any{},"skills":[]any{}},
+	},nil,"","")
+	if response.StatusCode!=http.StatusCreated { t.Fatalf("enroll %s: status=%d body=%v",name,response.StatusCode,payload) }
+	worker,_:=payload["worker_id"].(string);node,_:=payload["node_id"].(string);credential,_:=payload["credential"].(string)
+	if worker==""||node==""||credential=="" { t.Fatalf("enrollment response incomplete: %v",payload) }
+	return orchestrationWorker{id:worker,nodeID:node,credential:credential}
+}
+
+func createOrchestrationAgent(t *testing.T,serverURL string,client *http.Client,admin testSession,worker orchestrationWorker,name,role string) string {
+	t.Helper()
+	response,payload:=requestJSON(t,client,serverURL+"/v1/admin/agents",http.MethodPost,map[string]any{
+		"name":name,"role":role,"description":"Created by the orchestration integration test.",
+		"kind":"permanent","home_node_id":worker.nodeID,"home_worker_id":worker.id,"policy_tier":"routine",
+	},admin.cookie,admin.csrf,"")
+	if response.StatusCode!=http.StatusCreated { t.Fatalf("create Agent %s: status=%d body=%v",name,response.StatusCode,payload) }
+	id,_:=payload["id"].(string);if id==""{t.Fatalf("Agent ID missing: %v",payload)}
+	return id
+}
+
+func orchestrationAdminRequest(t *testing.T,client *http.Client,serverURL string,admin testSession,route,method string,body any)(*http.Response,map[string]any){
+	t.Helper()
+	return requestJSON(t,client,serverURL+route,method,body,admin.cookie,admin.csrf,"")
+}
+
+func TestWorkAssignmentClaimLeaseEventAndArtifactLifecycle(t *testing.T) {
+	server,db,admin:=newTestServer(t)
+	client:=server.Client()
+	worker:=enrollOrchestrationWorker(t,server.URL,client,admin,"Debnet")
+	agentID:=createOrchestrationAgent(t,server.URL,client,admin,worker,"James","Security Engineer")
+
+	response,payload:=orchestrationAdminRequest(t,client,server.URL,admin,"/v1/admin/workspaces",http.MethodPost,map[string]any{
+		"name":"llm-pico security audit","description":"Security review workspace","agent_ids":[]string{agentID},
+	})
+	if response.StatusCode!=http.StatusCreated { t.Fatalf("create Workspace: status=%d body=%v",response.StatusCode,payload) }
+	workspaceID,_:=payload["id"].(string)
+	response,payload=orchestrationAdminRequest(t,client,server.URL,admin,"/v1/admin/workspaces/"+workspaceID+"/resources",http.MethodPost,map[string]any{
+		"kind":"git_repository","name":"llm-pico","source":"https://github.com/2kfi/llm-pico.git",
+		"revision":"main","access_mode":"read_write","materialization":"git_clone",
+		"provenance":map[string]string{"repository":"2kfi/llm-pico"},
+		"available_node_ids":[]string{worker.nodeID},
+	})
+	if response.StatusCode!=http.StatusCreated { t.Fatalf("add Git resource: status=%d body=%v",response.StatusCode,payload) }
+
+	assignmentInput:=map[string]any{
+		"title":"Security audit of llm-pico","instructions":"Review the repository and report concrete security findings.",
+		"workspace_id":workspaceID,"agent_id":agentID,"policy_tier":"routine","max_attempts":2,
+		"idempotency_key":"llm-pico-audit-001",
+		"required_capabilities":[]string{"worker-api-v1"},
+		"resource_requirements":map[string]int64{},
+	}
+	response,payload=orchestrationAdminRequest(t,client,server.URL,admin,"/v1/admin/work-assignments",http.MethodPost,assignmentInput)
+	if response.StatusCode!=http.StatusCreated { t.Fatalf("create Assignment: status=%d body=%v",response.StatusCode,payload) }
+	assignmentID,_:=payload["id"].(string)
+	response,replay:=orchestrationAdminRequest(t,client,server.URL,admin,"/v1/admin/work-assignments",http.MethodPost,assignmentInput)
+	if response.StatusCode!=http.StatusOK||replay["id"]!=assignmentID||replay["idempotent_replay"]!=true {
+		t.Fatalf("idempotent Assignment retry: status=%d body=%v",response.StatusCode,replay)
+	}
+
+	response,payload=requestJSON(t,client,server.URL+"/v1/worker/assignments/next",http.MethodPost,map[string]any{},nil,"",worker.credential)
+	if response.StatusCode!=http.StatusOK { t.Fatalf("claim next Assignment: status=%d body=%v",response.StatusCode,payload) }
+	claimed,ok:=payload["assignment"].(map[string]any)
+	if !ok { t.Fatalf("Worker did not receive a queued Assignment: %v",payload) }
+	if claimed["id"]!=assignmentID||claimed["agent_id"]!=agentID||claimed["policy_tier"]!="routine" { t.Fatalf("claim target/provenance mismatch: %v",claimed) }
+	leaseToken,_:=claimed["lease_token"].(string)
+	run,ok:=claimed["run"].(map[string]any);if !ok||leaseToken=="" { t.Fatalf("claim omitted Run or lease: %v",claimed) }
+	runID,_:=run["run_id"].(string);if runID=="" { t.Fatalf("claim omitted Run ID: %v",run) }
+	workspaceResources,ok:=claimed["workspace_resources"].([]any)
+	if !ok||len(workspaceResources)!=1 { t.Fatalf("claim omitted Workspace resource graph: %v",claimed) }
+
+	response,payload=requestJSON(t,client,server.URL+"/v1/worker/assignments/"+assignmentID+"/start",http.MethodPost,map[string]any{
+		"lease_token":leaseToken,"local_run_id":"local-run-1",
+	},nil,"",worker.credential)
+	if response.StatusCode!=http.StatusOK { t.Fatalf("start Assignment: status=%d body=%v",response.StatusCode,payload) }
+
+	event:=map[string]any{"event_id":"tool-start-1","type":"tool.started","payload":map[string]any{"tool":"repository_scan","step":1}}
+	response,payload=requestJSON(t,client,server.URL+"/v1/worker/assignments/"+assignmentID+"/events",http.MethodPost,map[string]any{
+		"lease_token":leaseToken,"events":[]any{event,event},
+	},nil,"",worker.credential)
+	if response.StatusCode!=http.StatusAccepted { t.Fatalf("append idempotent events: status=%d body=%v",response.StatusCode,payload) }
+	var eventCount int
+	if err:=db.DB.QueryRow("SELECT COUNT(*) FROM assignment_events WHERE assignment_id=? AND event_key='tool-start-1'",assignmentID).Scan(&eventCount);err!=nil||eventCount!=1 {
+		t.Fatalf("duplicate Worker event was not idempotent: count=%d err=%v",eventCount,err)
+	}
+
+	response,payload=requestJSON(t,client,server.URL+"/v1/worker/assignments/"+assignmentID+"/complete",http.MethodPost,map[string]any{
+		"lease_token":leaseToken,
+		"result":map[string]any{"summary":"No critical issues found in the test fixture.","findings":0},
+		"artifacts":[]any{map[string]any{"name":"audit-report.md","media_type":"text/markdown","relative_path":"reports/audit-report.md","checksum_sha256":"abc123","size_bytes":512}},
+	},nil,"",worker.credential)
+	if response.StatusCode!=http.StatusOK||payload["state"]!="succeeded" { t.Fatalf("complete Assignment: status=%d body=%v",response.StatusCode,payload) }
+
+	response,payload=orchestrationAdminRequest(t,client,server.URL,admin,"/v1/admin/work-assignments",http.MethodGet,map[string]any{})
+	if response.StatusCode!=http.StatusOK { t.Fatalf("list Assignments: status=%d body=%v",response.StatusCode,payload) }
+	items,ok:=payload["assignments"].([]any);if !ok||len(items)!=1 { t.Fatalf("Assignment history missing: %v",payload) }
+	item:=items[0].(map[string]any)
+	if item["id"]!=assignmentID||item["state"]!="succeeded"||item["attempt"]!=float64(1) { t.Fatalf("terminal Assignment state incorrect: %v",item) }
+	var reservations int
+	if err:=db.DB.QueryRow("SELECT COUNT(*) FROM resource_reservations WHERE assignment_id=? AND status='active'",assignmentID).Scan(&reservations);err!=nil||reservations!=0 {
+		t.Fatalf("terminal Assignment leaked resource reservation: active=%d err=%v",reservations,err)
+	}
+	response,payload=requestJSON(t,client,server.URL+"/v1/admin/activity?assignment_id="+assignmentID,http.MethodGet,map[string]any{},admin.cookie,"","")
+	if response.StatusCode!=http.StatusOK { t.Fatalf("read Assignment activity: status=%d body=%v",response.StatusCode,payload) }
+	events,ok:=payload["events"].([]any);if !ok||len(events)<4 { t.Fatalf("durable Assignment events missing: %v",payload) }
+	response,payload=requestJSON(t,client,server.URL+"/v1/worker/assignments/next",http.MethodPost,map[string]any{},nil,"",worker.credential)
+	if response.StatusCode!=http.StatusOK||payload["assignment"]!=nil { t.Fatalf("completed Assignment was redelivered: %v",payload) }
+}
+
+func TestTeamMessagingProtectedApprovalAndLeaseRecovery(t *testing.T) {
+	server,db,admin:=newTestServer(t);client:=server.Client()
+	debnet:=enrollOrchestrationWorker(t,server.URL,client,admin,"Debnet")
+	deb3:=enrollOrchestrationWorker(t,server.URL,client,admin,"Deb3")
+	james:=createOrchestrationAgent(t,server.URL,client,admin,debnet,"James","Security Engineer")
+	specialist:=createOrchestrationAgent(t,server.URL,client,admin,deb3,"Reviewer","Application Security Specialist")
+	unrelated:=createOrchestrationAgent(t,server.URL,client,admin,deb3,"Isolated","Documentation Specialist")
+
+	response,payload:=orchestrationAdminRequest(t,client,server.URL,admin,"/v1/admin/teams",http.MethodPost,map[string]any{
+		"name":"Security Review","purpose":"Collaborative security review","coordinator_agent_id":james,
+		"agent_ids":[]string{james,specialist},
+	})
+	if response.StatusCode!=http.StatusCreated { t.Fatalf("create cross-node Team: status=%d body=%v",response.StatusCode,payload) }
+	teamID,_:=payload["id"].(string)
+
+	response,payload=requestJSON(t,client,server.URL+"/v1/worker/messages",http.MethodPost,map[string]any{
+		"from_agent_id":james,"to_agent_id":specialist,"kind":"help_request","body":"Please review the authentication boundary.",
+		"idempotency_key":"help-req-01",
+	},nil,"",debnet.credential)
+	if response.StatusCode!=http.StatusCreated { t.Fatalf("send cross-Worker help request: status=%d body=%v",response.StatusCode,payload) }
+	messageID,_:=payload["id"].(string)
+	response,replay:=requestJSON(t,client,server.URL+"/v1/worker/messages",http.MethodPost,map[string]any{
+		"from_agent_id":james,"to_agent_id":specialist,"kind":"help_request","body":"Please review the authentication boundary.",
+		"idempotency_key":"help-req-01",
+	},nil,"",debnet.credential)
+	if response.StatusCode!=http.StatusOK||replay["id"]!=messageID { t.Fatalf("message idempotent replay: status=%d body=%v",response.StatusCode,replay) }
+
+	response,payload=requestJSON(t,client,server.URL+"/v1/worker/messages",http.MethodPost,map[string]any{
+		"from_agent_id":james,"to_agent_id":unrelated,"kind":"message","body":"This must be rejected across project boundaries.",
+		"idempotency_key":"cross-scope-01",
+	},nil,"",debnet.credential)
+	if response.StatusCode!=http.StatusForbidden { t.Fatalf("unrelated cross-project message: status=%d body=%v",response.StatusCode,payload) }
+
+	response,payload=requestJSON(t,client,server.URL+"/v1/worker/messages",http.MethodGet,map[string]any{},nil,"",deb3.credential)
+	if response.StatusCode!=http.StatusOK { t.Fatalf("specialist inbox: status=%d body=%v",response.StatusCode,payload) }
+	messages,ok:=payload["messages"].([]any);if !ok||len(messages)!=1 { t.Fatalf("specialist did not receive durable message: %v",payload) }
+	msg:=messages[0].(map[string]any)
+	if msg["id"]!=messageID||msg["from_agent_name"]!="James"||msg["kind"]!="help_request" { t.Fatalf("message identity/type incorrect: %v",msg) }
+
+	response,payload=requestJSON(t,client,server.URL+"/v1/worker/messages/"+messageID+"/ack",http.MethodPost,map[string]any{"agent_id":specialist},nil,"",deb3.credential)
+	if response.StatusCode!=http.StatusOK { t.Fatalf("ack message: status=%d body=%v",response.StatusCode,payload) }
+
+	response,payload=orchestrationAdminRequest(t,client,server.URL,admin,"/v1/admin/work-assignments",http.MethodPost,map[string]any{
+		"title":"Protected maintenance operation","instructions":"Do not execute until the operator approves it.",
+		"agent_id":james,"policy_tier":"protected","max_attempts":2,"idempotency_key":"protected-approval-1",
+	})
+	if response.StatusCode!=http.StatusCreated||payload["state"]!="awaiting_approval" { t.Fatalf("protected Assignment should await approval: status=%d body=%v",response.StatusCode,payload) }
+	assignmentID,_:=payload["id"].(string)
+	response,payload=requestJSON(t,client,server.URL+"/v1/worker/assignments/next",http.MethodPost,map[string]any{},nil,"",debnet.credential)
+	if response.StatusCode!=http.StatusOK||payload["assignment"]!=nil { t.Fatalf("protected Assignment escaped approval gate: %v",payload) }
+
+	response,payload=orchestrationAdminRequest(t,client,server.URL,admin,"/v1/admin/approvals",http.MethodGet,map[string]any{})
+	if response.StatusCode!=http.StatusOK { t.Fatalf("list approvals: status=%d body=%v",response.StatusCode,payload) }
+	approvals,ok:=payload["approvals"].([]any);if !ok||len(approvals)!=1 { t.Fatalf("pending approval missing: %v",payload) }
+	approvalID,_:=approvals[0].(map[string]any)["id"].(string)
+	response,payload=orchestrationAdminRequest(t,client,server.URL,admin,"/v1/admin/approvals/"+approvalID+"/decision",http.MethodPost,map[string]any{"decision":"approve","reason":"Reviewed and explicitly approved by operator."})
+	if response.StatusCode!=http.StatusOK||payload["assignment_state"]!="queued" { t.Fatalf("approve protected Assignment: status=%d body=%v",response.StatusCode,payload) }
+
+	response,payload=requestJSON(t,client,server.URL+"/v1/worker/assignments/next",http.MethodPost,map[string]any{},nil,"",debnet.credential)
+	if response.StatusCode!=http.StatusOK { t.Fatalf("claim approved protected Assignment: status=%d body=%v",response.StatusCode,payload) }
+	claimed:=payload["assignment"].(map[string]any)
+	if claimed["id"]!=assignmentID||claimed["policy_tier"]!="protected" { t.Fatalf("approved protected Assignment claim mismatch: %v",claimed) }
+	lease1,_:=claimed["lease_token"].(string)
+	if lease1=="" { t.Fatalf("claim did not return lease token: %v",claimed) }
+	// Simulate a disconnected Worker whose lease expires before it reports.
+	if _,err:=db.DB.Exec("UPDATE work_assignments SET lease_expires_at=? WHERE id=?",time.Now().Add(-time.Minute).UTC().Format(time.RFC3339Nano),assignmentID);err!=nil{t.Fatal(err)}
+	response,payload=requestJSON(t,client,server.URL+"/v1/worker/assignments/next",http.MethodPost,map[string]any{},nil,"",deb3.credential)
+	if response.StatusCode!=http.StatusOK { t.Fatalf("recover expired lease and claim from Deb3: status=%d body=%v",response.StatusCode,payload) }
+	reclaimed:=payload["assignment"].(map[string]any)
+	if reclaimed["id"]!=assignmentID||reclaimed["agent_id"]!=specialist { t.Fatalf("team task not moved to eligible Deb3 specialist: %v",reclaimed) }
+	lease2,_:=reclaimed["lease_token"].(string)
+	response,payload=requestJSON(t,client,server.URL+"/v1/worker/assignments/"+assignmentID+"/lease",http.MethodPost,map[string]any{"lease_token":lease1,"extend_seconds":60},nil,"",debnet.credential)
+	if response.StatusCode!=http.StatusConflict { t.Fatalf("expired lease holder renewed stale lease: status=%d body=%v",response.StatusCode,payload) }
+	response,payload=requestJSON(t,client,server.URL+"/v1/worker/assignments/"+assignmentID+"/lease",http.MethodPost,map[string]any{"lease_token":lease2,"extend_seconds":60},nil,"",deb3.credential)
+	if response.StatusCode!=http.StatusOK { t.Fatalf("new Worker could not renew lease: status=%d body=%v",response.StatusCode,payload) }
+	var attempts int
+	if err:=db.DB.QueryRow("SELECT attempt FROM work_assignments WHERE id=?",assignmentID).Scan(&attempts);err!=nil||attempts!=2 { t.Fatalf("lease recovery attempt count=%d err=%v, want 2",attempts,err) }
+}
+
+// Keep the JSON decoder used by assertions honest when the handler changes
+// response shape; this helper is intentionally only for test fixtures.
+func decodeOrchestrationJSON(value any) map[string]any {
+	raw,_:=json.Marshal(value)
+	var out map[string]any
+	_=json.Unmarshal(raw,&out)
+	return out
+}
