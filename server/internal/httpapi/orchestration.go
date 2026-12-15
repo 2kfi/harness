@@ -525,14 +525,14 @@ func (s *Server) claimNextAssignment(w http.ResponseWriter,r *http.Request) {
 	placementRejections:=[]map[string]any{}
 	for _,candidate:=range candidates{
 		if candidate.deadline!=""{deadline,e:=time.Parse(time.RFC3339Nano,candidate.deadline);if e==nil&&now.After(deadline){_,_=tx.ExecContext(r.Context(),"UPDATE work_assignments SET state='expired',updated_at=? WHERE id=? AND state='queued'",now.Format(time.RFC3339Nano),candidate.id);_=archiveTemporaryAgents(r.Context(),tx,candidate.id,now.Format(time.RFC3339Nano));_=insertAssignmentEvent(tx,r.Context(),candidate.id,"","deadline:"+candidate.id,"expired","system","server",map[string]any{"reason":"deadline_elapsed"});continue}}
-		eligible,placementReason:=workerMeetsRequirements(r.Context(),tx,workerID,candidate.id,candidate.workspace,candidate.secretRefs,capabilitiesJSON,candidate.caps,candidate.resources,time.Duration(s.cfg.WorkerOfflineSecs)*time.Second)
+		agentID:=candidate.agent
+		if agentID==""{_ = tx.QueryRowContext(r.Context(),`SELECT a.id FROM team_members tm JOIN agents a ON a.id=tm.agent_id WHERE tm.team_id=? AND a.home_worker_id=? AND a.state='active' ORDER BY tm.member_role='coordinator' DESC,a.created_at,a.id LIMIT 1`,candidate.team,workerID).Scan(&agentID)}
+		if agentID==""{continue}
+		eligible,placementReason:=workerMeetsRequirements(r.Context(),tx,workerID,agentID,candidate.id,candidate.workspace,candidate.secretRefs,capabilitiesJSON,candidate.caps,candidate.resources,time.Duration(s.cfg.WorkerOfflineSecs)*time.Second)
 		if !eligible {
 			placementRejections=append(placementRejections,map[string]any{"assignment_id":candidate.id,"worker_id":workerID,"eligible":false,"reason":placementReason})
 			continue
 		}
-		agentID:=candidate.agent
-		if agentID==""{_ = tx.QueryRowContext(r.Context(),`SELECT a.id FROM team_members tm JOIN agents a ON a.id=tm.agent_id WHERE tm.team_id=? AND a.home_worker_id=? AND a.state='active' ORDER BY tm.member_role='coordinator' DESC,a.created_at,a.id LIMIT 1`,candidate.team,workerID).Scan(&agentID)}
-		if agentID==""{continue}
 		var computerID string
 		_ = tx.QueryRowContext(r.Context(),"SELECT computer_id FROM agents WHERE id=? AND home_worker_id=?",agentID,workerID).Scan(&computerID)
 		leaseToken,e:=randomSecret();if e!=nil{writeError(w,500,"internal_error","Could not create Assignment lease.",true);return}
@@ -552,7 +552,7 @@ func (s *Server) claimNextAssignment(w http.ResponseWriter,r *http.Request) {
 	writeJSON(w,200,map[string]any{"assignment":selected,"placement_rejections":placementRejections})
 }
 
-func workerMeetsRequirements(ctx context.Context,tx *sql.Tx,workerID,assignmentID,workspaceID,secretRefsJSON,capabilitiesJSON,requiredCapabilitiesJSON,requirementsJSON string,telemetryMaxAge time.Duration)(bool,string){
+func workerMeetsRequirements(ctx context.Context,tx *sql.Tx,workerID,agentID,assignmentID,workspaceID,secretRefsJSON,capabilitiesJSON,requiredCapabilitiesJSON,requirementsJSON string,telemetryMaxAge time.Duration)(bool,string){
 	required:=[]string{}
 	if err:=json.Unmarshal([]byte(requiredCapabilitiesJSON),&required);err!=nil{return false,"required capability document is invalid"}
 	capabilities:=decodeObject(capabilitiesJSON)
@@ -564,6 +564,13 @@ func workerMeetsRequirements(ctx context.Context,tx *sql.Tx,workerID,assignmentI
 	if err:=tx.QueryRowContext(ctx,"SELECT id FROM nodes WHERE worker_id=?",workerID).Scan(&nodeID);err!=nil{return false,"Worker has no enrolled Node identity"}
 
 	if workspaceID!=""{
+		var workspaceAccess int
+		if err:=tx.QueryRowContext(ctx,`SELECT
+			(SELECT COUNT(*) FROM agent_workspaces WHERE agent_id=? AND workspace_id=?) +
+			(SELECT COUNT(*) FROM team_members tm JOIN team_workspaces tw ON tw.team_id=tm.team_id WHERE tm.agent_id=? AND tw.workspace_id=?)`,
+			agentID,workspaceID,agentID,workspaceID).Scan(&workspaceAccess);err!=nil||workspaceAccess==0{
+			return false,"selected Agent has no explicit access to the Assignment Workspace"
+		}
 		rows,err:=tx.QueryContext(ctx,"SELECT kind,source,available_node_ids_json FROM workspace_resources WHERE workspace_id=? ORDER BY id",workspaceID)
 		if err!=nil{return false,"Workspace resource graph could not be inspected"}
 		for rows.Next(){
@@ -580,7 +587,15 @@ func workerMeetsRequirements(ctx context.Context,tx *sql.Tx,workerID,assignmentI
 					if !found{_=rows.Close();return false,"Workspace local folder is not declared available on this Node"}
 				}
 			}
-			if kind=="artifact"{_=rows.Close();return false,"Workspace artifact transfer is not available on this Worker yet"}
+			if kind=="artifact"{
+				artifactID:=strings.TrimPrefix(source,"artifact://")
+				var available int
+				if !strings.HasPrefix(source,"artifact://") || !validIdentifier(artifactID,192) ||
+					tx.QueryRowContext(ctx,`SELECT COUNT(*) FROM work_artifacts a JOIN work_artifact_blobs b ON b.artifact_id=a.id
+						WHERE a.id=? AND a.workspace_id=? AND a.state='available'`,artifactID,workspaceID).Scan(&available)!=nil || available!=1{
+					_=rows.Close();return false,"Workspace Artifact content is missing, unavailable, or outside this Workspace"
+				}
+			}
 		}
 		if err:=rows.Err();err!=nil{_=rows.Close();return false,"Workspace resource graph could not be read"}
 		_=rows.Close()
