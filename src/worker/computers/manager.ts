@@ -364,6 +364,7 @@ export class ManagedComputerManager implements ComputerManager,ComputerCommandEx
     }
     try { await this.runtime.remove("harness-"+id,true); }
     catch(error) { if(!isMissingContainer(error)) throw error; }
+    record.requiredSecretEnvironmentKeys=Object.keys(resolved).sort();
     const newID=await this.createContainer(record,resolved);
     await this.runtime.start(newID);
     this.activeSecretValues.set(id,Object.values(resolved));
