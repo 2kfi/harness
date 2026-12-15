@@ -9,6 +9,7 @@ import { loadSkills, selectSkills } from "../skills/loader.js";
 import { createBuiltinTools, parseArguments, recordToolOutput } from "./tools.js";
 import { MCPClientHub } from "../mcp/client.js";
 import { parseHarnessTextAction, renderToolProtocol } from "./protocol.js";
+import { canDelegate, getAgentProfile, isToolAllowed, type AgentToolGroup } from "./agents.js";
 
 export interface AgentRunResult {
   sessionId: string;
@@ -19,13 +20,26 @@ export interface AgentRunResult {
 }
 
 export interface AgentRuntimeEvent {
-  type: "message.delta" | "tool.started" | "tool.completed";
+  type: "message.delta" | "tool.started" | "tool.completed" | "agent.started" | "agent.completed" | "agent.failed";
   data: Record<string, unknown>;
+}
+
+export interface DelegatedAgentResult {
+  runId: string;
+  agentName: string;
+  state: string;
+  text?: string;
 }
 
 export interface AgentRunOptions {
   signal?: AbortSignal;
   clientInstructions?: string;
+  agentName?: string;
+  model?: string;
+  agentDepth?: number;
+  allowedToolGroups?: readonly AgentToolGroup[];
+  delegateTask?: (agentName: string, task: string, waitForCompletion: boolean) => Promise<DelegatedAgentResult>;
+  getChildTaskStatus?: (runId: string) => Promise<DelegatedAgentResult>;
   onEvent?: (event: AgentRuntimeEvent) => void;
 }
 
@@ -52,14 +66,28 @@ export class AgentRuntime {
     this.db.saveMessage(sessionId, { role: "user", content: userContent });
     await this.context.compactIfNeeded(sessionId, this.provider, options.signal);
 
+    const profile = getAgentProfile(options.agentName ?? "build");
+    if (!profile) throw new Error(`Unknown agent profile: ${options.agentName}`);
+    const depth = options.agentDepth ?? 0;
+    const grantedGroups = options.allowedToolGroups ?? profile.allowedToolGroups;
     const skillsRoot = `${this.config.paths.workspace}/skills`;
     const skills = await loadSkills(skillsRoot);
     const selected = selectSkills(skills, task);
     const messages = await this.context.build(sessionId, task, selected);
-    const tools = [
+    if (messages[0]?.role === "system") {
+      messages[0].content = `${messages[0].content ?? ""}\n\nActive agent profile: ${profile.name}. ${profile.description}\nFollow this profile's permissions. Never claim to have performed actions that were not executed.\n`;
+    }
+    const baseTools = [
       ...createBuiltinTools(this.config, this.db, sessionId, this.embeddings, options.signal ? { signal: options.signal } : {}),
       ...this.mcp.listTools(),
     ];
+    const tools = baseTools.filter(tool => {
+      return isToolAllowed(tool.definition.function.name, grantedGroups);
+    });
+    if (options.delegateTask && canDelegate(profile, depth)) {
+      tools.push(createDelegateTool(options.delegateTask));
+    }
+    if (options.getChildTaskStatus && canDelegate(profile, depth)) tools.push(createChildStatusTool(options.getChildTaskStatus));
     if (this.config.agent.toolMode !== "native" && messages[0]?.role === "system") {
       const inputBudget = Math.max(512, this.config.context.maxTokens - this.config.context.reserveOutputTokens);
       const systemLimit = Math.max(350, Math.floor(inputBudget * 1.05));
@@ -81,6 +109,7 @@ export class AgentRuntime {
       throwIfAborted(options.signal);
       const boundedMessages = this.context.fit(messages);
       const request = {
+        ...(options.model ? { model: options.model } : {}),
         messages: boundedMessages,
         ...(this.config.agent.toolMode !== "json" ? { tools: tools.map(tool => tool.definition), tool_choice: "auto" as const } : {}),
         max_tokens: this.config.model.maxOutputTokens,
@@ -94,6 +123,7 @@ export class AgentRuntime {
         if (this.config.agent.toolMode !== "auto" || !isToolCompatibilityError(error)) throw error;
         process.stderr.write("[harness] Provider rejected native tool definitions; retrying with the JSON action protocol.\n");
         response = await this.provider.chat({
+          ...(options.model ? { model: options.model } : {}),
           messages: boundedMessages, max_tokens: this.config.model.maxOutputTokens,
           temperature: this.config.model.temperature,
           ...(options.signal ? { signal: options.signal } : {}),
@@ -122,7 +152,7 @@ export class AgentRuntime {
         break;
       }
 
-      for (const call of calls) {
+      const executeToolCall = async (call: typeof calls[number]) => {
         throwIfAborted(options.signal);
         totalToolCalls++;
         let output: string;
@@ -130,7 +160,7 @@ export class AgentRuntime {
         options.onEvent?.({ type: "tool.started", data: { call_id: call.id, name: call.function.name } });
         try {
           const tool = toolMap.get(call.function.name);
-          if (!tool) throw new Error(`Unknown tool: ${call.function.name}`);
+          if (!tool) throw new Error(`Unknown or disallowed tool: ${call.function.name}`);
           const args = parseArguments(call.function.arguments);
           output = await tool.execute(args);
           output = recordToolOutput(this.db, sessionId, call.function.name, args, output, this.config.agent.maxToolOutputChars);
@@ -140,6 +170,17 @@ export class AgentRuntime {
           output = `Tool failed: ${error instanceof Error ? error.message : String(error)}`;
           options.onEvent?.({ type: "tool.completed", data: { call_id: call.id, name: call.function.name, success: false, duration_ms: Date.now() - startedAt } });
         }
+        return { call, output };
+      };
+      const delegationBatch = calls.every(call =>
+        call.function.name === "delegate_task" || call.function.name === "agent_task_status");
+      const outputs = delegationBatch
+        ? await Promise.all(calls.map(executeToolCall))
+        : await calls.reduce<Promise<Array<{ call: typeof calls[number]; output: string }>>>(
+            async (previous, call) => [...await previous, await executeToolCall(call)],
+            Promise.resolve([]),
+          );
+      for (const { call, output } of outputs) {
         const toolMessage: ChatMessage = { role: "tool", tool_call_id: call.id, name: call.function.name, content: output };
         this.db.saveMessage(sessionId, toolMessage);
         messages.push(toolMessage);
@@ -155,6 +196,59 @@ export class AgentRuntime {
       ...(completionTokens !== undefined ? { completionTokens } : {}),
     };
   }
+}
+
+function createDelegateTool(
+  delegate: NonNullable<AgentRunOptions["delegateTask"]>,
+): RuntimeTool {
+  return {
+    definition: {
+      type: "function",
+      function: {
+        name: "delegate_task",
+        description: "Delegate a focused task to an isolated read-only specialist agent. Use explore for codebase discovery, review for a critique, and research for technical investigation. Multiple calls in one model turn may run concurrently.",
+        parameters: {
+          type: "object",
+          properties: {
+            agent: { type: "string", enum: ["explore", "review", "research"] },
+            task: { type: "string", minLength: 1, maxLength: 20000 },
+            wait_for_completion: { type: "boolean", description: "Wait for the specialist result (default true). Set false to continue while it runs in the background." },
+          },
+          required: ["agent", "task"],
+          additionalProperties: false,
+        },
+      },
+    },
+    execute: async args => {
+      const agent = String(args["agent"] ?? "");
+      const task = String(args["task"] ?? "").trim();
+      if (!["explore", "review", "research"].includes(agent)) throw new Error("Only explore, review, and research subagents can be delegated.");
+      if (!task || task.length > 20000) throw new Error("Delegated task must contain 1 to 20000 characters.");
+      const result = await delegate(agent, task, args["wait_for_completion"] !== false);
+      return JSON.stringify(result);
+    },
+  };
+}
+
+function createChildStatusTool(
+  getStatus: NonNullable<AgentRunOptions["getChildTaskStatus"]>,
+): RuntimeTool {
+  return {
+    definition: {
+      type: "function",
+      function: {
+        name: "agent_task_status",
+        description: "Inspect a child agent task previously delegated by this parent run.",
+        parameters: {
+          type: "object",
+          properties: { run_id: { type: "string", description: "Child run ID returned by delegate_task." } },
+          required: ["run_id"],
+          additionalProperties: false,
+        },
+      },
+    },
+    execute: async args => JSON.stringify(await getStatus(String(args["run_id"] ?? ""))),
+  };
 }
 
 function throwIfAborted(signal?: AbortSignal): void {

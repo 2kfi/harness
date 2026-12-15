@@ -55,6 +55,18 @@ export function createBuiltinTools(
       },
     },
     {
+      definition: { type: "function", function: { name: "workspace_list", description: "List files and directories in the active workspace. Hidden directories, dependencies, build output and symlinks are skipped.", parameters: objectSchema({ path: stringField("Optional workspace-relative directory; defaults to the workspace root"), max_depth: { type: "integer", minimum: 1, maximum: 5 }, limit: { type: "integer", minimum: 1, maximum: 200 } }) } },
+      execute: async args => listWorkspace(config.paths.workspace, String(args["path"] ?? "."), Number(args["max_depth"] ?? 3), Number(args["limit"] ?? 100)),
+    },
+    {
+      definition: { type: "function", function: { name: "workspace_search", description: "Search text files in the active workspace for a literal string. Results are bounded and hidden/dependency/build directories are skipped.", parameters: objectSchema({ query: stringField("Literal text to find"), path: stringField("Optional workspace-relative starting directory"), limit: { type: "integer", minimum: 1, maximum: 100 } }, ["query"]) } },
+      execute: async args => searchWorkspace(config.paths.workspace, String(args["query"] ?? ""), String(args["path"] ?? "."), Number(args["limit"] ?? 40)),
+    },
+    {
+      definition: { type: "function", function: { name: "workspace_edit", description: "Replace one exact, unique text occurrence in a workspace file. Refuses ambiguous edits.", parameters: objectSchema({ path: stringField("Workspace-relative file path"), old_text: stringField("Exact existing text to replace"), new_text: stringField("Replacement text") }, ["path", "old_text", "new_text"]) } },
+      execute: async args => editWorkspaceFile(config.paths.workspace, String(args["path"] ?? ""), String(args["old_text"] ?? ""), String(args["new_text"] ?? "")),
+    },
+    {
       definition: { type: "function", function: { name: "workspace_write", description: "Create or replace a text file inside the active workspace. Inspect existing files first; paths cannot escape the workspace.", parameters: objectSchema({ path: stringField("Workspace-relative destination path"), content: stringField("Complete file contents") }, ["path", "content"]) } },
       execute: async args => {
         const file = safeResolve(config.paths.workspace, String(args["path"]));
@@ -73,6 +85,106 @@ export function createBuiltinTools(
   }
 
   return tools;
+}
+
+const IGNORED_DIRECTORIES = new Set([".git", "node_modules", ".harness", "dist", "build", ".venv", "__pycache__", ".next", "coverage"]);
+const MAX_WORKSPACE_FILE_BYTES = 512 * 1024;
+
+async function listWorkspace(root: string, requested: string, maxDepth: number, limit: number): Promise<string> {
+  const start = safeResolve(root, requested);
+  const depthLimit = Math.max(1, Math.min(5, Number.isFinite(maxDepth) ? maxDepth : 3));
+  const entryLimit = Math.max(1, Math.min(200, Number.isFinite(limit) ? limit : 100));
+  const results: Array<{ path: string; type: "file" | "directory" }> = [];
+  async function visit(directory: string, depth: number): Promise<void> {
+    if (results.length >= entryLimit) return;
+    let entries;
+    try { entries = await fs.readdir(directory, { withFileTypes: true }); }
+    catch (error) { throw new Error("Unable to list workspace directory: " + (error instanceof Error ? error.message : String(error))); }
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+    for (const entry of entries) {
+      if (results.length >= entryLimit) break;
+      if (entry.name.startsWith(".") || IGNORED_DIRECTORIES.has(entry.name) || entry.isSymbolicLink()) continue;
+      const full = path.join(directory, entry.name);
+      const relative = path.relative(root, full).split(path.sep).join("/");
+      if (entry.isDirectory()) {
+        results.push({ path: relative + "/", type: "directory" });
+        if (depth < depthLimit) await visit(full, depth + 1);
+      } else if (entry.isFile()) {
+        results.push({ path: relative, type: "file" });
+      }
+    }
+  }
+  const stat = await fs.stat(start);
+  if (!stat.isDirectory()) throw new Error("workspace_list path must be a directory.");
+  await visit(start, 1);
+  return JSON.stringify({ directory: path.relative(root, start).split(path.sep).join("/") || ".", entries: results, truncated: results.length >= entryLimit }, null, 2);
+}
+
+async function searchWorkspace(root: string, query: string, requested: string, limit: number): Promise<string> {
+  if (!query.trim() || query.length > 512) throw new Error("Search query must contain 1 to 512 characters.");
+  const start = safeResolve(root, requested);
+  const resultLimit = Math.max(1, Math.min(100, Number.isFinite(limit) ? limit : 40));
+  const matches: Array<{ path: string; line: number; text: string }> = [];
+  let scanned = 0, truncated = false;
+  async function visit(directory: string): Promise<void> {
+    if (truncated) return;
+    let entries;
+    try { entries = await fs.readdir(directory, { withFileTypes: true }); } catch { return; }
+    for (const entry of entries) {
+      if (entry.name.startsWith(".") || IGNORED_DIRECTORIES.has(entry.name) || entry.isSymbolicLink()) continue;
+      const full = path.join(directory, entry.name);
+      if (entry.isDirectory()) {
+        await visit(full);
+        if (truncated) return;
+      } else if (entry.isFile()) {
+        scanned++;
+        if (scanned > 2000) { truncated = true; return; }
+        let stat;
+        try { stat = await fs.stat(full); } catch { continue; }
+        if (stat.size > MAX_WORKSPACE_FILE_BYTES) continue;
+        let content: string;
+        try { content = await fs.readFile(full, "utf8"); } catch { continue; }
+        if (content.includes("\0")) continue;
+        const lines = content.split(/\r?\n/);
+        for (let index = 0; index < lines.length; index++) {
+          const line = lines[index] ?? "";
+          if (line.toLowerCase().includes(query.toLowerCase())) {
+            matches.push({ path: path.relative(root, full).split(path.sep).join("/"), line: index + 1, text: line.slice(0, 500) });
+            if (matches.length >= resultLimit) { truncated = true; return; }
+          }
+        }
+      }
+    }
+  }
+  const stat = await fs.stat(start);
+  if (!stat.isDirectory()) throw new Error("workspace_search path must be a directory.");
+  await visit(start);
+  return JSON.stringify({ query, matches, scanned_files: Math.min(scanned, 2000), truncated }, null, 2);
+}
+
+async function editWorkspaceFile(root: string, requested: string, oldText: string, newText: string): Promise<string> {
+  if (!oldText) throw new Error("old_text cannot be empty.");
+  if (oldText.length > 100_000 || newText.length > 100_000) throw new Error("Edit text cannot exceed 100000 characters.");
+  const file = safeResolve(root, requested);
+  const stat = await fs.lstat(file);
+  if (!stat.isFile() || stat.isSymbolicLink()) throw new Error("workspace_edit only edits regular files, not symlinks.");
+  if (stat.size > 1_000_000) throw new Error("Refusing to edit a file larger than 1 MiB.");
+  const current = await fs.readFile(file, "utf8");
+  const first = current.indexOf(oldText);
+  if (first < 0) throw new Error("old_text was not found; re-read the file before editing.");
+  if (current.indexOf(oldText, first + oldText.length) >= 0) {
+    throw new Error("old_text occurs more than once; provide a more specific, unique block.");
+  }
+  const updated = current.slice(0, first) + newText + current.slice(first + oldText.length);
+  const temporary = file + ".harness-edit-" + randomUUID();
+  try {
+    await fs.writeFile(temporary, updated, { encoding: "utf8", mode: stat.mode });
+    await fs.rename(temporary, file);
+  } catch (error) {
+    await fs.rm(temporary, { force: true }).catch(() => undefined);
+    throw error;
+  }
+  return "Updated " + path.relative(root, file).split(path.sep).join("/") + " (one exact replacement).";
 }
 
 function runShell(command: string, cwd: string, timeoutMs: number, signal?: AbortSignal): Promise<string> {

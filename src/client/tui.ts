@@ -21,6 +21,11 @@ export interface ClientTUIOptions {
 const SPIN = ["◐", "◓", "◑", "◒"];
 const HELP = [
   "/help                    Show commands and keyboard shortcuts",
+  "/agents                  List agent profiles advertised by the Worker",
+  "/agent <name>            Select build or plan for the next run",
+  "/children [run_id]       List child agents for a parent run",
+  "/child <run_id>          Attach the transcript view to a child agent",
+  "/cancel-child <run_id>   Cancel a delegated child run",
   "/new                     Create a new Worker session",
   "/sessions                List recent sessions",
   "/session <id>            Attach to a session",
@@ -61,6 +66,8 @@ export async function startClientTUI(api: WorkerApiClient, options: ClientTUIOpt
   let status = "Connecting to Worker";
   let activeRunId: string | undefined;
   let activeRunState = "idle";
+  let selectedAgent = "build";
+  let lastRunId: string | undefined;
   let instructions = options.instructions ?? "";
   let shouldExit = false;
   let busy = false;
@@ -221,6 +228,7 @@ export async function startClientTUI(api: WorkerApiClient, options: ClientTUIOpt
         return;
       }
       activeRunId = runId;
+      lastRunId = runId;
       activeRunState = run.state ?? "running";
       add("system", "Reattached to active Worker run " + runId + ". The Worker continued while the TUI was closed.");
       void followExistingRun(runId);
@@ -342,12 +350,14 @@ export async function startClientTUI(api: WorkerApiClient, options: ClientTUIOpt
 
     try {
       const result = await runTask(api, task, {
+        agent: selectedAgent,
         ...(sessionId ? { sessionId } : {}),
         ...(instructions ? { clientInstructions: instructions } : {}),
         signal: controller.signal,
         onRunAccepted: async (run, session) => {
           sessionId = session.id;
           activeRunId = run.id;
+          lastRunId = run.id;
           activeRunState = run.state ?? "queued";
           state.lastRunBySession[stateKey(session.id)] = run.id;
           await saveState(statePath, state);
@@ -363,6 +373,17 @@ export async function startClientTUI(api: WorkerApiClient, options: ClientTUIOpt
         onApproval: details => { add("approval", approvalSummary(details)); render(); },
         onEvent: event => {
           if (event.event === "run.failed" || event.event === "run.cancelled") handleEvent(event);
+          if (event.event === "agent.started" || event.event === "agent.completed" || event.event === "agent.failed") {
+            try {
+              const payload: unknown = JSON.parse(event.data);
+              const details = isRecord(payload) && isRecord(payload["data"]) ? payload["data"] : {};
+              const agent = stringField(details, "agent") ?? "agent";
+              const childId = stringField(details, "run_id") ?? "unknown";
+              const text = stringField(details, "text");
+              add("system", agent + " " + event.event.replace("agent.", "") + " · " + childId + (text ? "\n" + text : ""));
+              render();
+            } catch { /* The child run remains inspectable through the Worker API. */ }
+          }
         },
         onConnection: (connected, error) => {
           connection = connected ? "connected" : "disconnected";
@@ -407,6 +428,82 @@ export async function startClientTUI(api: WorkerApiClient, options: ClientTUIOpt
     try {
       switch (verb) {
         case "help": add("system", HELP.join("\n")); status = "Help"; break;
+        case "agents": {
+          const agents = await api.listAgents();
+          add("system", agents.map(agent => {
+            const name = stringField(agent, "name") ?? "unnamed";
+            const description = stringField(agent, "description") ?? "";
+            const mode = stringField(agent, "mode") ?? "unknown";
+            const readOnly = agent["readOnly"] === true ? " · read-only" : "";
+            const model = stringField(agent, "model");
+            return name + " [" + mode + readOnly + "]" + (model ? " · model " + model : "") + "\n" + description;
+          }).join("\n\n") || "Worker did not advertise any agent profiles.");
+          status = agents.length + " agent profiles";
+          break;
+        }
+        case "agent": {
+          if (!argument) {
+            const agents = await api.listAgents();
+            add("system", "Selected agent: " + selectedAgent + "\n\n" + agents
+              .filter(agent => stringField(agent, "mode") === "primary")
+              .map(agent => (stringField(agent, "name") ?? "unknown") + " · " + (stringField(agent, "model") ?? "default model") + " — " + (stringField(agent, "description") ?? ""))
+              .join("\n"));
+            status = "Agent selection";
+            break;
+          }
+          const agents = await api.listAgents();
+          const selected = agents.find(agent => stringField(agent, "name") === argument);
+          if (!selected || stringField(selected, "mode") !== "primary") {
+            throw new Error("Choose a primary agent profile. Use /agents to see all profiles.");
+          }
+          selectedAgent = argument;
+          add("system", "New runs will use the " + selectedAgent + " agent.");
+          status = "Selected agent · " + selectedAgent;
+          break;
+        }
+        case "children": {
+          const parentRunId = argument || activeRunId || lastRunId;
+          if (!parentRunId) throw new Error("Usage: /children [run_id] (no recent run is available).");
+          const children = await api.listChildRuns(parentRunId);
+          add("system", children.map(child => {
+            const resultText = isRecord(child.result) && typeof child.result["text"] === "string" ? String(child.result["text"]) : "";
+            return (child.agent_name ?? "agent") + " · " + child.state + " · " + child.id +
+              (resultText ? "\n" + resultText : "");
+          }).join("\n\n") || "This run has no delegated child agents.");
+          status = children.length + " child agents";
+          break;
+        }
+        case "cancel-child": {
+          if (!argument) throw new Error("Usage: /cancel-child <run_id>");
+          await api.cancelRun(argument);
+          add("system", "Cancellation requested for child run " + argument + ".");
+          status = "Child cancellation requested";
+          break;
+        }
+        case "child": {
+          if (!argument) throw new Error("Usage: /child <run_id>");
+          if (busy || activeRunId) throw new Error("Detach from the current active run before switching to a child session.");
+          const child = await api.getRun(argument);
+          if (!child.parent_run_id) throw new Error("The requested run is not a delegated child run.");
+          if (!child.session_id) throw new Error("The child run did not return a session ID.");
+          sessionId = child.session_id;
+          lastRunId = child.id;
+          await loadSession();
+          add("system", "Viewing " + (child.agent_name ?? "child agent") + " session · " + child.id);
+          if (!isTerminal(child.state)) {
+            activeRunId = child.id;
+            activeRunState = child.state ?? "running";
+            state.lastRunBySession[stateKey(sessionId)] = child.id;
+            await saveState(statePath, state);
+            void followExistingRun(child.id);
+            status = "Following child agent";
+          } else {
+            const resultText = child.result?.text;
+            if (resultText) add("assistant", resultText);
+            status = "Child run · " + (child.state ?? "finished");
+          }
+          break;
+        }
         case "quit": case "exit": shouldExit = true; break;
         case "clear": display = []; status = "Transcript cleared"; break;
         case "new": {

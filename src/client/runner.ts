@@ -7,6 +7,7 @@ export interface RunTaskOptions {
   sessionId?: string;
   clientInstructions?: string;
   timeoutMs?: number;
+  agent?: string;
   idempotencyKey?: string;
   signal?: AbortSignal;
   onRunAccepted?: (run: WorkerRun, session: WorkerSession) => void | Promise<void>;
@@ -36,6 +37,7 @@ export async function runTask(
   const run = await api.createRun({
     session_id: session.id,
     input,
+    ...(options.agent ? { agent: options.agent } : {}),
     idempotencyKey: options.idempotencyKey ?? randomUUID(),
     ...(options.clientInstructions?.trim() ? { client_instructions: options.clientInstructions.trim() } : {}),
     ...(options.timeoutMs !== undefined ? { timeout_ms: options.timeoutMs } : {}),

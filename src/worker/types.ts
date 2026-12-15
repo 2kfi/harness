@@ -54,6 +54,9 @@ export interface WorkerRun {
   timeout_at: string | null;
   result: { text: string; tool_calls: number; prompt_tokens?: number; completion_tokens?: number } | null;
   error: { code: string; message: string; retryable: boolean } | null;
+  parent_run_id?: string | null;
+  agent_name?: string;
+  depth?: number;
 }
 
 export interface WorkerEvent<T = Record<string, unknown>> {
@@ -71,6 +74,7 @@ export interface CreateSessionRequest {
 export interface CreateRunRequest {
   session_id?: string;
   input: string;
+  agent?: string;
   client_instructions?: string;
   timeout_ms?: number;
 }

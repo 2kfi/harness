@@ -20,6 +20,11 @@ export class WorkerApiClient {
     this.connectionKey = options.connectionKey ?? options.url ?? options.socketPath ?? "worker";
   }
 
+  async listAgents(signal?: AbortSignal): Promise<JsonObject[]> {
+    const result = await this.transport.requestJson<unknown>("GET", "/agents", undefined, {}, signal);
+    return readArray(result, "agents").filter(isRecord);
+  }
+
   health(signal?: AbortSignal): Promise<WorkerHealth> {
     return this.transport.requestJson<WorkerHealth>("GET", "/health", undefined, {}, signal);
   }
@@ -54,6 +59,7 @@ export class WorkerApiClient {
 
   async createRun(request: CreateRunRequest, signal?: AbortSignal): Promise<WorkerRun> {
     const body: JsonObject = { session_id: request.session_id, input: request.input };
+    if (request.agent) body["agent"] = request.agent;
     if (request.client_instructions?.trim()) body["client_instructions"] = request.client_instructions.trim();
     if (request.timeout_ms !== undefined) body["timeout_ms"] = request.timeout_ms;
     const result = await this.transport.requestJson<unknown>(
@@ -66,6 +72,13 @@ export class WorkerApiClient {
     const run = normalizeRun(unwrapRecord(result, "run"));
     if (!run) throw new Error("Worker accepted a run without returning its ID.");
     return run;
+  }
+
+  async listChildRuns(parentRunId: string, signal?: AbortSignal): Promise<WorkerRun[]> {
+    const result = await this.transport.requestJson<unknown>(
+      "GET", "/runs/" + encodeURIComponent(parentRunId) + "/children", undefined, {}, signal,
+    );
+    return readArray(result, "children").map(normalizeRun).filter((run): run is WorkerRun => Boolean(run));
   }
 
   async getRun(runId: string, signal?: AbortSignal): Promise<WorkerRun> {

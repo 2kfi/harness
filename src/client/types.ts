@@ -39,6 +39,9 @@ export interface WorkerSession extends JsonObject {
 export interface WorkerRun extends JsonObject {
   id: string;
   session_id?: string;
+  parent_run_id?: string | null;
+  agent_name?: string;
+  depth?: number;
   state?: "queued" | "running" | "completed" | "failed" | "cancelled" | string;
   created_at?: string;
   updated_at?: string;
@@ -52,6 +55,7 @@ export interface CreateRunRequest {
   client_instructions?: string;
   timeout_ms?: number;
   idempotencyKey: string;
+  agent?: string;
 }
 
 export interface SseEvent {
