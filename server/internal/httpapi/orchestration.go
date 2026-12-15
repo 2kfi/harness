@@ -527,6 +527,12 @@ func workerMeetsRequirements(ctx context.Context,tx *sql.Tx,workerID,assignmentI
 	}
 
 	requirements:=decodeObject(requirementsJSON)
+	supportedRequirements:=map[string]bool{"cpu_millicores":true,"memory_bytes":true,"disk_bytes":true,"vram_bytes":true,"pids":true,"timeout_ms":true}
+	for key,raw:=range requirements{
+		value,ok:=raw.(float64)
+		if !ok || value<0{return false,"resource requirement "+key+" must be a non-negative number"}
+		if !supportedRequirements[key] && value>0{return false,"Worker scheduler does not recognize hard resource requirement: "+key}
+	}
 	resourceKeys:=[]string{"cpu_millicores","memory_bytes","disk_bytes","vram_bytes","pids"}
 	needsTelemetry:=false
 	for _,key:=range resourceKeys{
@@ -560,6 +566,9 @@ func workerMeetsRequirements(ctx context.Context,tx *sql.Tx,workerID,assignmentI
 		if !ok||utilization<0||utilization>100{return false,"live CPU utilization is unavailable"}
 		var reserved int64
 		if err:=tx.QueryRowContext(ctx,"SELECT COALESCE(SUM(cpu_millicores),0) FROM resource_reservations WHERE worker_id=? AND status='active'",workerID).Scan(&reserved);err!=nil{return false,"active CPU reservations could not be read"}
+		if observed:=decodeJSONMap(jsonBytes(telemetry["reserved"]));observed["cpu_millicores"]!=nil{
+			if v,ok:=observed["cpu_millicores"].(float64);ok&&int64(v)>reserved{reserved=int64(v)}
+		}
 		available:=logicalCores*1000*(1-utilization/100)-float64(reserved)
 		if available<value{return false,fmt.Sprintf("insufficient CPU after active reservations: %.0f millicores available, %.0f required",available,value)}
 	}
@@ -579,6 +588,9 @@ func workerMeetsRequirements(ctx context.Context,tx *sql.Tx,workerID,assignmentI
 		if !ok{return false,"live available-storage telemetry is missing"}
 		var reserved int64
 		if err:=tx.QueryRowContext(ctx,"SELECT COALESCE(SUM(disk_bytes),0) FROM resource_reservations WHERE worker_id=? AND status='active'",workerID).Scan(&reserved);err!=nil{return false,"active disk reservations could not be read"}
+		if observed:=decodeJSONMap(jsonBytes(telemetry["reserved"]));observed["disk_bytes"]!=nil{
+			if v,ok:=observed["disk_bytes"].(float64);ok&&int64(v)>reserved{reserved=int64(v)}
+		}
 		if available-float64(reserved)<value{return false,fmt.Sprintf("insufficient disk after active reservations: %.0f bytes available, %.0f required",available-float64(reserved),value)}
 	}
 	if value,needed:=requirements["vram_bytes"].(float64);needed&&value>0{
@@ -588,13 +600,20 @@ func workerMeetsRequirements(ctx context.Context,tx *sql.Tx,workerID,assignmentI
 		for _,raw:=range gpus{gpu,ok:=raw.(map[string]any);if !ok{continue};if v,ok:=gpu["available_vram_bytes"].(float64);ok{available+=v}}
 		var reserved int64
 		if err:=tx.QueryRowContext(ctx,"SELECT COALESCE(SUM(vram_bytes),0) FROM resource_reservations WHERE worker_id=? AND status='active'",workerID).Scan(&reserved);err!=nil{return false,"active VRAM reservations could not be read"}
+		if observed:=decodeJSONMap(jsonBytes(telemetry["reserved"]));observed["vram_bytes"]!=nil{
+			if v,ok:=observed["vram_bytes"].(float64);ok&&int64(v)>reserved{reserved=int64(v)}
+		}
 		available-=float64(reserved)
 		if available<value{return false,fmt.Sprintf("insufficient VRAM after active reservations: %.0f bytes available, %.0f required",available,value)}
+	}
+	if health,ok:=telemetry["worker_health"].(string);ok && health!="" && health!="healthy" && health!="unknown" {
+		return false,"Worker health telemetry is not healthy: "+health
 	}
 	if value,needed:=requirements["pids"].(float64);needed&&value>0{
 		var maxPIDs float64
 		found:=false
-		for _,raw:=range inventory["capabilities"].([]any){
+		capabilityList,_:=inventory["capabilities"].([]any)
+		for _,raw:=range capabilityList{
 			capability,ok:=raw.(map[string]any);if !ok{continue}
 			constraints,ok:=capability["constraints"].(map[string]any);if !ok{continue}
 			if name,_:=capability["name"].(string);name=="computer.pids"{
@@ -602,9 +621,7 @@ func workerMeetsRequirements(ctx context.Context,tx *sql.Tx,workerID,assignmentI
 			}
 		}
 		if !found{return false,"Worker did not advertise a static PID capacity"}
-		var reserved int64
-		if err:=tx.QueryRowContext(ctx,"SELECT COUNT(*) FROM managed_computers WHERE worker_id=? AND kind='ephemeral' AND state IN ('created','running')",workerID).Scan(&reserved);err!=nil{return false,"active Computer count could not be read"}
-		if maxPIDs-float64(reserved)<value{return false,fmt.Sprintf("insufficient PID capacity: %.0f slots available, %.0f required",maxPIDs-float64(reserved),value)}
+		if maxPIDs<value{return false,fmt.Sprintf("Worker PID limit is %.0f, requested %.0f",maxPIDs,value)}
 	}
 	return true,"eligible: fresh telemetry confirms requested resources remain available after active reservations; hardware, Workspace, and Secret requirements satisfied"
 }
