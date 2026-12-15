@@ -132,3 +132,25 @@ func TestSecretVaultMigrationCreatesVersionAndGrantTables(t *testing.T) {
 		t.Fatalf("schema version=%d err=%v, want 5",version,err)
 	}
 }
+
+
+func TestWorkforceMigrationCreatesDurableOrchestrationTables(t *testing.T) {
+	db,err:=Open(filepath.Join(t.TempDir(),"workforce.sqlite"))
+	if err!=nil { t.Fatal(err) }
+	defer db.Close()
+	for _,table:=range []string{
+		"agents","teams","team_members","workspaces","workspace_resources",
+		"agent_workspaces","team_workspaces","managed_computers","work_assignments",
+		"work_runs","assignment_events","agent_messages","approval_requests",
+		"work_artifacts","resource_reservations",
+	} {
+		var name string
+		if err:=db.DB.QueryRow("SELECT name FROM sqlite_master WHERE type='table' AND name=?",table).Scan(&name);err!=nil || name!=table {
+			t.Fatalf("workforce table %q missing: name=%q err=%v",table,name,err)
+		}
+	}
+	var version int
+	if err:=db.DB.QueryRow("SELECT MAX(version) FROM schema_migrations").Scan(&version);err!=nil || version!=5 {
+		t.Fatalf("schema version=%d err=%v, want 5",version,err)
+	}
+}
