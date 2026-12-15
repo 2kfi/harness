@@ -111,8 +111,22 @@ func (s *Server) createAgent(w http.ResponseWriter, r *http.Request) {
 			writeError(w,400,"invalid_agent_computer","The persistent Computer must exist on the Agent's home Worker.",false); return
 		}
 	}
-	if input.Kind=="temporary" && !validIdentifier(input.ParentAssignmentID,128) {
-		writeError(w,400,"temporary_agent_parent_required","Temporary Agents must be bound to a parent Assignment.",false); return
+	if input.Kind=="temporary" {
+		if !validIdentifier(input.ParentAssignmentID,128) {
+			writeError(w,400,"temporary_agent_parent_required","Temporary Agents must be bound to a parent Assignment.",false); return
+		}
+		if input.ComputerID!="" {
+			writeError(w,400,"temporary_agent_computer_denied","Temporary Agents cannot own persistent Agent Computers; task Computers are Assignment-scoped.",false); return
+		}
+		var parentState string
+		if err:=s.db.DB.QueryRowContext(r.Context(),"SELECT state FROM work_assignments WHERE id=?",input.ParentAssignmentID).Scan(&parentState);err!=nil {
+			writeError(w,400,"temporary_agent_parent_missing","The parent Assignment must exist before a temporary Agent can be created.",false); return
+		}
+		if parentState=="succeeded" || parentState=="failed" || parentState=="cancelled" || parentState=="expired" {
+			writeError(w,409,"temporary_agent_parent_terminal","A temporary Agent cannot be created under a terminal Assignment.",false); return
+		}
+	} else if input.ParentAssignmentID!="" {
+		writeError(w,400,"permanent_agent_parent_invalid","Permanent Agents are durable identities and must not be bound to a temporary parent Assignment.",false); return
 	}
 	id,err:=randomID("agt"); if err!=nil { writeError(w,500,"internal_error","Could not create Agent identity.",true); return }
 	now:=time.Now().UTC().Format(time.RFC3339Nano)
@@ -147,6 +161,19 @@ func (s *Server) updateAgentState(w http.ResponseWriter,r *http.Request) {
 		writeError(w,400,"invalid_agent_state","State must be active, paused, or archived.",false); return
 	}
 	id:=r.PathValue("id")
+	if input.State=="active" {
+		var kind,parent string
+		if err:=s.db.DB.QueryRowContext(r.Context(),"SELECT kind,parent_assignment_id FROM agents WHERE id=?",id).Scan(&kind,&parent);err!=nil {
+			writeError(w,404,"agent_not_found","Agent was not found.",false); return
+		}
+		if kind=="temporary" {
+			var parentState string
+			if err:=s.db.DB.QueryRowContext(r.Context(),"SELECT state FROM work_assignments WHERE id=?",parent).Scan(&parentState);err!=nil ||
+				parentState=="succeeded" || parentState=="failed" || parentState=="cancelled" || parentState=="expired" {
+				writeError(w,409,"temporary_agent_parent_terminal","A temporary Agent cannot be reactivated after its parent Assignment has ended.",false); return
+			}
+		}
+	}
 	result,err:=s.db.DB.ExecContext(r.Context(),"UPDATE agents SET state=?,updated_at=? WHERE id=?",input.State,time.Now().UTC().Format(time.RFC3339Nano),id)
 	if err!=nil { writeError(w,500,"internal_error","Could not update Agent state.",true); return }
 	changed,_:=result.RowsAffected(); if changed!=1 { writeError(w,404,"agent_not_found","Agent was not found.",false); return }
@@ -423,7 +450,7 @@ func (s *Server) claimNextAssignment(w http.ResponseWriter,r *http.Request) {
 	_=rows.Close()
 	var selected map[string]any
 	for _,candidate:=range candidates{
-		if candidate.deadline!=""{deadline,e:=time.Parse(time.RFC3339Nano,candidate.deadline);if e==nil&&now.After(deadline){_,_=tx.ExecContext(r.Context(),"UPDATE work_assignments SET state='expired',updated_at=? WHERE id=? AND state='queued'",now.Format(time.RFC3339Nano),candidate.id);_=insertAssignmentEvent(tx,r.Context(),candidate.id,"","deadline:"+candidate.id,"expired","system","server",map[string]any{"reason":"deadline_elapsed"});continue}}
+		if candidate.deadline!=""{deadline,e:=time.Parse(time.RFC3339Nano,candidate.deadline);if e==nil&&now.After(deadline){_,_=tx.ExecContext(r.Context(),"UPDATE work_assignments SET state='expired',updated_at=? WHERE id=? AND state='queued'",now.Format(time.RFC3339Nano),candidate.id);_=archiveTemporaryAgents(r.Context(),tx,candidate.id,now.Format(time.RFC3339Nano));_=insertAssignmentEvent(tx,r.Context(),candidate.id,"","deadline:"+candidate.id,"expired","system","server",map[string]any{"reason":"deadline_elapsed"});continue}}
 		if !workerMeetsRequirements(r.Context(),tx,workerID,capabilitiesJSON,candidate.caps,candidate.resources){continue}
 		agentID:=candidate.agent
 		if agentID==""{_ = tx.QueryRowContext(r.Context(),`SELECT a.id FROM team_members tm JOIN agents a ON a.id=tm.agent_id WHERE tm.team_id=? AND a.home_worker_id=? AND a.state='active' ORDER BY tm.member_role='coordinator' DESC,a.created_at,a.id LIMIT 1`,candidate.team,workerID).Scan(&agentID)}
@@ -477,6 +504,11 @@ func containsStringRecursive(value any,needle string)bool{
 	return false
 }
 
+func archiveTemporaryAgents(ctx context.Context,store interface{ ExecContext(context.Context,string,...any)(sql.Result,error) },assignmentID,now string)error {
+	_,err:=store.ExecContext(ctx,"UPDATE agents SET state='archived',updated_at=? WHERE kind='temporary' AND parent_assignment_id=? AND state<>'archived'",now,assignmentID)
+	return err
+}
+
 func expireStaleAssignmentsTx(ctx context.Context,tx *sql.Tx,now time.Time)error{
 	rows,err:=tx.QueryContext(ctx,"SELECT id,attempt,max_attempts,deadline_at FROM work_assignments WHERE state IN ('claimed','running') AND lease_expires_at<>'' AND lease_expires_at<=?",now.Format(time.RFC3339Nano))
 	if err!=nil{return err};type stale struct{id,deadline string;attempt,max int};items:=[]stale{}
@@ -488,6 +520,9 @@ func expireStaleAssignmentsTx(ctx context.Context,tx *sql.Tx,now time.Time)error
 			state,jsonBytes(map[string]any{"code":"lease_expired","message":"Worker lease expired before the Assignment reached a terminal state."}),now.Format(time.RFC3339Nano),item.id);if err!=nil{return err}
 		_,err=tx.ExecContext(ctx,"UPDATE work_runs SET state='interrupted',finished_at=?,updated_at=? WHERE assignment_id=? AND state IN ('claimed','running')",now.Format(time.RFC3339Nano),now.Format(time.RFC3339Nano),item.id);if err!=nil{return err}
 		_,err=tx.ExecContext(ctx,"UPDATE resource_reservations SET status='released',released_at=? WHERE assignment_id=? AND status='active'",now.Format(time.RFC3339Nano),item.id);if err!=nil{return err}
+		if state=="failed" || state=="expired" {
+			if err=archiveTemporaryAgents(ctx,tx,item.id,now.Format(time.RFC3339Nano));err!=nil{return err}
+		}
 		if err=insertAssignmentEvent(tx,ctx,item.id,"","lease-expired:"+item.id+":"+now.Format("20060102150405"),"lease.expired","system","server",map[string]any{"next_state":state});err!=nil{return err}
 	}
 	return nil
@@ -563,6 +598,7 @@ func (s *Server) completeAssignment(w http.ResponseWriter,r *http.Request){
 	for _,artifact:=range input.Artifacts{id,_:=randomID("art");_,err=tx.ExecContext(r.Context(),`INSERT INTO work_artifacts(id,assignment_id,run_id,worker_id,name,media_type,relative_path,checksum_sha256,size_bytes,provenance_json,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
 		id,assignmentID,runID,workerID,artifact.Name,artifact.MediaType,artifact.RelativePath,artifact.Checksum,artifact.Size,jsonBytes(map[string]any{"worker_id":workerID,"run_id":runID}),now);if err!=nil{writeError(w,500,"internal_error","Could not record artifact metadata.",true);return}}
 	_,_=tx.ExecContext(r.Context(),"UPDATE resource_reservations SET status='released',released_at=? WHERE assignment_id=? AND status='active'",now,assignmentID)
+	if err=archiveTemporaryAgents(r.Context(),tx,assignmentID,now);err!=nil{writeError(w,500,"internal_error","Could not archive temporary Agents owned by the completed Assignment.",true);return}
 	_=insertAssignmentEvent(tx,r.Context(),assignmentID,runID,"run-complete:"+runID,"assignment.succeeded","worker",workerID,map[string]any{"artifact_count":len(input.Artifacts)})
 	if err=tx.Commit();err!=nil{writeError(w,500,"internal_error","Could not commit Assignment completion.",true);return}
 	s.recordAudit("worker",workerID,"assignment.succeeded",assignmentID,map[string]any{"run_id":runID,"artifact_count":len(input.Artifacts)})
@@ -583,6 +619,9 @@ func (s *Server) failAssignment(w http.ResponseWriter,r *http.Request){
 	if err==nil{_,err=s.db.DB.ExecContext(r.Context(),"UPDATE work_runs SET state='failed',error_json=?,finished_at=?,updated_at=? WHERE id=?",jsonBytes(map[string]any{"code":input.Code,"message":input.Message}),now,now,runID)}
 	if err==nil{_,err=s.db.DB.ExecContext(r.Context(),"UPDATE resource_reservations SET status='released',released_at=? WHERE assignment_id=? AND status='active'",now,assignmentID)}
 	if err!=nil{writeError(w,500,"internal_error","Could not record Assignment failure.",true);return}
+	if next=="failed" || next=="expired" {
+		if err=archiveTemporaryAgents(r.Context(),s.db.DB,assignmentID,now);err!=nil{writeError(w,500,"internal_error","Could not archive temporary Agents after terminal failure.",true);return}
+	}
 	_=insertAssignmentEvent(s.db.DB,r.Context(),assignmentID,runID,"run-failed:"+runID,"assignment."+next,"worker",workerID,map[string]any{"code":input.Code,"retryable":input.Retryable})
 	s.recordAudit("worker",workerID,"assignment."+next,assignmentID,map[string]any{"run_id":runID,"error_code":input.Code})
 	writeJSON(w,200,map[string]any{"assignment_id":assignmentID,"run_id":runID,"state":next})
@@ -600,6 +639,7 @@ func (s *Server) cancelWorkAssignment(w http.ResponseWriter,r *http.Request) {
 	if runID!="" { if _,err=tx.ExecContext(r.Context(),"UPDATE work_runs SET state='cancelled',finished_at=?,updated_at=? WHERE id=?",now,now,runID);err!=nil { writeError(w,500,"internal_error","Could not cancel active Run.",true);return } }
 	if _,err=tx.ExecContext(r.Context(),"UPDATE approval_requests SET status='cancelled',decided_by=?,decided_at=?,decision_reason='Assignment cancelled' WHERE assignment_id=? AND status='pending'",user.ID,now,id);err!=nil { writeError(w,500,"internal_error","Could not cancel pending approvals.",true);return }
 	if _,err=tx.ExecContext(r.Context(),"UPDATE resource_reservations SET status='released',released_at=? WHERE assignment_id=? AND status='active'",now,id);err!=nil { writeError(w,500,"internal_error","Could not release Assignment reservations.",true);return }
+	if err=archiveTemporaryAgents(r.Context(),tx,id,now);err!=nil { writeError(w,500,"internal_error","Could not archive temporary Agents after cancellation.",true);return }
 	if err=insertAssignmentEvent(tx,r.Context(),id,runID,"cancel:"+id,"assignment.cancelled","user",user.ID,map[string]any{"previous_state":state});err!=nil { writeError(w,500,"internal_error","Could not record Assignment cancellation.",true);return }
 	if err=tx.Commit();err!=nil { writeError(w,500,"internal_error","Could not commit Assignment cancellation.",true);return }
 	_,_=s.bumpControlVersion();s.recordAudit("user",user.ID,"assignment.cancelled",id,map[string]any{"previous_state":state})
@@ -778,6 +818,9 @@ func (s *Server) decideApproval(w http.ResponseWriter,r *http.Request) {
 	if _,err=tx.ExecContext(r.Context(),"UPDATE work_assignments SET state=?,assigned_worker_id='',lease_token_hash='',lease_expires_at='',updated_at=? WHERE id=?",nextAssignment,now,assignmentID);err!=nil{writeError(w,500,"internal_error","Could not resume or cancel Assignment.",true);return}
 	if runID!=""{_,_=tx.ExecContext(r.Context(),"UPDATE work_runs SET state='interrupted',finished_at=?,updated_at=? WHERE id=? AND state IN ('claimed','running')",now,now,runID)}
 	if _,err=tx.ExecContext(r.Context(),"UPDATE resource_reservations SET status='released',released_at=? WHERE assignment_id=? AND status='active'",now,assignmentID);err!=nil{writeError(w,500,"internal_error","Could not release approval reservations.",true);return}
+	if nextAssignment=="cancelled" {
+		if err=archiveTemporaryAgents(r.Context(),tx,assignmentID,now);err!=nil{writeError(w,500,"internal_error","Could not archive temporary Agents after approval denial.",true);return}
+	}
 	if err=insertAssignmentEvent(tx,r.Context(),assignmentID,runID,"approval-decision:"+id,"approval."+input.Decision,"user",user.ID,map[string]any{"approval_id":id,"reason":input.Reason,"next_assignment_state":nextAssignment});err!=nil{writeError(w,500,"internal_error","Could not record approval decision.",true);return}
 	if err=tx.Commit();err!=nil{writeError(w,500,"internal_error","Could not commit approval decision.",true);return}
 	_,_=s.bumpControlVersion();s.recordAudit("user",user.ID,"approval."+input.Decision,id,map[string]any{"assignment_id":assignmentID,"reason":input.Reason})
