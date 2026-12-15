@@ -588,15 +588,16 @@ func (s *Server) claimNextAssignment(w http.ResponseWriter,r *http.Request) {
 	var workerStatus string;var lastSeen sql.NullString;var capabilitiesJSON string
 	if err=tx.QueryRowContext(r.Context(),"SELECT status,last_seen_at,capabilities_json FROM workers WHERE id=?",workerID).Scan(&workerStatus,&lastSeen,&capabilitiesJSON);err!=nil||workerStatus!="active"{writeError(w,403,"worker_inactive","Worker is not active.",false);return}
 	if lastSeen.Valid{last,parseErr:=time.Parse(time.RFC3339Nano,lastSeen.String);if parseErr==nil&&time.Since(last)>time.Duration(s.cfg.WorkerOfflineSecs)*time.Second{writeError(w,409,"worker_offline","Worker heartbeat is stale; it cannot claim work.",true);return}}
-	rows,err:=tx.QueryContext(r.Context(),`SELECT a.id,a.title,a.instructions,a.workspace_id,a.agent_id,a.team_id,a.policy_tier,a.attempt,a.max_attempts,a.required_capabilities_json,a.resource_requirements_json,a.deadline_at,a.secret_refs_json
+	rows,err:=tx.QueryContext(r.Context(),`SELECT a.id,a.title,a.instructions,a.workspace_id,a.agent_id,a.team_id,a.policy_tier,a.attempt,a.max_attempts,a.required_capabilities_json,a.resource_requirements_json,a.deadline_at,a.secret_refs_json,
+		a.required_model_profile_id,a.required_model_profile_revision,a.soft_preferences_json
 		FROM work_assignments a WHERE a.state='queued'
 		AND (a.agent_id IN (SELECT id FROM agents WHERE home_worker_id=? AND state='active')
 		OR a.team_id IN (SELECT tm.team_id FROM team_members tm JOIN agents ag ON ag.id=tm.agent_id WHERE ag.home_worker_id=? AND ag.state='active'))
 		ORDER BY CASE WHEN a.agent_id<>'' THEN 0 ELSE 1 END,a.created_at,a.id LIMIT 100`,workerID,workerID)
 	if err!=nil{writeError(w,500,"internal_error","Could not read queued Assignments.",true);return}
-	type candidate struct{id,title,instructions,workspace,agent,team,tier,caps,resources,deadline,secretRefs string;attempt,maxAttempts int}
+	type candidate struct{id,title,instructions,workspace,agent,team,tier,caps,resources,deadline,secretRefs,requiredModel,requiredModelRevision,softPreferences string;attempt,maxAttempts int}
 	candidates:=[]candidate{}
-	for rows.Next(){var v candidate;if err=rows.Scan(&v.id,&v.title,&v.instructions,&v.workspace,&v.agent,&v.team,&v.tier,&v.attempt,&v.maxAttempts,&v.caps,&v.resources,&v.deadline,&v.secretRefs);err!=nil{_=rows.Close();writeError(w,500,"internal_error","Could not decode queued Assignments.",true);return};candidates=append(candidates,v)}
+	for rows.Next(){var v candidate;if err=rows.Scan(&v.id,&v.title,&v.instructions,&v.workspace,&v.agent,&v.team,&v.tier,&v.attempt,&v.maxAttempts,&v.caps,&v.resources,&v.deadline,&v.secretRefs,&v.requiredModel,&v.requiredModelRevision,&v.softPreferences);err!=nil{_=rows.Close();writeError(w,500,"internal_error","Could not decode queued Assignments.",true);return};candidates=append(candidates,v)}
 	_=rows.Close()
 	var selected map[string]any
 	placementRejections:=[]map[string]any{}
@@ -605,7 +606,9 @@ func (s *Server) claimNextAssignment(w http.ResponseWriter,r *http.Request) {
 		agentID:=candidate.agent
 		if agentID==""{_ = tx.QueryRowContext(r.Context(),`SELECT a.id FROM team_members tm JOIN agents a ON a.id=tm.agent_id WHERE tm.team_id=? AND a.home_worker_id=? AND a.state='active' ORDER BY tm.member_role='coordinator' DESC,a.created_at,a.id LIMIT 1`,candidate.team,workerID).Scan(&agentID)}
 		if agentID==""{continue}
-		eligible,placementReason:=workerMeetsRequirements(r.Context(),tx,workerID,agentID,candidate.id,candidate.workspace,candidate.secretRefs,capabilitiesJSON,candidate.caps,candidate.resources,time.Duration(s.cfg.WorkerOfflineSecs)*time.Second)
+		eligible,placementReason:=workerMeetsRequirements(r.Context(),tx,workerID,agentID,candidate.team,candidate.id,candidate.workspace,candidate.secretRefs,
+			candidate.requiredModel,candidate.requiredModelRevision,candidate.softPreferences,capabilitiesJSON,candidate.caps,candidate.resources,
+			time.Duration(s.cfg.WorkerOfflineSecs)*time.Second)
 		if !eligible {
 			placementRejections=append(placementRejections,map[string]any{"assignment_id":candidate.id,"worker_id":workerID,"eligible":false,"reason":placementReason})
 			continue
@@ -622,14 +625,25 @@ func (s *Server) claimNextAssignment(w http.ResponseWriter,r *http.Request) {
 		var secretRefs []map[string]string
 		_ = json.Unmarshal([]byte(secretRefsJSON),&secretRefs)
 		if secretRefs==nil { secretRefs=[]map[string]string{} }
-		selected=map[string]any{"id":candidate.id,"title":candidate.title,"instructions":candidate.instructions,"workspace_id":candidate.workspace,"agent_id":agentID,"agent_home_computer_id":computerID,"team_id":candidate.team,"policy_tier":candidate.tier,"state":"claimed","workspace_resources":workspace,"required_capabilities":decodeStringArray(candidate.caps),"resource_requirements":decodeObject(candidate.resources),"secret_refs":secretRefs,"placement_reason":placementReason,"lease_token":leaseToken,"run":run}
+		selected=map[string]any{"id":candidate.id,"title":candidate.title,"instructions":candidate.instructions,"workspace_id":candidate.workspace,"agent_id":agentID,"agent_home_computer_id":computerID,"team_id":candidate.team,"policy_tier":candidate.tier,"state":"claimed","workspace_resources":workspace,"required_capabilities":decodeStringArray(candidate.caps),"resource_requirements":decodeObject(candidate.resources),"secret_refs":secretRefs,
+			"required_model_profile_id":candidate.requiredModel,"required_model_profile_revision":candidate.requiredModelRevision,
+			"soft_preferences":decodeObject(candidate.softPreferences),"placement_reason":placementReason,"lease_token":leaseToken,"run":run}
 		break
 	}
 	if err=tx.Commit();err!=nil{writeError(w,500,"internal_error","Could not commit Worker claim.",true);return}
 	writeJSON(w,200,map[string]any{"assignment":selected,"placement_rejections":placementRejections})
 }
 
-func workerMeetsRequirements(ctx context.Context,tx *sql.Tx,workerID,agentID,assignmentID,workspaceID,secretRefsJSON,capabilitiesJSON,requiredCapabilitiesJSON,requirementsJSON string,telemetryMaxAge time.Duration)(bool,string){
+func workerMeetsRequirements(ctx context.Context,tx *sql.Tx,workerID,agentID,teamID,assignmentID,workspaceID,secretRefsJSON,requiredModelProfileID,requiredModelProfileRevision,softPreferencesJSON,capabilitiesJSON,requiredCapabilitiesJSON,requirementsJSON string,telemetryMaxAge time.Duration)(bool,string){
+	if requiredModelProfileID!="" {
+		var appliedID,appliedRevision string
+		err:=tx.QueryRowContext(ctx,`SELECT w.applied_model_profile_id,
+			COALESCE(CAST(m.revision AS TEXT),w.applied_model_profile_revision)
+			FROM workers w LEFT JOIN model_profiles m ON m.id=w.applied_model_profile_id WHERE w.id=?`,workerID).Scan(&appliedID,&appliedRevision)
+		if err!=nil||appliedID!=requiredModelProfileID||appliedRevision!=requiredModelProfileRevision {
+			return false,fmt.Sprintf("Worker model profile mismatch: required %s@%s, applied %s@%s",requiredModelProfileID,requiredModelProfileRevision,appliedID,appliedRevision)
+		}
+	}
 	required:=[]string{}
 	if err:=json.Unmarshal([]byte(requiredCapabilitiesJSON),&required);err!=nil{return false,"required capability document is invalid"}
 	capabilities:=decodeObject(capabilitiesJSON)
@@ -704,7 +718,13 @@ func workerMeetsRequirements(ctx context.Context,tx *sql.Tx,workerID,agentID,ass
 		if value,ok:=requirements[key].(float64);ok&&value>0{needsTelemetry=true}
 	}
 	if !needsTelemetry{
-		return true,"eligible: Worker active and online; required capabilities, Workspace locality, and Assignment Secret grants verified; no live capacity constraint requested"
+		yield,matched,preferenceReason:=evaluateSoftPlacementPreference(ctx,tx,workerID,teamID,agentID,assignmentID,workspaceID,secretRefsJSON,
+			requiredModelProfileID,requiredModelProfileRevision,softPreferencesJSON,requiredCapabilitiesJSON,requirementsJSON,telemetryMaxAge)
+		if yield{return false,preferenceReason}
+		reason:="eligible: required capabilities, hard model profile, Workspace locality and Assignment Secret grants verified; no live capacity constraint requested"
+		if matched{reason+="; soft placement preference matched"}
+		if preferenceReason!=""&&!matched{reason+="; soft preference fallback: "+preferenceReason}
+		return true,reason
 	}
 
 	var telemetryJSON,sampledAt,receivedAt string
@@ -788,9 +808,82 @@ func workerMeetsRequirements(ctx context.Context,tx *sql.Tx,workerID,agentID,ass
 		if !found{return false,"Worker did not advertise a static PID capacity"}
 		if maxPIDs<value{return false,fmt.Sprintf("Worker PID limit is %.0f, requested %.0f",maxPIDs,value)}
 	}
-	return true,"eligible: fresh telemetry confirms requested resources remain available after active reservations; hardware, Workspace, and Secret requirements satisfied"
+	yield,matched,preferenceReason:=evaluateSoftPlacementPreference(ctx,tx,workerID,teamID,agentID,assignmentID,workspaceID,secretRefsJSON,
+		requiredModelProfileID,requiredModelProfileRevision,softPreferencesJSON,requiredCapabilitiesJSON,requirementsJSON,telemetryMaxAge)
+	if yield{return false,preferenceReason}
+	reason:="eligible: fresh telemetry confirms requested resources remain available after active reservations; hardware, Workspace, and Secret requirements satisfied"
+	if matched{reason+="; soft placement preference matched"}
+	if preferenceReason!=""&&!matched{reason+="; soft preference fallback: "+preferenceReason}
+	return true,reason
 }
 
+
+
+func evaluateSoftPlacementPreference(ctx context.Context,tx *sql.Tx,currentWorkerID,teamID,currentAgentID,assignmentID,workspaceID,secretRefsJSON,
+	requiredModelProfileID,requiredModelProfileRevision,softPreferencesJSON,requiredCapabilitiesJSON,requirementsJSON string,telemetryMaxAge time.Duration)(bool,bool,string){
+	if teamID==""||strings.TrimSpace(softPreferencesJSON)==""||softPreferencesJSON=="{}"||softPreferencesJSON=="null" {
+		return false,false,""
+	}
+	preferences:=decodeObject(softPreferencesJSON)
+	if len(preferences)==0{return false,false,""}
+	key,raw:="",any(nil)
+	for preference,value:=range preferences{key,raw=preference,value}
+	preferred,ok:=raw.(string)
+	if !ok||preferred==""{return false,false,"stored soft preference is invalid"}
+	preferredWorkers:=[]string{}
+	switch key{
+	case "preferred_worker_id":
+		preferredWorkers=append(preferredWorkers,preferred)
+	case "preferred_node_id":
+		var preferredWorker string
+		if err:=tx.QueryRowContext(ctx,"SELECT worker_id FROM nodes WHERE id=?",preferred).Scan(&preferredWorker);err==nil&&preferredWorker!="" {
+			preferredWorkers=append(preferredWorkers,preferredWorker)
+		}
+	case "prefer_model_profile_id":
+		rows,err:=tx.QueryContext(ctx,"SELECT id FROM workers WHERE status='active' AND applied_model_profile_id=? ORDER BY id",preferred)
+		if err==nil{
+			for rows.Next(){var workerID string;if rows.Scan(&workerID)==nil{preferredWorkers=append(preferredWorkers,workerID)}}
+			_=rows.Close()
+		}
+	default:
+		return false,false,"stored soft preference is unsupported"
+	}
+	if len(preferredWorkers)==0{return false,false,"preferred placement is not currently available"}
+	seen:=map[string]bool{}
+	for _,preferredWorker:=range preferredWorkers{
+		if seen[preferredWorker]{continue}
+		seen[preferredWorker]=true
+		var status string
+		var lastSeen sql.NullString
+		var preferredCapabilities string
+		if err:=tx.QueryRowContext(ctx,"SELECT status,last_seen_at,capabilities_json FROM workers WHERE id=?",preferredWorker).Scan(&status,&lastSeen,&preferredCapabilities);err!=nil||status!="active"||!lastSeen.Valid{
+			continue
+		}
+		last,err:=time.Parse(time.RFC3339Nano,lastSeen.String)
+		now:=time.Now().UTC()
+		if err!=nil||last.After(now.Add(30*time.Second))||telemetryMaxAge<=0||now.Sub(last)>telemetryMaxAge{continue}
+		var preferredAgent string
+		err=tx.QueryRowContext(ctx,`SELECT a.id FROM team_members tm JOIN agents a ON a.id=tm.agent_id
+			WHERE tm.team_id=? AND a.home_worker_id=? AND a.state='active'
+			ORDER BY tm.member_role='coordinator' DESC,a.created_at,a.id LIMIT 1`,teamID,preferredWorker).Scan(&preferredAgent)
+		if err!=nil||preferredAgent==""{continue}
+		if preferredWorker==currentWorkerID{
+			return false,true,""
+		}
+		eligible,reason:=workerMeetsRequirements(ctx,tx,preferredWorker,preferredAgent,teamID,assignmentID,workspaceID,secretRefsJSON,
+			requiredModelProfileID,requiredModelProfileRevision,"{}",preferredCapabilities,requiredCapabilitiesJSON,requirementsJSON,telemetryMaxAge)
+		if eligible{
+			return true,false,fmt.Sprintf("yielding to preferred placement %s because it is online and satisfies hard requirements",preferredWorker)
+		}
+		_ = reason
+	}
+	switch key{
+	case "preferred_worker_id": return false,false,"preferred Worker is offline, lacks a Team Agent, or fails hard eligibility"
+	case "preferred_node_id": return false,false,"preferred Node's Worker is offline, lacks a Team Agent, or fails hard eligibility"
+	case "prefer_model_profile_id": return false,false,"no online Team Worker with the preferred applied model profile satisfies hard eligibility"
+	}
+	return false,false,"preferred placement is unavailable"
+}
 
 func containsStringRecursive(value any,needle string)bool{
 	switch v:=value.(type){
