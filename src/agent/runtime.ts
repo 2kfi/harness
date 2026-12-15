@@ -34,7 +34,7 @@ export interface AgentRunOptions {
 export class AgentRuntime {
   private readonly context: ContextManager;
   private readonly embeddings: EmbeddingsProvider;
-  private readonly computerExecutor?: ComputerCommandExecutor;
+  private readonly computerExecutor: ComputerCommandExecutor | undefined;
 
   constructor(
     private readonly config: HarnessConfig,
