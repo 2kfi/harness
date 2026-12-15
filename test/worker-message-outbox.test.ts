@@ -22,24 +22,25 @@ test("Worker outbox durably queues offline messages and reconciles idempotently 
     assert.deepEqual(queued,{queued:true,pending:1});
     const stat=await fs.stat(file);
     assert.equal(stat.mode&0o777,0o600,"outbox must be private to the Worker account");
+    const restarted=new WorkerMessageOutbox(file);
     let attempts=0;
-    const offline=await outbox.flush(async()=>{
+    const offline=await restarted.flush(async()=>{
       attempts++;
       const error=Object.assign(new Error("offline"),{status:0,code:"CONTROL_PLANE_UNREACHABLE"});
       throw error;
     });
     assert.deepEqual(offline,{sent:0,failed:0,pending:1});
     assert.equal(attempts,1);
-    const stillQueued=await outbox.snapshot();
+    const stillQueued=await restarted.snapshot();
     assert.deepEqual(stillQueued,{pending:1,failed:0});
     const replayed:Array<string>=[];
-    const sent=await outbox.flush(async item=>{
+    const sent=await restarted.flush(async item=>{
       replayed.push(item.idempotency_key);
       return {id:"msg_server_01"};
     });
     assert.deepEqual(sent,{sent:1,failed:0,pending:0});
     assert.deepEqual(replayed,["run_security:message:stable-key"]);
-    assert.equal((await outbox.snapshot()).pending,0);
+    assert.equal((await restarted.snapshot()).pending,0);
   }finally{await fs.rm(root,{recursive:true,force:true});}
 });
 
@@ -58,5 +59,25 @@ test("Worker outbox retains permanent policy denials for operator review rather 
     let retryCount=0;
     await outbox.flush(async()=>{retryCount++;});
     assert.equal(retryCount,0,"permanently rejected messages are retained for review and not resent automatically");
+  }finally{await fs.rm(root,{recursive:true,force:true});}
+});
+
+
+test("concurrent outbox enqueues are serialized and do not overwrite one another",async()=>{
+  const root=await fs.mkdtemp(path.join(os.tmpdir(),"harness-message-outbox-race-"));
+  const file=path.join(root,"outbox.json");
+  const outbox=new WorkerMessageOutbox(file);
+  try{
+    const entries=Array.from({length:20},(_,index)=>({
+      ...message(),to_agent_id:"agt_recipient_"+index,idempotency_key:"concurrent-message-"+index,
+      body:"Review item "+index,
+    }));
+    const queued=await Promise.all(entries.map(entry=>outbox.enqueue(entry)));
+    assert.equal(queued.filter(result=>result.queued).length,20);
+    assert.deepEqual(await outbox.snapshot(),{pending:20,failed:0});
+    const delivered:string[]=[];
+    const result=await new WorkerMessageOutbox(file).flush(async entry=>{delivered.push(entry.idempotency_key);});
+    assert.deepEqual(result,{sent:20,failed:0,pending:0});
+    assert.equal(new Set(delivered).size,20);
   }finally{await fs.rm(root,{recursive:true,force:true});}
 });

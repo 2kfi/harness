@@ -39,7 +39,15 @@ function isTransient(error:unknown):boolean {
 }
 
 export class WorkerMessageOutbox {
+  private operations:Promise<void>=Promise.resolve();
+
   constructor(private readonly filePath:string) {}
+
+  private serialize<T>(operation:()=>Promise<T>):Promise<T> {
+    const result=this.operations.then(operation,operation);
+    this.operations=result.then(()=>undefined,()=>undefined);
+    return result;
+  }
 
   private async read():Promise<QueueFile> {
     try{
@@ -82,7 +90,8 @@ export class WorkerMessageOutbox {
     catch(error){await fs.rm(temporary,{force:true}).catch(()=>undefined);throw error;}
   }
 
-  async enqueue(message:OutboundAgentMessage):Promise<{queued:boolean;pending:number}> {
+  async enqueue(message:OutboundAgentMessage):Promise<{
+    return this.serialize(async()=>{queued:boolean;pending:number}> {
     if(!message.idempotency_key||message.body.length>8000||!message.from_agent_id||!message.to_agent_id){
       throw new Error("Outbound Agent message is invalid or exceeds its bounds.");
     }
@@ -94,9 +103,12 @@ export class WorkerMessageOutbox {
     queue.entries.push({message:{...message},queued_at:new Date().toISOString(),status:"pending"});
     await this.write(queue);
     return {queued:true,pending:queue.entries.filter(entry=>entry.status==="pending").length};
+  
+    });
   }
 
-  async flush(send:(message:OutboundAgentMessage)=>Promise<unknown>):Promise<{sent:number;failed:number;pending:number}> {
+  async flush(send:(message:OutboundAgentMessage)=>Promise<unknown>):Promise<{
+    return this.serialize(async()=>{sent:number;failed:number;pending:number}> {
     const queue=await this.read();
     let sent=0;
     let failed=queue.entries.filter(entry=>entry.status==="failed").length;
@@ -125,13 +137,20 @@ export class WorkerMessageOutbox {
       }
     }
     return {sent,failed,pending:queue.entries.filter(entry=>entry.status==="pending").length};
+  
+    });
   }
 
-  async snapshot():Promise<{pending:number;failed:number}> {
+  async snapshot():Promise<{
+    return this.serialize(async()=>{pending:number;failed:number}> {
     const queue=await this.read();
     return {
       pending:queue.entries.filter(entry=>entry.status==="pending").length,
       failed:queue.entries.filter(entry=>entry.status==="failed").length,
     };
+  
+    });
   }
+
+
 }
