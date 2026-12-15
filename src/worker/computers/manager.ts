@@ -79,7 +79,7 @@ export class DockerCLIRuntime implements ContainerRuntime {
   async exec(containerId:string,args:string[],options:{cwd:string;timeoutMs:number;signal?:AbortSignal}):Promise<ComputerCommandResult> {
     try {
       const result=await execFileAsync(this.dockerPath,[
-        "exec","--user","10001:10001","--workdir",options.cwd,containerId,...args,
+        "exec","--user","0:0","--workdir",options.cwd,containerId,...args,
       ],{
         timeout:options.timeoutMs,
         maxBuffer:1024*1024,
@@ -192,7 +192,9 @@ export class ManagedComputerManager implements ComputerManager,ComputerCommandEx
       "--name","harness-"+record.id,
       "--label","com.2kfi.harness.managed=true",
       "--label","com.2kfi.harness.computer-id="+record.id,
-      "--user","10001:10001",
+      // UID 0 is mapped to the unprivileged Worker account by the required rootless daemon.
+      // The container has no capabilities, cannot gain privileges, and has no host-root namespace.
+      "--user","0:0",
       "--network","none",
       "--read-only",
       "--cap-drop","ALL",
