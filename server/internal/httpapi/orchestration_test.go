@@ -279,3 +279,98 @@ func TestWorkerPersistentComputerRegistrationIsVisibleToAdmin(t *testing.T) {
 	record:=computers[0].(map[string]any)
 	if record["id"]!="cmp_persistent_agent_home_01"||record["kind"]!="persistent"||record["worker_id"]!=worker.id { t.Fatalf("Computer inventory identity mismatch: %v",record) }
 }
+
+
+func TestTemporaryAgentOwnershipAndTerminalCleanupPreservePermanentIdentity(t *testing.T) {
+	server,db,admin:=newTestServer(t)
+	client:=server.Client()
+	worker:=enrollOrchestrationWorker(t,server.URL,client,admin,"Debnet")
+	persistentComputerID:="cmp_persistent_james_01"
+	response,payload:=requestJSON(t,client,server.URL+"/v1/worker/computers",http.MethodPost,map[string]any{
+		"id":persistentComputerID,"name":"James home","kind":"persistent","image":"python:3.12-slim","state":"running",
+		"limits":map[string]int64{"cpu_millicores":1000,"memory_bytes":536870912},
+		"network_policy":map[string]any{"mode":"none"},
+	},nil,"",worker.credential)
+	if response.StatusCode!=http.StatusOK { t.Fatalf("register persistent Agent Computer: status=%d body=%v",response.StatusCode,payload) }
+
+	response,payload=requestJSON(t,client,server.URL+"/v1/admin/agents",http.MethodPost,map[string]any{
+		"name":"James","role":"Security Engineer","kind":"permanent","home_node_id":worker.nodeID,
+		"home_worker_id":worker.id,"computer_id":persistentComputerID,"policy_tier":"routine",
+	},admin.cookie,admin.csrf,"")
+	if response.StatusCode!=http.StatusCreated { t.Fatalf("create permanent Agent: status=%d body=%v",response.StatusCode,payload) }
+	james,_:=payload["id"].(string)
+
+	response,payload=orchestrationAdminRequest(t,client,server.URL,admin,"/v1/admin/work-assignments",http.MethodPost,map[string]any{
+		"title":"Parent task","instructions":"Run the parent task.","agent_id":james,"policy_tier":"routine",
+		"max_attempts":1,"idempotency_key":"temporary-agent-parent-01",
+	})
+	if response.StatusCode!=http.StatusCreated { t.Fatalf("create parent Assignment: status=%d body=%v",response.StatusCode,payload) }
+	parentID,_:=payload["id"].(string)
+
+	temporaryInput:=map[string]any{
+		"name":"One-shot reviewer","role":"Temporary Security Reviewer","kind":"temporary",
+		"home_node_id":worker.nodeID,"home_worker_id":worker.id,"policy_tier":"routine",
+		"parent_assignment_id":parentID,
+	}
+	missingParent:=map[string]any{}
+	for key,value:=range temporaryInput { missingParent[key]=value }
+	missingParent["parent_assignment_id"]="asgn_does_not_exist"
+	response,payload=requestJSON(t,client,server.URL+"/v1/admin/agents",http.MethodPost,missingParent,admin.cookie,admin.csrf,"")
+	if response.StatusCode!=http.StatusBadRequest { t.Fatalf("temporary Agent without a real parent must be rejected: status=%d body=%v",response.StatusCode,payload) }
+
+	withPersistentHome:=map[string]any{}
+	for key,value:=range temporaryInput { withPersistentHome[key]=value }
+	withPersistentHome["computer_id"]=persistentComputerID
+	response,payload=requestJSON(t,client,server.URL+"/v1/admin/agents",http.MethodPost,withPersistentHome,admin.cookie,admin.csrf,"")
+	if response.StatusCode!=http.StatusBadRequest { t.Fatalf("temporary Agent cannot claim a persistent Computer: status=%d body=%v",response.StatusCode,payload) }
+
+	response,payload=requestJSON(t,client,server.URL+"/v1/admin/agents",http.MethodPost,temporaryInput,admin.cookie,admin.csrf,"")
+	if response.StatusCode!=http.StatusCreated { t.Fatalf("create owned temporary Agent: status=%d body=%v",response.StatusCode,payload) }
+	temporaryID,_:=payload["id"].(string)
+	var temporaryState string
+	if err:=db.DB.QueryRow("SELECT state FROM agents WHERE id=?",temporaryID).Scan(&temporaryState);err!=nil||temporaryState!="active" {
+		t.Fatalf("temporary Agent should start active: state=%q err=%v",temporaryState,err)
+	}
+
+	response,payload=requestJSON(t,client,server.URL+"/v1/worker/assignments/next",http.MethodPost,map[string]any{},nil,"",worker.credential)
+	if response.StatusCode!=http.StatusOK { t.Fatalf("claim parent Assignment: status=%d body=%v",response.StatusCode,payload) }
+	claimed,ok:=payload["assignment"].(map[string]any)
+	if !ok||claimed["id"]!=parentID { t.Fatalf("parent Assignment was not claimed: %v",payload) }
+	lease,_:=claimed["lease_token"].(string)
+	computerID:="cmp_ephemeral_task_test1"
+	response,payload=requestJSON(t,client,server.URL+"/v1/worker/computers",http.MethodPost,map[string]any{
+		"id":computerID,"name":"parent task","kind":"ephemeral","image":"python:3.12-slim","state":"running",
+		"limits":map[string]int64{"cpu_millicores":1000,"memory_bytes":536870912},
+		"network_policy":map[string]any{"mode":"none"},"assignment_id":parentID,"agent_id":james,
+	},nil,"",worker.credential)
+	if response.StatusCode!=http.StatusOK { t.Fatalf("register task Computer: status=%d body=%v",response.StatusCode,payload) }
+	response,payload=requestJSON(t,client,server.URL+"/v1/worker/assignments/"+parentID+"/start",http.MethodPost,map[string]any{
+		"lease_token":lease,"local_run_id":"parent-local-run","computer_id":computerID,
+	},nil,"",worker.credential)
+	if response.StatusCode!=http.StatusOK { t.Fatalf("start parent Assignment: status=%d body=%v",response.StatusCode,payload) }
+	response,payload=requestJSON(t,client,server.URL+"/v1/worker/assignments/"+parentID+"/complete",http.MethodPost,map[string]any{
+		"lease_token":lease,"result":map[string]any{"summary":"done"},
+	},nil,"",worker.credential)
+	if response.StatusCode!=http.StatusOK { t.Fatalf("complete parent Assignment: status=%d body=%v",response.StatusCode,payload) }
+
+	var kind,parent,state,computer string
+	if err:=db.DB.QueryRow("SELECT kind,parent_assignment_id,state,computer_id FROM agents WHERE id=?",temporaryID).Scan(&kind,&parent,&state,&computer);err!=nil {
+		t.Fatal(err)
+	}
+	if kind!="temporary"||parent!=parentID||state!="archived"||computer!="" {
+		t.Fatalf("terminal parent should archive only its temporary child identity: kind=%q parent=%q state=%q computer=%q",kind,parent,state,computer)
+	}
+	if err:=db.DB.QueryRow("SELECT kind,state,computer_id FROM agents WHERE id=?",james).Scan(&kind,&state,&computer);err!=nil {
+		t.Fatal(err)
+	}
+	if kind!="permanent"||state!="active"||computer!=persistentComputerID {
+		t.Fatalf("temporary cleanup modified permanent Agent identity: kind=%q state=%q computer=%q",kind,state,computer)
+	}
+	var persistentState string
+	if err:=db.DB.QueryRow("SELECT state FROM managed_computers WHERE id=?",persistentComputerID).Scan(&persistentState);err!=nil||persistentState!="running" {
+		t.Fatalf("temporary cleanup modified persistent Computer: state=%q err=%v",persistentState,err)
+	}
+
+	response,payload=requestJSON(t,client,server.URL+"/v1/admin/agents/"+temporaryID+"/state",http.MethodPatch,map[string]any{"state":"active"},admin.cookie,admin.csrf,"")
+	if response.StatusCode!=http.StatusConflict { t.Fatalf("archived temporary Agent must not reactivate after its parent ends: status=%d body=%v",response.StatusCode,payload) }
+}
