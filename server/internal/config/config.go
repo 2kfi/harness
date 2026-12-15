@@ -20,6 +20,7 @@ type Config struct {
 	WorkerOfflineSecs   int    `json:"worker_offline_seconds"`
 	AdminUsername       string `json:"-"`
 	AdminPassword       string `json:"-"`
+	SecretMasterKey     string `json:"-"`
 }
 
 func Default() Config {
