@@ -1,4 +1,5 @@
 import test from "node:test";
+import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import os from "node:os";
@@ -116,5 +117,35 @@ test("Workspace downloads reject redirects and oversized content",async()=>{
     await assert.rejects(()=>materializer.materialize([resource],{
       workerID:"worker_test_01",workspaceRoot:path.join(root,"computer"),localWorkspaceRoot:path.join(root,"source"),
     }),/download failed/);
+  }finally{await fs.rm(root,{recursive:true,force:true});}
+});
+
+
+test("Workspace materializer downloads, verifies and pins a cross-Worker artifact version",async()=>{
+  const root=await fs.mkdtemp(path.join(os.tmpdir(),"harness-materialize-artifact-"));
+  const bytes=Buffer.from("# Security report\\nVersioned on the control plane.");
+  const checksum=createHash("sha256").update(bytes).digest("hex");
+  const materializer=new WorkspaceMaterializer();
+  const resource:ServerWorkspaceResource={
+    id:"res_artifact_1",kind:"artifact",name:"Security Report",source:"artifact://art_0123456789abcdef",
+    revision:"2",access_mode:"read_only",materialization:"artifact",provenance:{},available_node_ids:[],
+  };
+  try{
+    let requestedID="";
+    const result=await materializer.materialize([resource],{
+      workerID:"worker_deb3",workspaceRoot:path.join(root,"computer"),localWorkspaceRoot:path.join(root,"source"),
+      artifactResolver:async id=>{
+        requestedID=id;
+        return {name:"security-report.md",relative_path:"AI_out/security-report.md",version:2,checksum_sha256:checksum,content:bytes};
+      },
+    });
+    assert.equal(requestedID,"art_0123456789abcdef");
+    assert.equal(result[0]!.resolved_revision,"2");
+    assert.equal(await fs.readFile(result[0]!.path,"utf8"),bytes.toString("utf8"));
+    assert.equal((await fs.stat(result[0]!.path)).mode&0o222,0,"read-only artifact resources must not be writable");
+    await assert.rejects(()=>materializer.materialize([resource],{
+      workerID:"worker_deb3",workspaceRoot:path.join(root,"bad-computer"),localWorkspaceRoot:path.join(root,"source"),
+      artifactResolver:async()=>({name:"security-report.md",relative_path:"AI_out/security-report.md",version:2,checksum_sha256:"0".repeat(64),content:bytes}),
+    }),/SHA-256 integrity verification/);
   }finally{await fs.rm(root,{recursive:true,force:true});}
 });
