@@ -22,6 +22,8 @@ export interface ComputerRecord {
   rootless: true;
   /** Variable names only; values are never persisted in Computer metadata. */
   requiredSecretEnvironmentKeys?: string[];
+  /** Stable persistent Agent Computer whose home is mounted read/write at /agent-home for task Computers. */
+  agentHomeComputerID?: string;
 }
 
 export interface CreateComputerInput {
@@ -31,6 +33,8 @@ export interface CreateComputerInput {
   resources?: Partial<ComputerResources>;
   /** One-run workload credentials. Accepted only for disposable task Computers. */
   secrets?: Record<string,string>;
+  /** Existing persistent Agent Computer ID; never accepts a host path. */
+  agentHomeComputerID?: string;
   /** No caller-supplied host path, mount, runtime option, or Docker argument is accepted. */
 }
 
