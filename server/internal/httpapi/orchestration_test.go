@@ -863,6 +863,14 @@ func TestSchedulerHardModelRequirementAndSoftTeamPreference(t *testing.T) {
 	if _,err:=db.DB.Exec(`INSERT INTO model_profiles(id,name,provider_connection_id,provider_model_id,dialect,context_window_tokens,output_limit_tokens,tool_calling,revision,created_at,updated_at)
 		VALUES(?,?,?,?,?,?,?,?,?,?,?)`,profileID,"Scheduler Required Model",providerID,"security-model","openai_compatible",8192,1024,"native",1,now,now);err!=nil{t.Fatal(err)}
 	response,payload=orchestrationAdminRequest(t,client,server.URL,admin,"/v1/admin/work-assignments",http.MethodPost,map[string]any{
+		"title":"Unavailable model revision","instructions":"The scheduler must reject a stale or unavailable required model revision.",
+		"agent_id":fallbackAgent,"policy_tier":"routine","max_attempts":1,"idempotency_key":"hard-model-stale-revision-01",
+		"required_model_profile_id":profileID,"required_model_profile_revision":"2",
+	})
+	if response.StatusCode!=http.StatusConflict{
+		t.Fatalf("stale required model revision must be rejected: status=%d body=%v",response.StatusCode,payload)
+	}
+	response,payload=orchestrationAdminRequest(t,client,server.URL,admin,"/v1/admin/work-assignments",http.MethodPost,map[string]any{
 		"title":"Hard model compatibility","instructions":"Run only with the required centrally assigned model.",
 		"agent_id":fallbackAgent,"policy_tier":"routine","max_attempts":1,"idempotency_key":"hard-model-required-01",
 		"required_model_profile_id":profileID,"required_model_profile_revision":"1",
