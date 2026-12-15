@@ -288,7 +288,7 @@ function isRecord(value: unknown): value is JsonObject {
 function redact(value: string): string {
   return value
     .replace(/Bearer\s+[A-Za-z0-9._~-]{8,}/gi, "Bearer [REDACTED]")
-    .replace(/(?:api[_-]?key|token|password|secret)(\s*[:=]\s*)[^\s,;]+/gi, "$1[REDACTED]");
+    .replace(/((?:api[_-]?key|token|password|secret)[A-Za-z0-9_-]*\s*[:=]\s*)[^\s,;]+/gi, "$1[REDACTED]");
 }
 
 function safeErrorMessage(error: unknown): string {
