@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"database/sql"
+	"encoding/json"
 	"net/http"
 	"strconv"
 	"strings"
@@ -155,6 +156,11 @@ func (s *Server) createSecretGrant(w http.ResponseWriter,r *http.Request) {
 		if err:=s.db.DB.QueryRowContext(r.Context(),"SELECT 1 FROM nodes WHERE id=?",input.ScopeID).Scan(&exists);err!=nil {
 			writeError(w,404,"scope_not_found","Target Node was not found.",false);return
 		}
+	case "assignment":
+		var exists int
+		if err:=s.db.DB.QueryRowContext(r.Context(),"SELECT 1 FROM work_assignments WHERE id=?",input.ScopeID).Scan(&exists);err!=nil {
+			writeError(w,404,"scope_not_found","Target Assignment was not found.",false);return
+		}
 	}
 	grantID,err:=randomID("grt")
 	if err!=nil { writeError(w,500,"internal_error","Could not create secret grant.",true);return }
@@ -201,43 +207,68 @@ func (s *Server) resolveWorkerSecret(w http.ResponseWriter,r *http.Request) {
 	var input struct {
 		SecretRefID string `json:"secret_ref_id"`
 		ModelProfileID string `json:"model_profile_id"`
+		AssignmentID string `json:"assignment_id"`
+		LeaseToken string `json:"lease_token"`
 		Purpose string `json:"purpose"`
 		ValidateOnly bool `json:"validate_only"`
 	}
-	if decodeJSON(r,&input,16*1024)!=nil || !strings.HasPrefix(input.SecretRefID,"sec_") ||
-		len(input.SecretRefID)>128 || requireText(input.ModelProfileID,128,"model_profile_id")!=nil ||
-		input.Purpose!="model_provider" {
+	if decodeJSON(r,&input,16*1024)!=nil || !strings.HasPrefix(input.SecretRefID,"sec_") || len(input.SecretRefID)>128 ||
+		(input.ModelProfileID=="")== (input.AssignmentID=="") || requireText(input.Purpose,96,"purpose")!=nil {
 		writeError(w,400,"invalid_secret_resolution","Secret resolution request is invalid.",false);return
 	}
 	workerID:=workerIDFromContext(r)
-	var assignedSecret,assignedProfile string
-	err:=s.db.DB.QueryRowContext(r.Context(),`SELECT m.id,p.secret_ref_id
-		FROM worker_model_assignments a JOIN model_profiles m ON m.id=a.model_profile_id
-		JOIN provider_connections p ON p.id=m.provider_connection_id
-		JOIN workers w ON w.id=a.worker_id
-		WHERE a.worker_id=? AND m.id=? AND w.status='active'`,workerID,input.ModelProfileID).Scan(&assignedProfile,&assignedSecret)
-	if err!=nil || assignedProfile!=input.ModelProfileID || assignedSecret!=input.SecretRefID || assignedSecret=="" {
-		writeError(w,403,"secret_scope_denied","This Worker is not authorized to resolve that Secret Reference for the requested model profile.",false);return
-	}
-	var nodeID string
-	_ = s.db.DB.QueryRowContext(r.Context(),"SELECT id FROM nodes WHERE worker_id=?",workerID).Scan(&nodeID)
 	var grantID string
-	err=s.db.DB.QueryRowContext(r.Context(),`SELECT g.id FROM secret_grants g JOIN secrets s ON s.id=g.secret_id
-		WHERE g.secret_id=? AND s.revoked_at='' AND g.revoked_at='' AND g.purpose=?
-		AND (g.expires_at='' OR g.expires_at>?)
-		AND ((g.scope_kind='worker' AND g.scope_id=?) OR (g.scope_kind='node' AND g.scope_id=?))
-		ORDER BY CASE g.scope_kind WHEN 'worker' THEN 0 ELSE 1 END LIMIT 1`,
-		input.SecretRefID,input.Purpose,time.Now().UTC().Format(time.RFC3339Nano),workerID,nodeID).Scan(&grantID)
-	if err!=nil {
-		// A global grant only marks eligibility; it never authorizes delivery by itself.
-		writeError(w,403,"secret_grant_missing","An explicit Worker or Node grant is required; a global eligibility grant alone does not authorize delivery.",false);return
+	if input.ModelProfileID!="" {
+		if requireText(input.ModelProfileID,128,"model_profile_id")!=nil || input.Purpose!="model_provider" {
+			writeError(w,400,"invalid_secret_resolution","Provider Secret resolution scope is invalid.",false);return
+		}
+		var assignedSecret,assignedProfile string
+		err:=s.db.DB.QueryRowContext(r.Context(),`SELECT m.id,p.secret_ref_id
+			FROM worker_model_assignments a JOIN model_profiles m ON m.id=a.model_profile_id
+			JOIN provider_connections p ON p.id=m.provider_connection_id
+			JOIN workers w ON w.id=a.worker_id
+			WHERE a.worker_id=? AND m.id=? AND w.status='active'`,workerID,input.ModelProfileID).Scan(&assignedProfile,&assignedSecret)
+		if err!=nil || assignedProfile!=input.ModelProfileID || assignedSecret!=input.SecretRefID || assignedSecret=="" {
+			writeError(w,403,"secret_scope_denied","This Worker is not authorized to resolve that Secret Reference for the requested model profile.",false);return
+		}
+		var nodeID string
+		_ = s.db.DB.QueryRowContext(r.Context(),"SELECT id FROM nodes WHERE worker_id=?",workerID).Scan(&nodeID)
+		err=s.db.DB.QueryRowContext(r.Context(),`SELECT g.id FROM secret_grants g JOIN secrets s ON s.id=g.secret_id
+			WHERE g.secret_id=? AND s.revoked_at='' AND g.revoked_at='' AND g.purpose=?
+			AND (g.expires_at='' OR g.expires_at>?)
+			AND ((g.scope_kind='worker' AND g.scope_id=?) OR (g.scope_kind='node' AND g.scope_id=?))
+			ORDER BY CASE g.scope_kind WHEN 'worker' THEN 0 ELSE 1 END LIMIT 1`,
+			input.SecretRefID,input.Purpose,time.Now().UTC().Format(time.RFC3339Nano),workerID,nodeID).Scan(&grantID)
+		if err!=nil {
+			writeError(w,403,"secret_grant_missing","An explicit Worker or Node grant is required; a global eligibility grant alone does not authorize delivery.",false);return
+		}
+	} else {
+		if !validIdentifier(input.AssignmentID,128) || !strings.HasPrefix(input.Purpose,"workload_env:") {
+			writeError(w,400,"invalid_secret_resolution","Assignment Secret resolution scope is invalid.",false);return
+		}
+		if _,err:=s.validateAssignmentLease(r.Context(),workerID,input.AssignmentID,input.LeaseToken);err!=nil {
+			writeError(w,403,"secret_assignment_scope_denied","An active Worker Assignment lease is required for workload Secret resolution.",false);return
+		}
+		var refsJSON string
+		if err:=s.db.DB.QueryRowContext(r.Context(),"SELECT secret_refs_json FROM work_assignments WHERE id=? AND assigned_worker_id=?",input.AssignmentID,workerID).Scan(&refsJSON);err!=nil {
+			writeError(w,403,"secret_assignment_scope_denied","Assignment Secret Reference is unavailable to this Worker.",false);return
+		}
+		var refs []struct { SecretRefID string `json:"secret_ref_id"`; Purpose string `json:"purpose"` }
+		if json.Unmarshal([]byte(refsJSON),&refs)!=nil { writeError(w,500,"internal_error","Could not validate Assignment Secret References.",true);return }
+		declared:=false
+		for _,ref:=range refs { if ref.SecretRefID==input.SecretRefID && ref.Purpose==input.Purpose { declared=true;break } }
+		if !declared { writeError(w,403,"secret_assignment_scope_denied","Secret Reference was not declared by this Assignment.",false);return }
+		err:=s.db.DB.QueryRowContext(r.Context(),`SELECT g.id FROM secret_grants g JOIN secrets s ON s.id=g.secret_id
+			WHERE g.secret_id=? AND g.scope_kind='assignment' AND g.scope_id=? AND g.purpose=?
+			AND s.revoked_at='' AND g.revoked_at='' AND (g.expires_at='' OR g.expires_at>?) LIMIT 1`,
+			input.SecretRefID,input.AssignmentID,input.Purpose,time.Now().UTC().Format(time.RFC3339Nano)).Scan(&grantID)
+		if err!=nil { writeError(w,403,"secret_grant_missing","An active explicit Assignment grant is required for workload Secret delivery.",false);return }
 	}
 	var version uint64
 	var nonce,ciphertext []byte
 	var revoked string
-	if err=s.db.DB.QueryRowContext(r.Context(),`SELECT s.current_version,s.revoked_at,v.nonce,v.ciphertext
-		FROM secrets s JOIN secret_versions v ON v.secret_id=s.id AND v.version=s.current_version
-		WHERE s.id=?`,input.SecretRefID).Scan(&version,&revoked,&nonce,&ciphertext);err!=nil || revoked!="" {
+	if err:=s.db.DB.QueryRowContext(r.Context(),`SELECT s.current_version,s.revoked_at,v.nonce,v.ciphertext
+		FROM secrets s JOIN secret_versions v ON v.secret_id=s.id AND v.version=s.current_version WHERE s.id=?`,input.SecretRefID).Scan(&version,&revoked,&nonce,&ciphertext);err!=nil || revoked!="" {
 		writeError(w,404,"secret_not_found","Secret Reference is unavailable.",false);return
 	}
 	if input.ValidateOnly {
@@ -245,13 +276,11 @@ func (s *Server) resolveWorkerSecret(w http.ResponseWriter,r *http.Request) {
 		return
 	}
 	value,err:=s.vault.Decrypt(input.SecretRefID,version,nonce,ciphertext)
-	if err!=nil {
-		writeError(w,500,"secret_decryption_failed","Secret could not be authenticated.",false);return
-	}
+	if err!=nil { writeError(w,500,"secret_decryption_failed","Secret could not be authenticated.",false);return }
 	defer func(){ for i:=range value { value[i]=0 } }()
-	s.recordAudit("worker",workerID,"secret.resolved",input.SecretRefID,map[string]any{
-		"grant_id":grantID,"model_profile_id":input.ModelProfileID,"purpose":input.Purpose,"version":version,
-	})
+	audit:=map[string]any{"grant_id":grantID,"purpose":input.Purpose,"version":version}
+	if input.ModelProfileID!="" { audit["model_profile_id"]=input.ModelProfileID } else { audit["assignment_id"]=input.AssignmentID }
+	s.recordAudit("worker",workerID,"secret.resolved",input.SecretRefID,audit)
 	writeJSON(w,200,map[string]any{"value":string(value),"version":strconv.FormatUint(version,10)})
 }
 
