@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import fs from "node:fs/promises";
+import path from "node:path";
 import type { HarnessConfig } from "../config.js";
 import type { AgentRunOptions,AgentRunResult } from "../agent/runtime.js";
 import type { ComputerCommandExecutor,ComputerRecord } from "./computers/types.js";
@@ -18,7 +20,7 @@ export interface AssignmentRuntime {
     provider_connection_id?:string;
     provider_dialect:string;
     provider_model_id:string;
-  };
+  }|undefined;
   run(task:string,sessionID:string,options?:AgentRunOptions):Promise<AgentRunResult>;
 }
 
