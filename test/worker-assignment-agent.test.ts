@@ -153,9 +153,10 @@ test("Worker resolves Assignment-scoped python-kaggle Secret and injects it only
     assert.deepEqual(computer.injected(),{KAGGLE_TOKEN:fakeCredential});
     assert.ok(computer.wasRemoved(),"the disposable secret-bearing Computer is removed after the Assignment");
     const secretRequests=requests.filter(request=>request.path==="/v1/worker/secrets/resolve");
-    assert.equal(secretRequests.length,2,"the Worker authorizes and then resolves the exact workload grant");
+    assert.equal(secretRequests.length,3,"the Worker authorizes, resolves, and revalidates the grant before use");
     assert.equal(secretRequests[0]!.body?.["validate_only"],true);
     assert.equal(secretRequests[1]!.body?.["validate_only"],false);
+    assert.equal(secretRequests[2]!.body?.["validate_only"],true);
     assert.ok(requests.some(request=>request.path.endsWith("/start")));
     assert.ok(requests.some(request=>request.path.endsWith("/artifacts")));
     assert.ok(requests.some(request=>request.path.endsWith("/complete")));

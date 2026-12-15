@@ -208,9 +208,6 @@ export async function startWorkerAssignmentAgent(options:WorkerAssignmentAgentOp
       });
       const executor:ComputerCommandExecutor={
         runCommand:input=>options.computerManager.runCommandIn(computer!.id,{...input,signal:input.signal??controller.signal}),
-        ...(options.computerManager.runWorkloadOperationIn?{
-          runWorkloadOperation:input=>options.computerManager.runWorkloadOperationIn!(computer!.id,input),
-        }:{}),
       };
       const requiredSecretNames=new Set<string>();
       for(const resource of materialized.filter(item=>item.kind==="environment_profile")){
@@ -254,6 +251,18 @@ export async function startWorkerAssignmentAgent(options:WorkerAssignmentAgentOp
           computer=await options.computerManager.rebuild(computer.id,resolved);
         }finally{
           for(const name of Object.keys(resolved)) resolved[name]="";
+        }
+        if(options.computerManager.runWorkloadOperationIn){
+          executor.runWorkloadOperation=async input=>{
+            // Revalidate grant, purpose, Worker identity, and current Assignment lease
+            // every time a secret-bearing operation is requested. Revocation or
+            // Secret Service unavailability prevents use of the already-injected value.
+            for(const ref of secretRefs){
+              const scope={workerId:identity.worker_id,assignmentId:assignment.id,leaseToken:assignment.lease_token,purpose:ref.purpose};
+              await secretResolver.validate(ref.secret_ref_id,scope,controller.signal);
+            }
+            return options.computerManager.runWorkloadOperationIn!(computer!.id,input);
+          };
         }
       }
 
