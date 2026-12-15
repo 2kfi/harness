@@ -886,6 +886,49 @@ func TestSchedulerHardModelRequirementAndSoftTeamPreference(t *testing.T) {
 	if !ok||claimed["id"]!=modelAssignmentID||claimed["run"].(map[string]any)["model_profile_id"]!=profileID{
 		t.Fatalf("compatible Worker did not receive hard-model Assignment with pinned provenance: %v",payload)
 	}
+
+	// Exercise the two remaining soft preference forms through the same claim
+	// path. The preferred Worker must be online, belong to the Team, and pass
+	// hard eligibility before another Worker is asked to yield.
+	fresh:=time.Now().UTC().Format(time.RFC3339Nano)
+	for _,worker:=range []orchestrationWorker{preferred,fallback}{
+		if _,err:=db.DB.Exec("UPDATE workers SET last_seen_at=? WHERE id=?",fresh,worker.id);err!=nil{t.Fatal(err)}
+	}
+	var fallbackNodeID string
+	if err:=db.DB.QueryRow("SELECT node_id FROM workers WHERE id=?",fallback.id).Scan(&fallbackNodeID);err!=nil{t.Fatal(err)}
+	createPreferredAssignment:=func(key string,preferences map[string]any)string{
+		t.Helper()
+		response,payload:=orchestrationAdminRequest(t,client,server.URL,admin,"/v1/admin/work-assignments",http.MethodPost,map[string]any{
+			"title":"Soft preference path","instructions":"Exercise an explicit placement preference.",
+			"team_id":teamID,"policy_tier":"routine","max_attempts":1,"idempotency_key":key,
+			"soft_preferences":preferences,
+		})
+		if response.StatusCode!=http.StatusCreated{t.Fatalf("create soft-preference Assignment %q: status=%d body=%v",key,response.StatusCode,payload)}
+		id,_:=payload["id"].(string)
+		return id
+	}
+	assertYieldThenClaim:=func(id,label string){
+		t.Helper()
+		response,payload:=requestJSON(t,client,server.URL+"/v1/worker/assignments/next",http.MethodPost,map[string]any{},nil,"",preferred.credential)
+		if response.StatusCode!=http.StatusOK||payload["assignment"]!=nil{
+			t.Fatalf("non-preferred Worker should yield for %s: status=%d body=%v",label,response.StatusCode,payload)
+		}
+		rejections,ok:=payload["placement_rejections"].([]any)
+		if !ok||len(rejections)==0||!strings.Contains(rejections[0].(map[string]any)["reason"].(string),"yielding to preferred placement"){
+			t.Fatalf("scheduler did not explain %s preference yield: %v",label,payload)
+		}
+		response,payload=requestJSON(t,client,server.URL+"/v1/worker/assignments/next",http.MethodPost,map[string]any{},nil,"",fallback.credential)
+		if response.StatusCode!=http.StatusOK{t.Fatalf("preferred %s Worker claim: status=%d body=%v",label,response.StatusCode,payload)}
+		claimed,ok:=payload["assignment"].(map[string]any)
+		if !ok||claimed["id"]!=id||claimed["agent_id"]!=fallbackAgent||!strings.Contains(claimed["placement_reason"].(string),"soft placement preference matched"){
+			t.Fatalf("preferred %s placement did not claim with an explanatory reason: %v",label,payload)
+		}
+	}
+
+	nodeAssignment:=createPreferredAssignment("soft-preference-node-01",map[string]any{"preferred_node_id":fallbackNodeID})
+	assertYieldThenClaim(nodeAssignment,"Node")
+	modelPreferenceAssignment:=createPreferredAssignment("soft-preference-model-01",map[string]any{"prefer_model_profile_id":profileID})
+	assertYieldThenClaim(modelPreferenceAssignment,"model profile")
 }
 
 
