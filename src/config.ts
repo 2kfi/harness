@@ -40,6 +40,7 @@ export interface HarnessConfig {
     rootDirectory: string;
     requireRootless: boolean;
     defaultImage: string;
+    allowedImages: string[];
     maxCpuCores: number;
     maxMemoryBytes: number;
     maxPids: number;
@@ -119,6 +120,8 @@ export function defaultConfig(root = getHarnessHome()): HarnessConfig {
       rootDirectory: path.resolve(root,process.env["HARNESS_COMPUTER_ROOT"] ?? "computers"),
       requireRootless: bool(process.env["HARNESS_COMPUTER_REQUIRE_ROOTLESS"], true),
       defaultImage: process.env["HARNESS_COMPUTER_DEFAULT_IMAGE"] ?? "python:3.12-slim",
+      allowedImages: (process.env["HARNESS_COMPUTER_ALLOWED_IMAGES"] ??
+        "python:3.12-slim,node:22-bookworm-slim,golang:1.24-bookworm").split(",").map(value=>value.trim()).filter(Boolean),
       maxCpuCores: number(process.env["HARNESS_COMPUTER_MAX_CPU"], 4),
       maxMemoryBytes: number(process.env["HARNESS_COMPUTER_MAX_MEMORY_BYTES"], 8*1024*1024*1024),
       maxPids: number(process.env["HARNESS_COMPUTER_MAX_PIDS"], 256),
