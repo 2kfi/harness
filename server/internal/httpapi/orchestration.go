@@ -452,7 +452,7 @@ func (s *Server) claimNextAssignment(w http.ResponseWriter,r *http.Request) {
 	placementRejections:=[]map[string]any{}
 	for _,candidate:=range candidates{
 		if candidate.deadline!=""{deadline,e:=time.Parse(time.RFC3339Nano,candidate.deadline);if e==nil&&now.After(deadline){_,_=tx.ExecContext(r.Context(),"UPDATE work_assignments SET state='expired',updated_at=? WHERE id=? AND state='queued'",now.Format(time.RFC3339Nano),candidate.id);_=archiveTemporaryAgents(r.Context(),tx,candidate.id,now.Format(time.RFC3339Nano));_=insertAssignmentEvent(tx,r.Context(),candidate.id,"","deadline:"+candidate.id,"expired","system","server",map[string]any{"reason":"deadline_elapsed"});continue}}
-		eligible,placementReason:=workerMeetsRequirements(r.Context(),tx,workerID,capabilitiesJSON,candidate.id,candidate.workspace,candidate.secretRefs,candidate.caps,candidate.resources,time.Duration(s.cfg.WorkerOfflineSecs)*time.Second)
+		eligible,placementReason:=workerMeetsRequirements(r.Context(),tx,workerID,candidate.id,candidate.workspace,candidate.secretRefs,capabilitiesJSON,candidate.caps,candidate.resources,time.Duration(s.cfg.WorkerOfflineSecs)*time.Second)
 		if !eligible {
 			placementRejections=append(placementRejections,map[string]any{"assignment_id":candidate.id,"worker_id":workerID,"eligible":false,"reason":placementReason})
 			continue
