@@ -8,11 +8,15 @@ interface ClientConfigFile {
     url?: string;
     socketPath?: string;
   };
+  server?: {
+    url?: string;
+  };
 }
 
 export interface ResolvedClientOptions extends WorkerClientOptions {
   connectionKey: string;
   home: string;
+  serverUrl?: string;
 }
 
 /** Resolve connection settings without ever persisting a bearer token. */
@@ -37,6 +41,9 @@ export function resolveWorkerOptions(
 
   const configuredUrl = config.worker?.url;
   const configuredSocket = config.worker?.socketPath;
+  const serverOverride = optionValue(args, "--server-url");
+  const rawServerUrl = serverOverride ?? env["HARNESS_SERVER_URL"] ?? config.server?.url;
+  const serverUrl = rawServerUrl ? normalizeServerUrl(rawServerUrl) : undefined;
   const urlOverride = optionValue(args, "--url") ?? optionValue(args, "--worker-url");
   const socketOverride = optionValue(args, "--socket") ?? optionValue(args, "--worker-socket");
   if (urlOverride && socketOverride) {
@@ -61,11 +68,11 @@ export function resolveWorkerOptions(
     if (!token) {
       throw new Error("Remote Worker authentication is required. Set " + tokenEnv + " to a scoped TUI bearer token.");
     }
-    return { url: parsed.toString().replace(/\/$/, ""), token, connectionKey: "url:" + parsed.origin + parsed.pathname, home };
+    return { url: parsed.toString().replace(/\/$/, ""), token, connectionKey: "url:" + parsed.origin + parsed.pathname, home, ...(serverUrl ? { serverUrl } : {}) };
   }
 
   const socket = expandHome(socketPath ?? path.join(home, "state", "worker.sock"));
-  return { socketPath: path.resolve(socket), ...(token ? { token } : {}), connectionKey: "socket:" + path.resolve(socket), home };
+  return { socketPath: path.resolve(socket), ...(token ? { token } : {}), connectionKey: "socket:" + path.resolve(socket), home, ...(serverUrl ? { serverUrl } : {}) };
 }
 
 export function getClientConfigPath(env: NodeJS.ProcessEnv = process.env): string {
@@ -107,4 +114,15 @@ function expandHome(value: string): string {
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+function normalizeServerUrl(value: string): string {
+  const parsed = new URL(value);
+  if (parsed.username || parsed.password || parsed.search || parsed.hash) {
+    throw new Error("Do not put credentials, query parameters, or fragments in a Harness Server URL.");
+  }
+  if (parsed.protocol !== "https:" && !(parsed.protocol === "http:" && isLoopback(parsed.hostname))) {
+    throw new Error("Remote Harness Server URLs must use HTTPS. Plain HTTP is allowed only for loopback development.");
+  }
+  return parsed.toString().replace(/\/$/, "");
 }

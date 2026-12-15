@@ -9,6 +9,16 @@ import { runTask } from "./runner.js";
 import { editInput } from "./keyboard.js";
 import type { ConnectionState, JsonObject, SseEvent, WorkerCapabilities, WorkerHealth, WorkerRun, WorkerSession } from "./types.js";
 import { stripTerminalControls } from "./terminal.js";
+import { ServerApiClient } from "./server-api.js";
+import {
+  formatNodeDetail,
+  formatOperatorPage,
+  labelFor,
+  loadOperatorPage,
+  OPERATOR_VIEWS,
+  operatorViewForKey,
+} from "./operator.js";
+import type { NodeDTO, OperatorPage, OperatorView } from "./operator.js";
 
 interface DisplayLine { role: "user" | "assistant" | "tool" | "system" | "approval" | "error"; text: string }
 interface ClientState { lastRunBySession: Record<string, string> }
@@ -16,7 +26,16 @@ export interface ClientTUIOptions {
   sessionId?: string;
   instructions?: string;
   statePath?: string;
+  serverUrl?: string;
 }
+
+type OperatorAction =
+  | { kind: "node-select"; items: JsonObject[]; selected: number }
+  | { kind: "node-detail"; node: NodeDTO }
+  | { kind: "model-worker"; items: JsonObject[]; selected: number }
+  | { kind: "model-profile"; items: JsonObject[]; selected: number; workerId: string }
+  | { kind: "approval-select"; items: JsonObject[]; selected: number; decision: "approve" | "deny" }
+  | { kind: "approval-confirm"; approval: JsonObject; decision: "approve" | "deny" };
 
 const SPIN = ["◐", "◓", "◑", "◒"];
 const HELP = [
@@ -68,6 +87,20 @@ export async function startClientTUI(api: WorkerApiClient, options: ClientTUIOpt
   let spinner = 0;
   let streamController: AbortController | undefined;
   let currentAssistant: DisplayLine | undefined;
+  const serverApi = options.serverUrl ? new ServerApiClient({ baseUrl: options.serverUrl }) : undefined;
+  let activeView: OperatorView = "chat";
+  let operatorPage: OperatorPage | undefined;
+  let operatorRefreshSequence = 0;
+  let operatorScrollOffset = 0;
+  let operatorSelectedIndex = 0;
+  let navOpen = false;
+  let navIndex = 0;
+  let loginMode: "username" | "password" | undefined;
+  let loginUsername = "";
+  let loginPassword = "";
+  let loginInput = "";
+  let operatorAction: OperatorAction | undefined;
+  let operatorNotice = "";
   const rawBefore = stdin.isRaw;
 
   const stateKey = (id: string) => api.connectionKey + "::" + id;
@@ -100,11 +133,12 @@ export async function startClientTUI(api: WorkerApiClient, options: ClientTUIOpt
   }
 
   function render(): void {
-    const width = Math.max(48, Math.min(stdout.columns ?? 80, 160));
-    const height = Math.max(14, stdout.rows ?? 24);
-    const innerWidth = width - 5;
-    const bodyHeight = Math.max(3, height - 11);
-    const lines: string[] = [];
+    const width = Math.max(24, Math.min(stdout.columns ?? 80, 160));
+    const height = Math.max(10, stdout.rows ?? 24);
+    const innerWidth = Math.max(16, width - 5);
+    const isChat = activeView === "chat" && !navOpen && !operatorAction;
+    const bodyHeight = Math.max(2, height - (isChat ? 14 : 10));
+    const transcriptLines: string[] = [];
     for (const item of display) {
       const label = item.role === "user" ? color("36;1", "you")
         : item.role === "assistant" ? color("32;1", "harness")
@@ -112,14 +146,14 @@ export async function startClientTUI(api: WorkerApiClient, options: ClientTUIOpt
         : item.role === "approval" ? color("35;1", "approval")
         : item.role === "error" ? color("31;1", "error")
         : color("2", "info");
-      lines.push("  " + label);
-      lines.push(...wrapText(item.text || "(empty)", innerWidth).map(line => "  " + line));
-      lines.push("");
+      transcriptLines.push("  " + label);
+      transcriptLines.push(...wrapText(item.text || "(empty)", innerWidth).map(line => "  " + line));
+      transcriptLines.push("");
     }
-    const end = Math.max(0, lines.length - scrollOffset);
-    const start = Math.max(0, end - bodyHeight);
-    const visible = lines.slice(start, end);
-    const pad = Math.max(0, bodyHeight - visible.length);
+    const transcriptEnd = Math.max(0, transcriptLines.length - scrollOffset);
+    const transcriptStart = Math.max(0, transcriptEnd - bodyHeight);
+    const transcriptVisible = transcriptLines.slice(transcriptStart, transcriptEnd);
+    const transcriptPad = Math.max(0, bodyHeight - transcriptVisible.length);
 
     const inputLines = input.split("\n");
     const shownInput = inputLines.slice(-3);
@@ -129,34 +163,355 @@ export async function startClientTUI(api: WorkerApiClient, options: ClientTUIOpt
     const worker = stringField(health, "name") ?? stringField(health, "worker_id") ?? "Worker";
     const version = stringField(capabilities, "worker_version") ?? "version unknown";
     const model = isRecord(capabilities["model"]) ? JSON.stringify(capabilities["model"]) : stringField(capabilities, "model") ?? "not reported";
+    const agentContext = isRecord(capabilities["agent"]) ? capabilities["agent"] : {};
+    const computerContext = isRecord(capabilities["computer"]) ? capabilities["computer"] : {};
+    const workspaceContext = isRecord(capabilities["workspace"]) ? capabilities["workspace"] : {};
+    const agentName = stringField(agentContext, "name") ?? stringField(capabilities, "agent_name") ?? "not reported";
+    const agentRole = stringField(agentContext, "role") ?? stringField(capabilities, "agent_role") ?? "not reported";
+    const computerName = stringField(computerContext, "name") ?? stringField(capabilities, "computer_name") ?? "not reported";
+    const workspaceName = stringField(workspaceContext, "name") ?? stringField(capabilities, "workspace_name") ?? "not reported";
     const runLabel = activeRunId ? activeRunState + " · " + activeRunId : "idle";
     const stateColor = connection === "connected" ? color("32;1", "● connected")
       : connection === "connecting" ? color("33;1", "◌ connecting")
       : color("31;1", "● disconnected");
+    const serverLabel = serverApi?.authenticated
+      ? color("32;1", "Server signed in")
+      : options.serverUrl ? color("33;1", "Server sign-in required") : color("2", "Server not configured");
 
+    const navLabel = OPERATOR_VIEWS.map(item => activeView === item.id
+      ? color("1;36", "[" + item.label + "]")
+      : color("2", item.label)).join("  ");
     const output: string[] = [];
-    output.push(color("1;36", " HARNESS ") + color("2", "// CLIENT") + "  " + fitLine(worker, 22) + "  " + stateColor);
+    output.push(color("1;36", " HARNESS ") + color("2", "// OPERATOR") + "  " + fitLine(worker, 16) + "  " + stateColor);
     output.push(color("2", "─".repeat(width)));
-    output.push(" " + color("36;1", "worker") + " " + fitLine(version, 18) + "  " + color("2", "·") + "  " +
-      color("36;1", "model") + " " + fitLine(model, 20) + "  " + color("2", "·") + "  " +
-      color("36;1", "session") + " " + fitLine(sessionId ?? "none", 18));
-    output.push(" " + color("36;1", "run") + " " + fitLine(runLabel, Math.max(12, width - 10)) +
-      (instructions ? color("2", "  · task instructions set") : ""));
+    output.push(fitLine(navLabel, width));
+    output.push(" " + color("36;1", "worker") + " " + fitLine(version, 14) + "  " +
+      color("36;1", "model") + " " + fitLine(model, 16) + "  " +
+      color("36;1", "session") + " " + fitLine(sessionId ?? "none", 14));
+    output.push(" " + color("36;1", "run") + " " + fitLine(runLabel, Math.max(8, width - 8)) +
+      "  " + fitLine(serverLabel, 24));
+    output.push(" " + color("36;1", "agent") + " " + fitLine(agentName, 14) +
+      " · " + color("36;1", "role") + " " + fitLine(agentRole, 14) +
+      " · " + color("36;1", "computer") + " " + fitLine(computerName, 12) +
+      " · " + color("36;1", "workspace") + " " + fitLine(workspaceName, 12));
     output.push(color("2", "─".repeat(width)));
-    output.push(...Array(pad).fill(""));
-    output.push(...visible);
+
+    if (navOpen) {
+      output.push(" NAVIGATION · choose a workspace");
+      output.push(" ↑/↓ move · Enter open · Esc close · number key jump");
+      output.push("");
+      for (let index = 0; index < OPERATOR_VIEWS.length; index++) {
+        const item = OPERATOR_VIEWS[index]!;
+        const selected = index === navIndex;
+        output.push((selected ? color("36;1", " › ") : "   ") +
+          fitLine(item.key + "  " + item.label, width - 6));
+      }
+    } else if (operatorAction) {
+      output.push(" OPERATOR ACTION");
+      if (operatorAction.kind === "node-detail") {
+        output.push("NODE DETAIL · Esc returns");
+        output.push("");
+        output.push(...formatNodeDetail(operatorAction.node).flatMap(line => wrapText(line, Math.max(16, width - 6))));
+      } else if (operatorAction.kind === "node-select" || operatorAction.kind === "model-worker" || operatorAction.kind === "model-profile" || operatorAction.kind === "approval-select") {
+        const title = operatorAction.kind === "node-select" ? "Choose a Node"
+          : operatorAction.kind === "model-worker" ? "Choose the target Worker"
+          : operatorAction.kind === "model-profile" ? "Choose the Model Profile to assign"
+          : "Choose the Approval request";
+        output.push(title + " · ↑/↓ move · Enter select · Esc cancel");
+        output.push("");
+        for (let index = 0; index < operatorAction.items.length; index++) {
+          const item = operatorAction.items[index]!;
+          const name = stringField(item, "name") ?? stringField(item, "title") ??
+            stringField(item, "operation") ?? stringField(item, "id") ?? "Unnamed record";
+          const id = stringField(item, "id") ?? "ID unavailable";
+          const stateText = operatorAction.kind === "approval-select"
+            ? " · " + (stringField(item, "operation") ?? "operation") + " · " + (stringField(item, "status") ?? "unknown")
+            : operatorAction.kind === "node-select"
+              ? " · " + (stringField(item, "status") ?? (item["online"] === true ? "online" : "offline"))
+              : "";
+          output.push((index === operatorAction.selected ? color("36;1", " › ") : "   ") +
+            fitLine(name + " · " + id + stateText, width - 6));
+        }
+      } else {
+        const approval = operatorAction.approval;
+        output.push((operatorAction.decision === "approve" ? "APPROVE" : "DENY") + " · " +
+          (stringField(approval, "operation") ?? "requested operation"));
+        output.push("Agent " + (stringField(approval, "agent_name") ?? stringField(approval, "requested_by_agent_id") ?? "unknown"));
+        output.push("Scope " + safeActionText(JSON.stringify(approval["details"] ?? {})));
+        output.push("Risk " + safeActionText(stringField(approval, "risk_reason") ?? "not reported"));
+        output.push("");
+        output.push("Press Y to confirm this audited decision, or Esc/N to cancel.");
+      }
+    } else if (isChat) {
+      output.push(...Array(transcriptPad).fill(""));
+      output.push(...transcriptVisible);
+    } else {
+      const page = operatorPage ?? {
+        view: activeView,
+        title: labelFor(activeView),
+        rows: ["Loading…"],
+        status: "loading" as const,
+      };
+      const pageLines = formatOperatorPage(page, width, height);
+      const pageEnd = Math.max(0, pageLines.length - operatorScrollOffset);
+      const pageStart = Math.max(0, pageEnd - bodyHeight);
+      const visible = pageLines.slice(pageStart, pageEnd);
+      output.push(...Array(Math.max(0, bodyHeight - visible.length)).fill(""));
+      output.push(...visible);
+      if (operatorNotice) output.push(color("33;1", fitLine(operatorNotice, width - 2)));
+    }
+
     output.push(color("2", "─".repeat(width)));
-    output.push(" " + color("36;1", "›") + " " + shownInput.join("\n   "));
-    if (shownInput.length < 3) output.push(...Array(3 - shownInput.length).fill(""));
-    output.push(color("2", "─".repeat(width)));
-    const activity = busy ? SPIN[spinner % SPIN.length] + " " + status : status;
-    output.push(" " + color("2", fitLine(activity, width - 2)));
-    output.push(color("2", fitLine(" Enter send  Ctrl+J newline  PgUp/PgDn scroll  /help commands  /quit detach", width)));
+    if (loginMode) {
+      const shown = loginMode === "password" ? "•".repeat(loginInput.length) : loginInput;
+      output.push(" Server sign-in · " + loginMode + ": " + fitLine(shown, width - 26));
+      output.push(" Enter continue · Esc cancel · password is hidden and never saved");
+    } else if (operatorAction) {
+      output.push(" Action is not submitted until you confirm the selection.");
+      output.push(" Esc cancel · Ctrl+O return to navigation");
+    } else if (isChat) {
+      output.push(" " + color("36;1", "›") + " " + shownInput.join("\n   "));
+      if (shownInput.length < 3) output.push(...Array(3 - shownInput.length).fill(""));
+      output.push(color("2", "─".repeat(width)));
+      const activity = busy ? SPIN[spinner % SPIN.length] + " " + status : status;
+      output.push(" " + color("2", fitLine(activity, width - 2)));
+      output.push(color("2", fitLine(" Enter send  Ctrl+J newline  Ctrl+O navigate  /help  /quit detach", width)));
+    } else {
+      const activity = busy ? SPIN[spinner % SPIN.length] + " " + status : status;
+      output.push(" " + color("2", fitLine(activity, width - 2)));
+      output.push(color("2", fitLine(" Ctrl+O navigate  Esc Chat  r refresh  L sign in  ↑/↓ scroll  Enter details", width)));
+    }
     stdout.write("\u001b[?25l\u001b[2J\u001b[H" + output.slice(0, height).join("\n"));
-    const promptTop = height - 6;
-    const row = Math.min(height - 3, promptTop + cursorLine + 1);
-    const col = Math.min(width, 4 + cursorColumn);
-    stdout.write("\u001b[" + row + ";" + col + "H\u001b[?25h");
+    if (isChat && !loginMode && !operatorAction && !navOpen) {
+      const promptTop = height - 6;
+      const row = Math.min(height - 3, promptTop + cursorLine + 1);
+      const col = Math.min(width, 4 + cursorColumn);
+      stdout.write("\u001b[" + row + ";" + col + "H\u001b[?25h");
+    } else {
+      stdout.write("\u001b[?25l");
+    }
+  }
+  async function refreshOperatorView(): Promise<void> {
+    if (activeView === "chat") return;
+    const sequence = ++operatorRefreshSequence;
+    operatorScrollOffset = 0;
+    operatorNotice = "";
+    if (!serverApi) {
+      operatorPage = {
+        view: activeView, title: labelFor(activeView), status: "offline",
+        rows: ["No Harness Server URL is configured.", "Set HARNESS_SERVER_URL or server.url in ~/.config/harness/client.json, then restart the client."],
+      };
+      render();
+      return;
+    }
+    if (!serverApi.authenticated) {
+      operatorPage = {
+        view: activeView, title: labelFor(activeView), status: "offline",
+        rows: ["Server " + serverApi.baseUrl, "Sign in with L to load authoritative control-plane data.", "The local Worker chat remains available independently."],
+      };
+      render();
+      return;
+    }
+    operatorPage = { view: activeView, title: labelFor(activeView), rows: [], status: "loading" };
+    render();
+    const page = await loadOperatorPage(serverApi, activeView);
+    if (sequence !== operatorRefreshSequence || activeView !== page.view) return;
+    operatorPage = page;
+    if (!serverApi.authenticated) {
+      operatorPage.status = "offline";
+      operatorPage.notice = "Server session expired. Press L to sign in again.";
+    }
+    status = page.status === "error" ? "Server view failed" : "Server · " + page.title;
+    render();
+  }
+
+  function openOperatorView(view: OperatorView): void {
+    activeView = view;
+    navOpen = false;
+    operatorAction = undefined;
+    operatorSelectedIndex = 0;
+    operatorScrollOffset = 0;
+    scrollOffset = 0;
+    if (view === "chat") {
+      operatorRefreshSequence++;
+      status = busy ? "Following Worker run" : "Chat";
+      render();
+      return;
+    }
+    void refreshOperatorView();
+    render();
+  }
+
+  function openNavigation(): void {
+    navIndex = Math.max(0, OPERATOR_VIEWS.findIndex(item => item.id === activeView));
+    navOpen = true;
+    render();
+  }
+
+  function startServerLogin(): void {
+    if (!serverApi) {
+      operatorNotice = "Configure HARNESS_SERVER_URL before signing in.";
+      status = "Server URL not configured";
+      render();
+      return;
+    }
+    loginUsername = "";
+    loginPassword = "";
+    loginInput = "";
+    loginMode = "username";
+    render();
+  }
+
+  async function completeServerLogin(): Promise<void> {
+    if (!serverApi) return;
+    const password = loginPassword;
+    loginPassword = "";
+    try {
+      await serverApi.login(loginUsername, password);
+      status = "Signed in to Harness Server";
+      add("system", "Authenticated to Harness Server as " + (serverApi.currentUser?.username ?? "operator") +
+        " · role " + (serverApi.currentUser?.role ?? "unknown") + ". The session stays in memory only.");
+      await refreshOperatorView();
+    } catch (error) {
+      status = "Server sign-in failed";
+      operatorNotice = errorMessage(error);
+      add("error", "Server sign-in failed · " + errorMessage(error));
+    } finally {
+      loginPassword = "";
+      loginInput = "";
+      loginMode = undefined;
+      render();
+    }
+  }
+
+  async function beginNodeDetails(): Promise<void> {
+    if (!serverApi) return;
+    try {
+      const nodes = await serverApi.list<NodeDTO>("/v1/admin/nodes?limit=100", "nodes");
+      if (!nodes.length) { operatorNotice = "No Nodes are available."; render(); return; }
+      operatorAction = { kind: "node-select", items: nodes, selected: 0 };
+      render();
+    } catch (error) {
+      operatorNotice = errorMessage(error);
+      render();
+    }
+  }
+
+  async function beginModelAssignment(): Promise<void> {
+    if (!serverApi) return;
+    try {
+      serverApi.requireAdministrator();
+      const workers = await serverApi.list<JsonObject>("/v1/admin/workers?limit=100", "workers");
+      if (!workers.length) { operatorNotice = "No Workers are available for model assignment."; render(); return; }
+      operatorAction = { kind: "model-worker", items: workers, selected: 0 };
+      render();
+    } catch (error) {
+      operatorNotice = errorMessage(error);
+      render();
+    }
+  }
+
+  async function beginApprovalDecision(decision: "approve" | "deny"): Promise<void> {
+    if (!serverApi) return;
+    try {
+      serverApi.requireAdministrator();
+      const approvals = await serverApi.list<JsonObject>("/v1/admin/approvals", "approvals");
+      const pending = approvals.filter(item => stringField(item, "status") === "pending");
+      if (!pending.length) { operatorNotice = "There are no pending approvals."; render(); return; }
+      operatorAction = { kind: "approval-select", items: pending, selected: 0, decision };
+      render();
+    } catch (error) {
+      operatorNotice = errorMessage(error);
+      render();
+    }
+  }
+
+  async function selectOperatorAction(): Promise<void> {
+    if (!operatorAction || !serverApi) return;
+    const action = operatorAction;
+    if (action.kind === "node-select") {
+      const node = action.items[action.selected];
+      const nodeId = node ? stringField(node, "id") : undefined;
+      if (!nodeId) { operatorNotice = "The selected Node has no stable ID."; operatorAction = undefined; render(); return; }
+      try {
+        const detail = await serverApi.get<NodeDTO>("/v1/admin/nodes/" + encodeURIComponent(nodeId));
+        operatorAction = { kind: "node-detail", node: detail };
+      } catch (error) {
+        operatorAction = undefined;
+        operatorNotice = errorMessage(error);
+      }
+      render();
+      return;
+    }
+    if (action.kind === "model-worker") {
+      const worker = action.items[action.selected];
+      const workerId = worker ? stringField(worker, "id") : undefined;
+      if (!workerId) { operatorNotice = "The selected Worker has no stable ID."; operatorAction = undefined; render(); return; }
+      try {
+        const profiles = await serverApi.list<JsonObject>("/v1/admin/model-profiles", "model_profiles");
+        if (!profiles.length) { operatorNotice = "Register a Model Profile before assigning one."; operatorAction = undefined; render(); return; }
+        operatorAction = { kind: "model-profile", items: profiles, selected: 0, workerId };
+      } catch (error) {
+        operatorAction = undefined;
+        operatorNotice = errorMessage(error);
+      }
+      render();
+      return;
+    }
+    if (action.kind === "model-profile") {
+      const profile = action.items[action.selected];
+      const profileId = profile ? stringField(profile, "id") : undefined;
+      if (!profileId) { operatorNotice = "The selected Model Profile has no stable ID."; operatorAction = undefined; render(); return; }
+      operatorAction = undefined;
+      try {
+        await serverApi.assignWorkerModel(action.workerId, profileId);
+        status = "Model assignment published";
+        operatorNotice = "Desired model assignment submitted. The Worker must reconcile and report the applied revision.";
+        add("system", "Published model profile " + profileId + " to Worker " + action.workerId + ". Applied state is not assumed.");
+        await refreshOperatorView();
+      } catch (error) {
+        operatorNotice = errorMessage(error);
+      }
+      render();
+      return;
+    }
+    if (action.kind === "approval-select") {
+      const approval = action.items[action.selected];
+      if (!approval) { operatorNotice = "No approval is selected."; operatorAction = undefined; render(); return; }
+      operatorAction = { kind: "approval-confirm", approval, decision: action.decision };
+      render();
+    }
+  }
+
+  async function confirmOperatorAction(): Promise<void> {
+    if (!operatorAction || operatorAction.kind !== "approval-confirm" || !serverApi) return;
+    const { approval, decision } = operatorAction;
+    const approvalId = stringField(approval, "id");
+    if (!approvalId) { operatorAction = undefined; operatorNotice = "The Approval has no stable ID."; render(); return; }
+    operatorAction = undefined;
+    try {
+      await serverApi.decideApproval(
+        approvalId,
+        decision,
+        (decision === "approve" ? "Approved" : "Denied") + " by the operator from Harness TUI.",
+      );
+      status = "Approval decision recorded";
+      operatorNotice = "The Server recorded the decision. Worker-side policy remains authoritative at execution time.";
+      add("system", "Approval " + approvalId + " · " + decision + ". The Worker still rechecks local policy.");
+      await refreshOperatorView();
+    } catch (error) {
+      operatorNotice = errorMessage(error);
+    }
+    render();
+  }
+
+  function moveActionSelection(delta: number): void {
+    if (!operatorAction) return;
+    if (operatorAction.kind === "approval-confirm" || operatorAction.kind === "node-detail") return;
+    const total = operatorAction.items.length;
+    const selected = (operatorAction.selected + delta + total) % total;
+    operatorAction = { ...operatorAction, selected };
+    render();
   }
 
   function add(role: DisplayLine["role"], text: string): void {
@@ -188,6 +543,7 @@ export async function startClientTUI(api: WorkerApiClient, options: ClientTUIOpt
       add("error", "Worker connection unavailable.\n" + status + "\nYour typed input remains in this client. Use /reconnect to try again.");
     }
     render();
+    if (connection === "connected" && !busy) await drainQueue();
   }
 
   async function loadSession(): Promise<void> {
@@ -484,6 +840,122 @@ export async function startClientTUI(api: WorkerApiClient, options: ClientTUIOpt
       shouldExit = true;
       return;
     }
+
+    if (loginMode) {
+      if (key.name === "escape") {
+        loginMode = undefined;
+        loginInput = "";
+        loginPassword = "";
+        status = "Server sign-in cancelled";
+      } else if (key.name === "backspace") {
+        loginInput = loginInput.slice(0, -1);
+      } else if (key.name === "return") {
+        if (loginMode === "username") {
+          loginUsername = loginInput.trim();
+          loginInput = "";
+          if (!loginUsername) operatorNotice = "Enter a Server username.";
+          else { loginMode = "password"; operatorNotice = ""; }
+        } else {
+          loginPassword = loginInput;
+          loginInput = "";
+          loginMode = undefined;
+          void completeServerLogin();
+        }
+      } else if (!key.ctrl && !key.meta && character && !/[\u0000-\u001f\u007f]/.test(character)) {
+        loginInput += character;
+      }
+      render();
+      return;
+    }
+
+    if (key.ctrl && key.name === "o") {
+      if (navOpen) navOpen = false;
+      else openNavigation();
+      render();
+      return;
+    }
+
+    if (navOpen) {
+      if (key.name === "escape") navOpen = false;
+      else if (key.name === "up" || key.name === "k") navIndex = Math.max(0, navIndex - 1);
+      else if (key.name === "down" || key.name === "j") navIndex = Math.min(OPERATOR_VIEWS.length - 1, navIndex + 1);
+      else if (key.name === "return") openOperatorView(OPERATOR_VIEWS[navIndex]!.id);
+      else {
+        const selected = operatorViewForKey(character);
+        if (selected) openOperatorView(selected);
+      }
+      render();
+      return;
+    }
+
+    if (operatorAction) {
+      if (key.name === "escape" || key.name === "n") {
+        operatorAction = undefined;
+        operatorNotice = "Action cancelled; nothing was sent.";
+      } else if (operatorAction.kind === "approval-confirm") {
+        if (key.name === "y" || key.name === "return") void confirmOperatorAction();
+      } else if (key.name === "up" || key.name === "k") moveActionSelection(-1);
+      else if (key.name === "down" || key.name === "j") moveActionSelection(1);
+      else if (key.name === "return") void selectOperatorAction();
+      render();
+      return;
+    }
+
+    if (key.ctrl && key.name === "r") {
+      if (activeView === "chat") void refreshConnection();
+      else void refreshOperatorView();
+      return;
+    }
+
+    if (activeView !== "chat") {
+      if (key.name === "escape") {
+        openOperatorView("chat");
+        return;
+      }
+      if (key.name === "l") {
+        startServerLogin();
+        return;
+      }
+      if (key.name === "r") {
+        void refreshOperatorView();
+        return;
+      }
+      if (activeView === "fleet" && key.name === "return") {
+        void beginNodeDetails();
+        return;
+      }
+      if (key.name === "u" && activeView === "settings" && serverApi?.authenticated) {
+        void serverApi.logout().then(() => {
+          operatorNotice = "Signed out of Harness Server.";
+          status = "Server signed out";
+          void refreshOperatorView();
+        }).catch(error => {
+          operatorNotice = errorMessage(error);
+          render();
+        });
+        return;
+      }
+      if (key.name === "pageup" || key.name === "up") {
+        operatorScrollOffset = Math.min(500, operatorScrollOffset + Math.max(3, (stdout.rows ?? 24) - 10));
+      } else if (key.name === "pagedown" || key.name === "down") {
+        operatorScrollOffset = Math.max(0, operatorScrollOffset - Math.max(3, (stdout.rows ?? 24) - 10));
+      } else if (activeView === "models" && key.name === "a") {
+        void beginModelAssignment();
+        return;
+      } else if (activeView === "approvals" && key.name === "a") {
+        void beginApprovalDecision("approve");
+        return;
+      } else if (activeView === "approvals" && key.name === "d") {
+        void beginApprovalDecision("deny");
+        return;
+      } else if (key.name === "?" ) {
+        add("system", HELP.join("\n"));
+        status = "Help";
+      }
+      render();
+      return;
+    }
+
     if (key.ctrl && key.name === "j") {
       const edit = editInput(input, cursor, "\n", { ...key, name: "j", ctrl: false } as Key);
       input = edit.value;
@@ -516,7 +988,6 @@ export async function startClientTUI(api: WorkerApiClient, options: ClientTUIOpt
     }
     render();
   }
-
   readline.emitKeypressEvents(stdin);
   stdin.setRawMode(true);
   stdin.resume();
