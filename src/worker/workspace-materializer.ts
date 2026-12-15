@@ -1,6 +1,9 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
+import { createWriteStream } from "node:fs";
+import { Readable,Transform } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import type { ServerWorkspaceResource } from "./assignment-client.js";
@@ -86,19 +89,30 @@ async function copyDirectoryNoLinks(source:string,destination:string,counter:{fi
   }
 }
 
-async function downloadHTTPS(source:string,destination:string,signal?:AbortSignal):Promise<void> {
+async function downloadHTTPS(source:string,destination:string,signal?:AbortSignal,fetcher:typeof fetch=fetch):Promise<void> {
   const url=new URL(source);
   if(url.protocol!=="https:"||url.username||url.password||url.hash||url.search) throw new Error("Workspace downloads require a credential-free HTTPS URL without query strings.");
-  const response=await fetch(url,{redirect:"error",...(signal?{signal}:{}),headers:{accept:"application/octet-stream,text/plain,application/json"}});
-  if(!response.ok) throw new Error("Workspace download failed with HTTP "+response.status+".");
+  const response=await fetcher(url,{redirect:"error",...(signal?{signal}:{}),headers:{accept:"application/octet-stream,text/plain,application/json"}});
+  if(!response.ok||!response.body) throw new Error("Workspace download failed with HTTP "+response.status+".");
   const length=Number(response.headers.get("content-length")??0);
   if(length>MAX_DOWNLOAD_BYTES) throw new Error("Workspace download exceeds the 2 GiB materialization limit.");
-  const data=Buffer.from(await response.arrayBuffer());
-  if(data.byteLength>MAX_DOWNLOAD_BYTES) throw new Error("Workspace download exceeds the 2 GiB materialization limit.");
   await fs.mkdir(path.dirname(destination),{recursive:true,mode:0o700});
   const temporary=destination+"."+randomUUID()+".tmp";
-  await fs.writeFile(temporary,data,{flag:"wx",mode:0o600});
-  await fs.rename(temporary,destination);
+  let bytes=0;
+  const limit=new Transform({
+    transform(chunk:Buffer,encoding,callback){
+      bytes+=chunk.byteLength;
+      if(bytes>MAX_DOWNLOAD_BYTES){callback(new Error("Workspace download exceeds the 2 GiB materialization limit."));return;}
+      callback(null,chunk);
+    },
+  });
+  try {
+    await pipeline(Readable.fromWeb(response.body),limit,createWriteStream(temporary,{flags:"wx",mode:0o600}),...(signal?[{signal}]:[]));
+    await fs.rename(temporary,destination);
+  } catch(error) {
+    await fs.rm(temporary,{force:true});
+    throw error;
+  }
 }
 
 async function applyAccessMode(target:string,mode:ServerWorkspaceResource["access_mode"]):Promise<void> {
@@ -117,6 +131,8 @@ async function applyAccessMode(target:string,mode:ServerWorkspaceResource["acces
 }
 
 export class WorkspaceMaterializer {
+  constructor(private readonly fetcher:typeof fetch=fetch) {}
+
   async materialize(resources:ServerWorkspaceResource[],options:MaterializeWorkspaceOptions):Promise<MaterializedWorkspaceResource[]> {
     const root=path.resolve(options.workspaceRoot);
     await fs.mkdir(root,{recursive:true,mode:0o700});
@@ -152,6 +168,12 @@ export class WorkspaceMaterializer {
           if(!relative||path.isAbsolute(relative)||relative.split(/[\\/]/).some(part=>!part||part==="."||part==="..")) throw new Error("Local Workspace resource path is invalid.");
           const source=path.resolve(options.localWorkspaceRoot,relative);
           if(!within(options.localWorkspaceRoot,source)) throw new Error("Local Workspace resource escaped its configured root.");
+          let componentPath=path.resolve(options.localWorkspaceRoot);
+          for(const component of relative.split(/[\\/]/)){
+            componentPath=path.join(componentPath,component);
+            const componentStat=await fs.lstat(componentPath);
+            if(componentStat.isSymbolicLink()) throw new Error("Local Workspace resource path contains a symbolic link.");
+          }
           const sourceReal=await fs.realpath(source);
           if(!within(await fs.realpath(options.localWorkspaceRoot),sourceReal)) throw new Error("Local Workspace resource resolved outside its configured root.");
           const stat=await fs.lstat(sourceReal);
@@ -168,7 +190,7 @@ export class WorkspaceMaterializer {
           const url=new URL(resource.source);
           const basename=path.basename(url.pathname).replace(/[^A-Za-z0-9._-]/g,"_").slice(-120)||"download";
           outputPath=path.join(directory,basename);
-          await downloadHTTPS(resource.source,outputPath,options.signal);
+          await downloadHTTPS(resource.source,outputPath,options.signal,this.fetcher);
           resolvedRevision=resource.revision;
           break;
         }
