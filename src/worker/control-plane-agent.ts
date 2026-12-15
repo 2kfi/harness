@@ -50,7 +50,7 @@ function validateModelAssignment(assignment:WorkerModelAssignment,workerId:strin
   return {ok:true};
 }
 
-function supportsDesiredState(desired: WorkerDesiredState,workerId:string): {ok:true}|{ok:false;code:string;message:string} {
+function supportsDesiredState(desired: WorkerDesiredState,workerId:string,secretResolverAvailable:boolean): {ok:true}|{ok:false;code:string;message:string} {
   if(desired.unchanged) return {ok:true};
   const hasResources=(desired.mcp_assignments?.length ?? 0)>0 ||
     (desired.skill_assignments?.length ?? 0)>0 ||
