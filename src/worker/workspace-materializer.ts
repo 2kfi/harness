@@ -89,7 +89,7 @@ async function copyDirectoryNoLinks(source:string,destination:string,counter:{fi
 async function downloadHTTPS(source:string,destination:string,signal?:AbortSignal):Promise<void> {
   const url=new URL(source);
   if(url.protocol!=="https:"||url.username||url.password||url.hash||url.search) throw new Error("Workspace downloads require a credential-free HTTPS URL without query strings.");
-  const response=await fetch(url,{redirect:"error",signal,headers:{accept:"application/octet-stream,text/plain,application/json"}});
+  const response=await fetch(url,{redirect:"error",...(signal?{signal}:{}),headers:{accept:"application/octet-stream,text/plain,application/json"}});
   if(!response.ok) throw new Error("Workspace download failed with HTTP "+response.status+".");
   const length=Number(response.headers.get("content-length")??0);
   if(length>MAX_DOWNLOAD_BYTES) throw new Error("Workspace download exceeds the 2 GiB materialization limit.");
