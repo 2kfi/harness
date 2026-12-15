@@ -173,9 +173,25 @@ test("task Computer receives scoped secrets through a short-lived private env fi
     assert.ok(!metadata.includes("kaggle-secret-value"),"Computer metadata must not contain secret values");
     assert.deepEqual(task.requiredSecretEnvironmentKeys,["KAGGLE_TOKEN"]);
 
-    runtime.execStdout="downloaded with kaggle-secret-value";
-    const result=await manager.runCommandIn(task.id,{command:"kaggle datasets list",cwd:"/workspace"});
-    assert.equal(result.stdout,"downloaded with [REDACTED]");
+    runtime.execStdout="this output is deliberately never returned to the model";
+    await assert.rejects(
+      ()=>manager.runCommandIn(task.id,{command:"env",cwd:"/workspace"}),
+      (error:unknown)=>error instanceof ComputerRuntimeError && error.code==="COMPUTER_SECRET_EXECUTION_DENIED",
+    );
+    const result=await manager.runWorkloadOperationIn(task.id,{
+      operation:"kaggle_dataset_download",resourceId:"2kfi/test-dataset",
+    });
+    assert.deepEqual(result,{
+      operation:"kaggle_dataset_download",destination:"/workspace/datasets/test-dataset",exitCode:0,status:"completed",
+    });
+    const workloadCall=runtime.calls.filter(call=>call.method==="exec").at(-1)!.args as string[];
+    assert.ok(workloadCall.includes("/workspace/.venv/bin/kaggle"));
+    assert.ok(!workloadCall.includes("sh"),"secret workload execution must not invoke a shell");
+    assert.ok(!workloadCall.some(value=>value.includes("kaggle-secret-value")));
+    await assert.rejects(
+      ()=>manager.runWorkloadOperationIn(task.id,{operation:"kaggle_dataset_download",resourceId:"../../etc/passwd"}),
+      (error:unknown)=>error instanceof ComputerRuntimeError && error.code==="COMPUTER_WORKLOAD_ARGUMENT_INVALID",
+    );
 
     await manager.stop(task.id);
     await assert.rejects(
@@ -185,9 +201,11 @@ test("task Computer receives scoped secrets through a short-lived private env fi
     await manager.start(task.id,{KAGGLE_TOKEN:"rotated-kaggle-secret"});
     assert.equal(runtime.environmentFiles.length,2);
     assert.equal(runtime.environmentFiles[1]!.contents,"KAGGLE_TOKEN=rotated-kaggle-secret\n");
-    runtime.execStdout="rotated-kaggle-secret";
-    const refreshed=await manager.runCommandIn(task.id,{command:"true"});
-    assert.equal(refreshed.stdout,"[REDACTED]");
+    const refreshed=await manager.runWorkloadOperationIn(task.id,{
+      operation:"kaggle_competition_download",resourceId:"playground-series-example",
+    });
+    assert.equal(refreshed.status,"completed");
+    assert.ok(!runtime.calls.filter(call=>call.method==="exec").at(-1)!.args.some(value=>value.includes("rotated-kaggle-secret")));
   } finally {
     await fs.rm(root,{recursive:true,force:true});
   }
