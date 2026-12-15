@@ -135,6 +135,7 @@ func (s *Server) routes() {
 	admin("POST /v1/admin/enrollment-tokens", s.createEnrollmentToken)
 	admin("GET /v1/admin/workers", s.listWorkers)
 	admin("GET /v1/admin/workers/{id}", s.getWorker)
+	admin("GET /v1/admin/computers", s.listAdminComputers)
 	admin("GET /v1/admin/agents", s.listAgents)
 	admin("POST /v1/admin/agents", s.createAgent)
 	admin("PATCH /v1/admin/agents/{id}", s.updateAgentProfile)
