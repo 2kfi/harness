@@ -326,7 +326,6 @@ export async function startWorkerAssignmentAgent(options:WorkerAssignmentAgentOp
         try{await client.fail(assignment.id,assignment.lease_token,code,message,true);}
         catch{/* Lease recovery will retry if the Worker is disconnected. */}
       }
-      }
     }finally{
       if(leaseTimer) clearInterval(leaseTimer);
       for(let i=0;i<secretValues.length;i++) secretValues[i]="";
