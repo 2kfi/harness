@@ -1,4 +1,5 @@
 import fs from "node:fs/promises";
+import { createHash } from "node:crypto";
 import path from "node:path";
 import os from "node:os";
 import { createWriteStream } from "node:fs";
@@ -26,6 +27,9 @@ export interface MaterializeWorkspaceOptions {
   workspaceRoot:string;
   localWorkspaceRoot:string;
   signal?:AbortSignal;
+  artifactResolver?:(artifactID:string,signal?:AbortSignal)=>Promise<{
+    name:string;relative_path:string;version:number;checksum_sha256:string;content:Uint8Array;
+  }>;
 }
 
 function safeResourceName(name:string):string {
@@ -212,8 +216,28 @@ export class WorkspaceMaterializer {
           resolvedRevision=resource.revision;
           break;
         }
-        case "artifact":
-          throw new Error("Artifact materialization requires a Worker artifact transfer reference; metadata-only artifact URLs are not executable.");
+        case "artifact": {
+          if(!resource.source.startsWith("artifact://")||!options.artifactResolver){
+            throw new Error("Artifact materialization requires an authorized Worker artifact transfer resolver.");
+          }
+          const artifactID=resource.source.slice("artifact://".length);
+          if(!/^art_[A-Za-z0-9_-]{4,120}$/.test(artifactID)) throw new Error("Workspace Artifact reference is invalid.");
+          const artifact=await options.artifactResolver(artifactID,options.signal);
+          if(!artifact.relative_path.startsWith("AI_out/")||!Number.isSafeInteger(artifact.version)||artifact.version<1){
+            throw new Error("Downloaded Artifact metadata is invalid.");
+          }
+          const checksum=createHash("sha256").update(artifact.content).digest("hex");
+          if(checksum!==artifact.checksum_sha256) throw new Error("Downloaded Artifact failed SHA-256 integrity verification.");
+          const basename=path.posix.basename(artifact.relative_path);
+          if(!basename||basename==="."||basename===".."||basename.startsWith(".")){
+            throw new Error("Downloaded Artifact filename is not safe to materialize.");
+          }
+          outputPath=path.join(directory,basename);
+          if(!within(rootReal,outputPath)) throw new Error("Artifact path escaped the task Computer workspace.");
+          await fs.writeFile(outputPath,Buffer.from(artifact.content),{flag:"wx",mode:0o600});
+          resolvedRevision=String(artifact.version);
+          break;
+        }
         default:
           throw new Error("Unsupported Workspace resource kind.");
       }
