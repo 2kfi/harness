@@ -38,6 +38,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
     await startClientTUI(new WorkerApiClient(resolved), {
       ...(selectedSession ? { sessionId: selectedSession } : {}),
       statePath: path.join(home, "state", "client-state.json"),
+      ...(resolved.serverUrl ? { serverUrl: resolved.serverUrl } : {}),
     });
     return;
   }
@@ -365,7 +366,7 @@ function help(): void {
     "Harness " + VERSION + " — a local-first agent runtime for small models\n\n" +
     "Usage:\n" +
     "  harness                            Open the Worker-connected TUI\n" +
-    "  harness client [--socket PATH | --url URL]  Connect to a Worker\n" +
+    "  harness client [--socket PATH | --url URL] [--server-url URL]  Connect to Worker / optional Server\n" +
     "  harness setup                      Configure model and context\n" +
     "  harness init [directory]           Initialize a Harness home\n" +
     "  harness run <task>                 Submit one task to the Worker\n" +
@@ -383,7 +384,7 @@ function help(): void {
     "  harness worker token revoke <id>   Revoke a bearer credential\n" +
     "  harness evolve <task>              Propose → Probe → Compose improvement\n\n" +
     "Home: " + getHarnessHome() + "\n" +
-    "Override with HARNESS_HOME. Config: ~/.harness/config.json"
+    "Override with HARNESS_HOME. Client config: ~/.config/harness/client.json (or HARNESS_SERVER_URL)"
   );
 }
 
