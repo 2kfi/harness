@@ -1013,3 +1013,35 @@ func TestSchedulerAccountsForActivePIDReservations(t *testing.T) {
 		t.Fatalf("expected exactly three reserved PID slots, got %d err=%v",activePIDs,err)
 	}
 }
+
+
+func TestAssignmentClaimPersistsOrderedOfferAndClaimTransitions(t *testing.T) {
+	server,db,admin:=newTestServer(t)
+	client:=server.Client()
+	worker:=enrollOrchestrationWorker(t,server.URL,client,admin,"Offer Transition Node")
+	agentID:=createOrchestrationAgent(t,server.URL,client,admin,worker,"Offer Transition Agent","Platform Engineer")
+	response,payload:=orchestrationAdminRequest(t,client,server.URL,admin,"/v1/admin/work-assignments",http.MethodPost,map[string]any{
+		"title":"Offer then claim","instructions":"The scheduler must record both transitions.",
+		"agent_id":agentID,"policy_tier":"routine","max_attempts":1,"idempotency_key":"offer-claim-event-order-01",
+	})
+	if response.StatusCode!=http.StatusCreated{t.Fatalf("create offer transition Assignment: status=%d body=%v",response.StatusCode,payload)}
+	assignmentID,_:=payload["id"].(string)
+	response,payload=requestJSON(t,client,server.URL+"/v1/worker/assignments/next",http.MethodPost,map[string]any{},nil,"",worker.credential)
+	if response.StatusCode!=http.StatusOK{t.Fatalf("claim offered Assignment: status=%d body=%v",response.StatusCode,payload)}
+	claimed,ok:=payload["assignment"].(map[string]any)
+	if !ok||claimed["id"]!=assignmentID||claimed["state"]!="claimed"{t.Fatalf("Assignment was not claimed after offer: %v",payload)}
+	rows,err:=db.DB.Query("SELECT event_type,event_key FROM assignment_events WHERE assignment_id=? ORDER BY rowid",assignmentID)
+	if err!=nil{t.Fatal(err)}
+	defer rows.Close()
+	events:=[]string{}
+	for rows.Next(){var eventType,eventKey string;if err:=rows.Scan(&eventType,&eventKey);err!=nil{t.Fatal(err)};events=append(events,eventType+":"+eventKey)}
+	if err:=rows.Err();err!=nil{t.Fatal(err)}
+	offerIndex,claimIndex:=-1,-1
+	for index,event:=range events{
+		if strings.HasPrefix(event,"assignment.offered:offer:"){offerIndex=index}
+		if strings.HasPrefix(event,"claimed:claim:"){claimIndex=index}
+	}
+	if offerIndex<0||claimIndex<=offerIndex{
+		t.Fatalf("Assignment history must contain ordered queued->offered->claimed transitions; events=%v",events)
+	}
+}

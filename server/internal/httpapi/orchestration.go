@@ -560,9 +560,23 @@ func insertRunAndClaim(ctx context.Context,tx *sql.Tx,assignmentID,workerID,agen
 	err:=tx.QueryRowContext(ctx,"SELECT applied_model_profile_id,applied_model_profile_revision,applied_provider_dialect,applied_provider_model_id FROM workers WHERE id=? AND status='active'",workerID).Scan(&profileID,&profileRev,&dialect,&modelID)
 	if err!=nil{return nil,err}
 	runID,err:=randomID("run");if err!=nil{return nil,err}
-	result,err:=tx.ExecContext(ctx,`UPDATE work_assignments SET state='claimed',assigned_worker_id=?,computer_id=?,attempt=attempt+1,lease_token_hash=?,lease_expires_at=?,placement_reason=?,updated_at=? WHERE id=? AND state='queued'`,
-		workerID,computerID,hashSecret(leaseToken),expires.Format(time.RFC3339Nano),placementReason,now.Format(time.RFC3339Nano),assignmentID)
-	if err!=nil{return nil,err};changed,_:=result.RowsAffected();if changed!=1{return nil,sql.ErrNoRows}
+	// The Worker has requested the next Assignment, so the scheduler offers
+	// this candidate and the same transaction accepts it for that Worker. Both
+	// transitions are durable events; if claim/run/reservation creation fails,
+	// the transaction rolls the offer back and the Assignment remains queued.
+	offered,err:=tx.ExecContext(ctx,`UPDATE work_assignments SET state='offered',assigned_worker_id=?,placement_reason=?,updated_at=?
+		WHERE id=? AND state='queued'`,workerID,placementReason,now.Format(time.RFC3339Nano),assignmentID)
+	if err!=nil{return nil,err}
+	offeredCount,_:=offered.RowsAffected()
+	if offeredCount!=1{return nil,sql.ErrNoRows}
+	if err=insertAssignmentEvent(tx,ctx,assignmentID,runID,"offer:"+runID,"assignment.offered","scheduler","server",
+		map[string]any{"worker_id":workerID,"placement_reason":placementReason});err!=nil{return nil,err}
+	result,err:=tx.ExecContext(ctx,`UPDATE work_assignments SET state='claimed',computer_id=?,attempt=attempt+1,lease_token_hash=?,lease_expires_at=?,updated_at=?
+		WHERE id=? AND state='offered' AND assigned_worker_id=?`,
+		computerID,hashSecret(leaseToken),expires.Format(time.RFC3339Nano),now.Format(time.RFC3339Nano),assignmentID,workerID)
+	if err!=nil{return nil,err}
+	changed,_:=result.RowsAffected()
+	if changed!=1{return nil,sql.ErrNoRows}
 	var attemptNo int
 	if err=tx.QueryRowContext(ctx,"SELECT attempt FROM work_assignments WHERE id=?",assignmentID).Scan(&attemptNo);err!=nil{return nil,err}
 	_,err=tx.ExecContext(ctx,`INSERT INTO work_runs(id,assignment_id,worker_id,agent_id,computer_id,state,attempt,model_profile_id,model_profile_revision,provider_dialect,provider_model_id,created_at,updated_at) VALUES(?,?,?,?,?,'claimed',?,?,?,?,?,?,?)`,
