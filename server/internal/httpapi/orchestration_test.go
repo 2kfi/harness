@@ -223,3 +223,42 @@ func decodeOrchestrationJSON(value any) map[string]any {
 	_=json.Unmarshal(raw,&out)
 	return out
 }
+
+
+func TestAgentProfileAssignmentBlockResumeAndCancel(t *testing.T) {
+	server,db,admin:=newTestServer(t);client:=server.Client()
+	worker:=enrollOrchestrationWorker(t,server.URL,client,admin,"Debnet")
+	agentID:=createOrchestrationAgent(t,server.URL,client,admin,worker,"James","Security Engineer")
+	response,payload:=orchestrationAdminRequest(t,client,server.URL,admin,"/v1/admin/agents/"+agentID,http.MethodPatch,map[string]any{
+		"name":"James Updated","role":"Principal Security Engineer","description":"Owns security reviews.",
+	})
+	if response.StatusCode!=http.StatusOK||payload["name"]!="James Updated"||payload["role"]!="Principal Security Engineer" { t.Fatalf("update Agent identity: status=%d body=%v",response.StatusCode,payload) }
+	response,payload=orchestrationAdminRequest(t,client,server.URL,admin,"/v1/admin/work-assignments",http.MethodPost,map[string]any{
+		"title":"Blockable review","instructions":"Inspect the project.","agent_id":agentID,"policy_tier":"routine","max_attempts":2,"idempotency_key":"block-resume-cancel-1",
+	})
+	if response.StatusCode!=http.StatusCreated { t.Fatalf("create Assignment: status=%d body=%v",response.StatusCode,payload) }
+	assignmentID,_:=payload["id"].(string)
+	response,payload=requestJSON(t,client,server.URL+"/v1/worker/assignments/next",http.MethodPost,map[string]any{},nil,"",worker.credential)
+	if response.StatusCode!=http.StatusOK { t.Fatalf("claim Assignment: status=%d body=%v",response.StatusCode,payload) }
+	claimed:=payload["assignment"].(map[string]any);lease,_:=claimed["lease_token"].(string)
+	computerID:="cmp_block_resume_0001"
+	response,payload=requestJSON(t,client,server.URL+"/v1/worker/computers",http.MethodPost,map[string]any{
+		"id":computerID,"name":"task","kind":"ephemeral","image":"python:3.12-slim","state":"running",
+		"limits":map[string]int64{},"network_policy":map[string]any{"mode":"none"},"assignment_id":assignmentID,"agent_id":agentID,
+	},nil,"",worker.credential)
+	if response.StatusCode!=http.StatusOK { t.Fatalf("register Computer: status=%d body=%v",response.StatusCode,payload) }
+	response,payload=requestJSON(t,client,server.URL+"/v1/worker/assignments/"+assignmentID+"/start",http.MethodPost,map[string]any{"lease_token":lease,"computer_id":computerID,"local_run_id":"local-blocked-run"},nil,"",worker.credential)
+	if response.StatusCode!=http.StatusOK { t.Fatalf("start Assignment: status=%d body=%v",response.StatusCode,payload) }
+	response,payload=requestJSON(t,client,server.URL+"/v1/worker/assignments/"+assignmentID+"/block",http.MethodPost,map[string]any{"lease_token":lease,"reason":"Waiting for an operator-provided test fixture."},nil,"",worker.credential)
+	if response.StatusCode!=http.StatusOK||payload["state"]!="blocked" { t.Fatalf("block Assignment: status=%d body=%v",response.StatusCode,payload) }
+	response,payload=orchestrationAdminRequest(t,client,server.URL,admin,"/v1/admin/work-assignments/"+assignmentID+"/resume",http.MethodPost,map[string]any{})
+	if response.StatusCode!=http.StatusOK||payload["state"]!="queued" { t.Fatalf("resume Assignment: status=%d body=%v",response.StatusCode,payload) }
+	response,payload=requestJSON(t,client,server.URL+"/v1/worker/assignments/next",http.MethodPost,map[string]any{},nil,"",worker.credential)
+	if response.StatusCode!=http.StatusOK||payload["assignment"]==nil { t.Fatalf("reclaim resumed Assignment: status=%d body=%v",response.StatusCode,payload) }
+	response,payload=orchestrationAdminRequest(t,client,server.URL,admin,"/v1/admin/work-assignments/"+assignmentID+"/cancel",http.MethodPost,map[string]any{})
+	if response.StatusCode!=http.StatusOK||payload["state"]!="cancelled" { t.Fatalf("cancel Assignment: status=%d body=%v",response.StatusCode,payload) }
+	var state string
+	if err:=db.DB.QueryRow("SELECT state FROM work_assignments WHERE id=?",assignmentID).Scan(&state);err!=nil||state!="cancelled" { t.Fatalf("cancelled state=%q err=%v",state,err) }
+	response,payload=requestJSON(t,client,server.URL+"/v1/worker/assignments/next",http.MethodPost,map[string]any{},nil,"",worker.credential)
+	if response.StatusCode!=http.StatusOK||payload["assignment"]!=nil { t.Fatalf("cancelled Assignment was redelivered: %v",payload) }
+}
