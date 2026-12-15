@@ -3,6 +3,7 @@ import type { HarnessConfig } from "../config.js";
 import type { HarnessDB } from "../db.js";
 import type { ChatMessage, RuntimeTool } from "../types.js";
 import type { ModelProvider, ModelRunProvenance } from "../providers/types.js";
+import type { ComputerCommandExecutor } from "../worker/computers/types.js";
 import { EmbeddingsProvider } from "../providers/embeddings.js";
 import { ContextManager } from "../context/manager.js";
 import { loadSkills, selectSkills } from "../skills/loader.js";
@@ -33,13 +34,16 @@ export interface AgentRunOptions {
 export class AgentRuntime {
   private readonly context: ContextManager;
   private readonly embeddings: EmbeddingsProvider;
+  private readonly computerExecutor: ComputerCommandExecutor | undefined;
 
   constructor(
     private readonly config: HarnessConfig,
     private readonly db: HarnessDB,
     private readonly provider: ModelProvider,
     private readonly mcp: MCPClientHub,
+    computerExecutor?: ComputerCommandExecutor,
   ) {
+    this.computerExecutor = computerExecutor;
     this.embeddings = new EmbeddingsProvider(config);
     this.context = new ContextManager(config, db, this.embeddings);
   }
@@ -62,7 +66,10 @@ export class AgentRuntime {
     const selected = selectSkills(skills, task);
     const messages = await this.context.build(sessionId, task, selected);
     const tools = [
-      ...createBuiltinTools(this.config, this.db, sessionId, this.embeddings, options.signal ? { signal: options.signal } : {}),
+      ...createBuiltinTools(this.config, this.db, sessionId, this.embeddings, {
+        ...(options.signal ? { signal: options.signal } : {}),
+        ...(this.computerExecutor ? { computerExecutor: this.computerExecutor } : {}),
+      }),
       ...this.mcp.listTools(),
     ];
     if (this.config.agent.toolMode !== "native" && messages[0]?.role === "system") {

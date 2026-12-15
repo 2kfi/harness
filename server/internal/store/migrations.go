@@ -99,6 +99,44 @@ ALTER TABLE workers ADD COLUMN applied_provider_dialect TEXT NOT NULL DEFAULT ''
 ALTER TABLE workers ADD COLUMN applied_provider_model_id TEXT NOT NULL DEFAULT '';
 `,
 	},
+	{
+		version: 4,
+		name:    "scoped_secret_vault",
+		sql: `
+CREATE TABLE secrets (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+  description TEXT NOT NULL DEFAULT '',
+  current_version INTEGER NOT NULL,
+  revoked_at TEXT NOT NULL DEFAULT '',
+  created_by TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE TABLE secret_versions (
+  secret_id TEXT NOT NULL REFERENCES secrets(id) ON DELETE CASCADE,
+  version INTEGER NOT NULL,
+  nonce BLOB NOT NULL,
+  ciphertext BLOB NOT NULL,
+  created_by TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY(secret_id,version)
+);
+CREATE TABLE secret_grants (
+  id TEXT PRIMARY KEY,
+  secret_id TEXT NOT NULL REFERENCES secrets(id) ON DELETE CASCADE,
+  scope_kind TEXT NOT NULL CHECK(scope_kind IN ('global','worker','node','group','project','team','agent','computer','assignment')),
+  scope_id TEXT NOT NULL DEFAULT '',
+  purpose TEXT NOT NULL,
+  expires_at TEXT NOT NULL DEFAULT '',
+  revoked_at TEXT NOT NULL DEFAULT '',
+  created_by TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX idx_secret_grants_lookup ON secret_grants(secret_id,scope_kind,scope_id,purpose,revoked_at);
+CREATE INDEX idx_secret_versions_latest ON secret_versions(secret_id,version DESC);
+`,
+	},
 }
 
 func applyMigrations(db *sql.DB) error {

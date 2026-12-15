@@ -370,8 +370,15 @@ func (s *Server) appliedState(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 400, "revision_ahead", "applied_revision cannot be greater than the current Server revision.", false); return
 	}
 	workerID := workerIDFromContext(r)
-	if err:=s.validateAppliedModelAssignment(r.Context(),workerID,input.ModelAssignmentApplied);err!=nil {
-		writeError(w,409,"model_assignment_mismatch","Reported applied model profile does not match current Server desired state.",false);return
+	// A rejected assignment is allowed to report its sync error without claiming
+	// that the desired model was applied. Successful reports must include the
+	// exact current profile identity and revision.
+	if input.SyncError == nil {
+		if err:=s.validateAppliedModelAssignment(r.Context(),workerID,input.ModelAssignmentApplied);err!=nil {
+			writeError(w,409,"model_assignment_mismatch","Reported applied model profile does not match current Server desired state.",false);return
+		}
+	} else if input.ModelAssignmentApplied != nil {
+		writeError(w,409,"model_assignment_mismatch","A rejected desired state cannot also claim an applied model profile.",false);return
 	}
 	if input.SyncError != nil {
 		syncStatus = "failed"
@@ -385,8 +392,10 @@ func (s *Server) appliedState(w http.ResponseWriter, r *http.Request) {
 	if err != nil { writeError(w,500,"internal_error","Could not store actual Worker state.",true); return }
 	changed,_:=result.RowsAffected()
 	if changed!=1 { writeError(w,401,"worker_revoked","Worker is no longer active.",false); return }
-	if err:=s.persistAppliedModelAssignment(r.Context(),workerID,input.ModelAssignmentApplied);err!=nil {
-		writeError(w,500,"internal_error","Could not store applied model profile provenance.",true);return
+	if input.SyncError == nil {
+		if err:=s.persistAppliedModelAssignment(r.Context(),workerID,input.ModelAssignmentApplied);err!=nil {
+			writeError(w,500,"internal_error","Could not store applied model profile provenance.",true);return
+		}
 	}
 	if err := s.recordNodeObservation(r.Context(),workerID,input.Inventory.Node,input.Telemetry); err != nil {
 		writeError(w,500,"internal_error","Could not persist Node inventory or telemetry.",true); return

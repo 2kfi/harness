@@ -14,7 +14,10 @@ import { loadSkills } from "../skills/loader.js";
 import { VERSION } from "../version.js";
 import { authenticateRequest, hasScope } from "./auth.js";
 import { startWorkerControlPlaneAgent, type WorkerControlPlaneAgent } from "./control-plane-agent.js";
-import { getWorkerModelAssignmentPath } from "./control-plane.js";
+import { getWorkerControlPlaneIdentityPath, getWorkerModelAssignmentPath } from "./control-plane.js";
+import { HttpProviderSecretResolver } from "./secret-resolver.js";
+import { DockerCLIRuntime, ManagedComputerManager } from "./computers/manager.js";
+import type { ComputerCommandExecutor } from "./computers/types.js";
 import { WORKER_API_VERSION, type RunState, type WorkerCapabilities, type WorkerEvent, type WorkerPrincipal, type WorkerRun, type WorkerScope, type WorkerSession } from "./types.js";
 
 const MAX_BODY_BYTES = 1_048_576;
@@ -34,8 +37,10 @@ export type WorkerRuntimeFactory = (signal?:AbortSignal) => RuntimeRunner | Prom
 export interface WorkerServiceOptions {
   runtimeFactory?: WorkerRuntimeFactory;
   workerVersion?: string;
-  /** Supplied by PR 4's local Secret Service adapter; absence fails closed for secret-backed profiles. */
+  /** Supplied by the local Secret Service adapter; absence fails closed for secret-backed profiles. */
   secretResolver?: ProviderSecretResolver;
+  /** Test-only/custom managed executor injection. */
+  computerExecutor?: ComputerCommandExecutor;
 }
 
 export interface WorkerService {
@@ -72,6 +77,52 @@ export async function startWorkerService(
     throw new Error("Remote Worker exposure requires TLS certificate and key files; refusing plaintext HTTP.");
   }
 
+  if(config.controlPlane?.enabled && !config.computers?.enabled && !options.computerExecutor) {
+    throw new Error("A control-plane enrolled Worker cannot run host shell commands. Enable managed Computers and a rootless container runtime, or inject a scoped Computer executor.");
+  }
+
+  let computerManager:ManagedComputerManager|undefined;
+  let managedComputerID:string|undefined;
+  let computerExecutor:ComputerCommandExecutor|undefined=options.computerExecutor;
+  if(config.computers?.enabled && !computerExecutor) {
+    const manager=new ManagedComputerManager(new DockerCLIRuntime(),{
+      rootDirectory:config.computers.rootDirectory,
+      requireRootless:config.computers.requireRootless,
+      allowedImages:config.computers.allowedImages,
+      maxCpuCores:config.computers.maxCpuCores,
+      maxMemoryBytes:config.computers.maxMemoryBytes,
+      maxPids:config.computers.maxPids,
+    });
+    await manager.initialize();
+    const persistent=(await manager.list()).filter(record=>record.kind==="persistent_agent");
+    if(persistent.length>1) {
+      throw new Error("Multiple persistent agent Computers exist; bind an explicit Computer before starting managed Worker mode.");
+    }
+    const record=persistent[0] ?? await manager.create({
+      name:"default-agent",
+      kind:"persistent_agent",
+      image:config.computers.defaultImage,
+    });
+    if(record.state!=="running") await manager.start(record.id);
+    computerManager=manager;
+    managedComputerID=record.id;
+    computerExecutor={runCommand:input=>manager.runCommandIn(record.id,input)};
+  }
+
+  let secretResolver:ProviderSecretResolver|undefined=options.secretResolver;
+  if(!secretResolver && config.controlPlane?.enabled) {
+    try {
+      secretResolver=new HttpProviderSecretResolver(
+        config.controlPlane.serverUrl,
+        getWorkerControlPlaneIdentityPath(),
+      );
+    } catch {
+      // A bad control-plane URL cannot turn a secret-backed assignment into a
+      // plaintext fallback. It remains unapplied and reports a sync error.
+      console.warn("[harness-worker] Secret Service resolver is unavailable; secret-backed model assignments will be rejected.");
+    }
+  }
+
   const socketPath = path.resolve(workerConfig.socketPath);
   await fs.mkdir(path.dirname(socketPath), { recursive: true });
   await fs.rm(socketPath, { force: true });
@@ -96,8 +147,8 @@ export async function startWorkerService(
     } catch(error) {
       if((error as NodeJS.ErrnoException).code!=="ENOENT") throw error;
     }
-    if(!assignment) return new (requireAgentRuntime())(config,db,provider,mcp);
-    const assignedProvider=await createAssignedModelProvider(assignment,options.secretResolver,signal);
+    if(!assignment) return new (requireAgentRuntime())(config,db,provider,mcp,computerExecutor);
+    const assignedProvider=await createAssignedModelProvider(assignment,secretResolver,signal);
     const modelConfig:HarnessConfig={
       ...config,
       model:{
@@ -112,7 +163,7 @@ export async function startWorkerService(
         reserveOutputTokens:Math.min(config.context.reserveOutputTokens,Math.max(1,assignment.output_limit_tokens)),
       },
     };
-    return new (requireAgentRuntime())(modelConfig,db,assignedProvider,mcp);
+    return new (requireAgentRuntime())(modelConfig,db,assignedProvider,mcp,computerExecutor);
   });
 
   const appendEvent = (runId: string, type: string, data: Record<string, unknown>) => {
@@ -572,7 +623,18 @@ export async function startWorkerService(
   let controlPlaneAgent: WorkerControlPlaneAgent | undefined;
   if (config.controlPlane?.enabled) {
     try {
-      controlPlaneAgent = await startWorkerControlPlaneAgent(config,()=>activeRuns.size);
+      controlPlaneAgent = await startWorkerControlPlaneAgent(
+        config,
+        ()=>activeRuns.size,
+        Boolean(secretResolver?.validate),
+        secretResolver?.validate ? async assignment => {
+          if(!assignment.secret_ref_id) return;
+          await secretResolver!.validate!(
+            assignment.secret_ref_id,
+            {workerId:assignment.worker_id,modelProfileId:assignment.profile_id,purpose:"model_provider"},
+          );
+        } : undefined,
+      );
     } catch {
       // A fleet-control-plane outage or optional probe failure must not stop
       // the local Worker from serving its existing API.
@@ -588,6 +650,9 @@ export async function startWorkerService(
     if (address && typeof address === "object") boundHttpAddress = (isLoopback ? "http://" : "https://") + host + ":" + address.port;
   } catch (error) {
     if (controlPlaneAgent) await controlPlaneAgent.close();
+    if(computerManager && managedComputerID) {
+      try { await computerManager.stop(managedComputerID); } catch {}
+    }
     await closeServer(unixServer);
     await fs.rm(socketPath, { force: true });
     throw error;
@@ -605,6 +670,10 @@ export async function startWorkerService(
       for (const controller of activeRuns.values()) controller.abort(new Error("Worker is shutting down."));
       // Let abort-aware model/shell work settle before the CLI closes SQLite and MCP.
       await Promise.allSettled([...activeRunTasks]);
+      if(computerManager && managedComputerID) {
+        try { await computerManager.stop(managedComputerID); }
+        catch { console.warn("[harness-worker] Managed Computer could not be stopped cleanly."); }
+      }
       await Promise.all([closeServer(unixServer), closeServer(httpServer)]);
       await fs.rm(socketPath, { force: true });
     },

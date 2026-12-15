@@ -10,13 +10,14 @@ import { clipText } from "../utils/tokens.js";
 import { searchKnowledge } from "../knowledge/search.js";
 import { createProposal } from "../knowledge/proposals.js";
 import type { EmbeddingsProvider } from "../providers/embeddings.js";
+import type { ComputerCommandExecutor } from "../worker/computers/types.js";
 
 const objectSchema = (properties: Record<string, unknown>, required: string[] = []) => ({ type: "object", properties, required, additionalProperties: false });
 const stringField = (description: string) => ({ type: "string", description });
 
 export function createBuiltinTools(
   config: HarnessConfig, db: HarnessDB, sessionId: string, embeddings?: EmbeddingsProvider,
-  options: { signal?: AbortSignal } = {},
+  options: { signal?: AbortSignal; computerExecutor?: ComputerCommandExecutor } = {},
 ): RuntimeTool[] {
   const tools: RuntimeTool[] = [
     {
@@ -68,7 +69,18 @@ export function createBuiltinTools(
   if (config.agent.allowShell) {
     tools.push({
       definition: { type: "function", function: { name: "run_command", description: "Run a shell command in the active workspace. This capability is explicitly enabled in local config; keep commands focused and report exit status.", parameters: objectSchema({ command: stringField("Command to run"), timeout_ms: { type: "integer", minimum: 1000, maximum: 120000 } }, ["command"]) } },
-      execute: async args => runShell(String(args["command"]), config.paths.workspace, Number(args["timeout_ms"] ?? 30000), options.signal),
+      execute: async args => {
+        const command=String(args["command"] ?? "");
+        const timeoutMs=Number(args["timeout_ms"] ?? 30000);
+        if(options.computerExecutor) {
+          const result=await options.computerExecutor.runCommand({
+            command,cwd:"/workspace",timeoutMs,
+            ...(options.signal?{signal:options.signal}:{}),
+          });
+          return JSON.stringify(result,null,2);
+        }
+        return runShell(command,config.paths.workspace,timeoutMs,options.signal);
+      },
     });
   }
 

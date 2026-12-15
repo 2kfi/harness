@@ -20,6 +20,7 @@ type Config struct {
 	WorkerOfflineSecs   int    `json:"worker_offline_seconds"`
 	AdminUsername       string `json:"-"`
 	AdminPassword       string `json:"-"`
+	SecretMasterKey     string `json:"-"`
 }
 
 func Default() Config {
@@ -80,6 +81,8 @@ func Load(configPath string) (Config, error) {
 	}
 	cfg.AdminUsername = strings.TrimSpace(os.Getenv("SERVER_ADMIN_USERNAME"))
 	cfg.AdminPassword = os.Getenv("SERVER_ADMIN_PASSWORD")
+	// Secret master keys are environment-only and must never be persisted to JSON config.
+	cfg.SecretMasterKey = strings.TrimSpace(os.Getenv("HARNESS_SECRET_MASTER_KEY"))
 	cfg.TrustProxy = envBool("SERVER_TRUST_PROXY", cfg.TrustProxy)
 	cfg.SessionTTLHours = envInt("SERVER_SESSION_TTL_HOURS", cfg.SessionTTLHours)
 	cfg.EnrollmentTTLMinute = envInt("SERVER_ENROLLMENT_TTL_MINUTES", cfg.EnrollmentTTLMinute)
