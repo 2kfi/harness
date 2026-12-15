@@ -929,7 +929,6 @@ func (s *Server) sendAgentMessage(w http.ResponseWriter,r *http.Request) {
 	type oversight struct{teamID,coordinatorID string}
 	oversightTargets:=[]oversight{}
 	teamReachable:=false
-	teamSharedWorkspace:=false
 	rows,err:=s.db.DB.QueryContext(r.Context(),`SELECT t.id,t.communication_policy_json,t.coordinator_agent_id,
 		(SELECT COUNT(*) FROM team_workspaces tw WHERE tw.team_id=t.id)
 		FROM teams t
