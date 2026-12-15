@@ -349,7 +349,7 @@ export async function startWorkerAssignmentAgent(options:WorkerAssignmentAgentOp
             const sent=await client.sendMessage(message);
             return JSON.stringify({status:"delivered",message_id:sent.id});
           }catch(error){
-            if(error instanceof WorkerAssignmentRequestError&&(error.status===0||error.status>=500)){
+            if(error instanceof WorkerAssignmentRequestError&&(error.status===0||error.status===408||error.status===429||error.status>=500)){
               const queued=await outbox.enqueue(message);
               return JSON.stringify({status:"queued_offline",pending:queued.pending,idempotency_key:message.idempotency_key});
             }
