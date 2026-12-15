@@ -1,4 +1,5 @@
 import fs from "node:fs/promises";
+import { createHash } from "node:crypto";
 import type { WorkerIdentity } from "./control-plane.js";
 
 export interface ServerWorkspaceResource {
@@ -140,6 +141,90 @@ export class HttpWorkerAssignmentClient {
     await this.request("POST",`/v1/worker/assignments/${encodeURIComponent(assignmentID)}/complete`,{
       lease_token:leaseToken,result,artifacts,
     });
+  }
+
+  async uploadArtifact(assignmentID:string,leaseToken:string,artifact:{
+    name:string;media_type:string;relative_path:string;checksum_sha256:string;size_bytes:number;content:Uint8Array;
+  }):Promise<Record<string,unknown>> {
+    const identity=await this.loadIdentity();
+    if(!leaseToken||artifact.content.byteLength!==artifact.size_bytes||artifact.content.byteLength>32*1024*1024){
+      throw new WorkerAssignmentRequestError(400,"ARTIFACT_METADATA_INVALID","Artifact size or Assignment lease is invalid.");
+    }
+    let response:Response;
+    try{
+      response=await this.fetcher(new URL(`/v1/worker/assignments/${encodeURIComponent(assignmentID)}/artifacts`,this.baseUrl),{
+        method:"POST",
+        headers:{
+          accept:"application/json",
+          authorization:"Bearer "+identity.credential,
+          "content-type":artifact.media_type,
+          "x-harness-assignment-lease":leaseToken,
+          "x-harness-artifact-name":artifact.name,
+          "x-harness-artifact-media-type":artifact.media_type,
+          "x-harness-artifact-path":artifact.relative_path,
+          "x-harness-artifact-sha256":artifact.checksum_sha256,
+          "x-harness-artifact-size":String(artifact.size_bytes),
+        },
+        body:Buffer.from(artifact.content),
+        signal:AbortSignal.timeout(60_000),
+        redirect:"error",
+      });
+    }catch{
+      throw new WorkerAssignmentRequestError(0,"CONTROL_PLANE_UNREACHABLE","Control plane could not accept the artifact upload.");
+    }
+    let payload:unknown;
+    try{payload=await response.json();}catch{payload={};}
+    if(!response.ok){
+      const envelope=payload&&typeof payload==="object"?(payload as Record<string,unknown>)["error"]:undefined;
+      const details=envelope&&typeof envelope==="object"?envelope as Record<string,unknown>:{};
+      throw new WorkerAssignmentRequestError(
+        response.status,
+        typeof details["code"]==="string"?details["code"]:"ARTIFACT_UPLOAD_FAILED",
+        typeof details["message"]==="string"?details["message"]:"Artifact upload was rejected.",
+      );
+    }
+    return payload as Record<string,unknown>;
+  }
+
+  async downloadArtifact(artifactID:string,signal?:AbortSignal):Promise<{
+    name:string;media_type:string;relative_path:string;version:number;checksum_sha256:string;content:Buffer;
+  }> {
+    const identity=await this.loadIdentity();
+    let response:Response;
+    try{
+      response=await this.fetcher(new URL(`/v1/worker/artifacts/${encodeURIComponent(artifactID)}`,this.baseUrl),{
+        method:"GET",
+        headers:{accept:"application/octet-stream",authorization:"Bearer "+identity.credential},
+        signal:signal?AbortSignal.any([signal,AbortSignal.timeout(60_000)]):AbortSignal.timeout(60_000),
+        redirect:"error",
+      });
+    }catch{
+      throw new WorkerAssignmentRequestError(0,"CONTROL_PLANE_UNREACHABLE","Control plane could not provide the artifact.");
+    }
+    if(!response.ok){
+      let payload:unknown;
+      try{payload=await response.json();}catch{payload={};}
+      const envelope=payload&&typeof payload==="object"?(payload as Record<string,unknown>)["error"]:undefined;
+      const details=envelope&&typeof envelope==="object"?envelope as Record<string,unknown>:{};
+      throw new WorkerAssignmentRequestError(
+        response.status,
+        typeof details["code"]==="string"?details["code"]:"ARTIFACT_DOWNLOAD_FAILED",
+        typeof details["message"]==="string"?details["message"]:"Artifact download was rejected.",
+      );
+    }
+    const checksum=response.headers.get("x-harness-artifact-sha256")??"";
+    const content=Buffer.from(await response.arrayBuffer());
+    if(!/^[a-f0-9]{64}$/.test(checksum)||createHash("sha256").update(content).digest("hex")!==checksum){
+      throw new WorkerAssignmentRequestError(502,"ARTIFACT_INTEGRITY_FAILED","Downloaded artifact failed SHA-256 verification.");
+    }
+    const version=Number(response.headers.get("x-harness-artifact-version")??"0");
+    const name=response.headers.get("x-harness-artifact-name")??"artifact";
+    const mediaType=response.headers.get("x-harness-artifact-media-type")??"application/octet-stream";
+    const relativePath=response.headers.get("x-harness-artifact-path")??"";
+    if(!Number.isSafeInteger(version)||version<1||!relativePath.startsWith("AI_out/")){
+      throw new WorkerAssignmentRequestError(502,"ARTIFACT_METADATA_INVALID","Downloaded artifact metadata is invalid.");
+    }
+    return {name,media_type:mediaType,relative_path:relativePath,version,checksum_sha256:checksum,content};
   }
 
   async fail(assignmentID:string,leaseToken:string,code:string,message:string,retryable:boolean):Promise<void> {
