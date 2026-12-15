@@ -280,8 +280,9 @@ export class ManagedComputerManager implements ComputerManager,ComputerCommandEx
     // Assignment policy and Computer metadata use the stable KAGGLE_TOKEN
     // grant name. The official Kaggle CLI reads KAGGLE_API_TOKEN, so provide
     // that compatibility alias only inside the protected env-file boundary.
-    const runtimeSecrets=secrets.KAGGLE_TOKEN
-      ?{...secrets,KAGGLE_API_TOKEN:secrets.KAGGLE_TOKEN}
+    const kaggleToken=secrets["KAGGLE_TOKEN"];
+    const runtimeSecrets=kaggleToken
+      ?{...secrets,KAGGLE_API_TOKEN:kaggleToken}
       :secrets;
     const secretEntries=Object.entries(runtimeSecrets).sort(([a],[b])=>a.localeCompare(b));
     if(secretEntries.length) {
