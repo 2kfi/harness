@@ -114,6 +114,7 @@ func (s *Server) routes() {
 	s.mux.Handle("POST /v1/worker/applied-state", s.workerAPI(http.HandlerFunc(s.appliedState)))
 	s.mux.Handle("POST /v1/worker/secrets/resolve", s.workerAPI(http.HandlerFunc(s.resolveWorkerSecret)))
 	s.mux.Handle("POST /v1/worker/assignments/next", s.workerAPI(http.HandlerFunc(s.claimNextAssignment)))
+	s.mux.Handle("POST /v1/worker/computers", s.workerAPI(http.HandlerFunc(s.reportWorkerComputer)))
 	s.mux.Handle("POST /v1/worker/assignments/{id}/lease", s.workerAPI(http.HandlerFunc(s.renewAssignmentLease)))
 	s.mux.Handle("POST /v1/worker/assignments/{id}/start", s.workerAPI(http.HandlerFunc(s.startAssignmentRun)))
 	s.mux.Handle("POST /v1/worker/assignments/{id}/events", s.workerAPI(http.HandlerFunc(s.appendAssignmentEvents)))
