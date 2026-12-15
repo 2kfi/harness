@@ -307,7 +307,7 @@ func (s *Server) createWorkAssignment(w http.ResponseWriter,r *http.Request) {
 	_,err=s.db.DB.ExecContext(r.Context(),`INSERT INTO work_assignments(id,title,instructions,workspace_id,agent_id,team_id,state,policy_tier,max_attempts,idempotency_key,created_by,required_capabilities_json,resource_requirements_json,deadline_at,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		id,strings.TrimSpace(input.Title),input.Instructions,input.WorkspaceID,input.AgentID,input.TeamID,state,input.PolicyTier,input.MaxAttempts,input.IdempotencyKey,user.ID,jsonBytes(input.RequiredCapabilities),jsonBytes(input.ResourceRequirements),deadline,now,now)
 	if err!=nil{writeError(w,409,"assignment_conflict","Could not create Assignment.",false);return}
-	if err=insertAssignmentEvent(s.db.DB,r.Context(),id,"","created","user",user.ID,map[string]any{"policy_tier":input.PolicyTier,"target_agent_id":input.AgentID,"target_team_id":input.TeamID});err!=nil{writeError(w,500,"internal_error","Could not record Assignment creation.",true);return}
+	if err=insertAssignmentEvent(s.db.DB,r.Context(),id,"","created:"+id,"assignment.created","user",user.ID,map[string]any{"policy_tier":input.PolicyTier,"target_agent_id":input.AgentID,"target_team_id":input.TeamID});err!=nil{writeError(w,500,"internal_error","Could not record Assignment creation.",true);return}
 	if state=="awaiting_approval"{
 		agentID:=input.AgentID
 		if agentID==""{_ = s.db.DB.QueryRowContext(r.Context(),"SELECT agent_id FROM team_members WHERE team_id=? ORDER BY agent_id LIMIT 1",input.TeamID).Scan(&agentID)}
