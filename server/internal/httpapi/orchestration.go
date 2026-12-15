@@ -435,7 +435,12 @@ func (s *Server) claimNextAssignment(w http.ResponseWriter,r *http.Request) {
 		if e==sql.ErrNoRows{continue};if e!=nil{writeError(w,500,"internal_error","Could not claim Assignment.",true);return}
 		workspace:=[]map[string]any{}
 		if candidate.workspace!=""{rr,qe:=tx.QueryContext(r.Context(),"SELECT id,kind,name,source,revision,access_mode,materialization,provenance_json,available_node_ids_json FROM workspace_resources WHERE workspace_id=? ORDER BY name COLLATE NOCASE",candidate.workspace);if qe==nil{for rr.Next(){var id,kind,name,source,revision,access,materialization,provenance,nodes string;if rr.Scan(&id,&kind,&name,&source,&revision,&access,&materialization,&provenance,&nodes)==nil{workspace=append(workspace,map[string]any{"id":id,"kind":kind,"name":name,"source":source,"revision":revision,"access_mode":access,"materialization":materialization,"provenance":decodeObject(provenance),"available_node_ids":decodeStringArray(nodes)})}};_=rr.Close()}}
-		selected=map[string]any{"id":candidate.id,"title":candidate.title,"instructions":candidate.instructions,"workspace_id":candidate.workspace,"agent_id":agentID,"agent_home_computer_id":computerID,"team_id":candidate.team,"policy_tier":candidate.tier,"state":"claimed","workspace_resources":workspace,"required_capabilities":decodeStringArray(candidate.caps),"resource_requirements":decodeObject(candidate.resources),"lease_token":leaseToken,"run":run}
+		var secretRefsJSON string
+		_ = tx.QueryRowContext(r.Context(),"SELECT secret_refs_json FROM work_assignments WHERE id=?",candidate.id).Scan(&secretRefsJSON)
+		var secretRefs []map[string]string
+		_ = json.Unmarshal([]byte(secretRefsJSON),&secretRefs)
+		if secretRefs==nil { secretRefs=[]map[string]string{} }
+		selected=map[string]any{"id":candidate.id,"title":candidate.title,"instructions":candidate.instructions,"workspace_id":candidate.workspace,"agent_id":agentID,"agent_home_computer_id":computerID,"team_id":candidate.team,"policy_tier":candidate.tier,"state":"claimed","workspace_resources":workspace,"required_capabilities":decodeStringArray(candidate.caps),"resource_requirements":decodeObject(candidate.resources),"secret_refs":secretRefs,"lease_token":leaseToken,"run":run}
 		break
 	}
 	if err=tx.Commit();err!=nil{writeError(w,500,"internal_error","Could not commit Worker claim.",true);return}
