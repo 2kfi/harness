@@ -13,6 +13,7 @@ import {
   type ServerAssignment,
 } from "./assignment-client.js";
 import { WorkspaceMaterializer } from "./workspace-materializer.js";
+import { HttpWorkloadSecretResolver } from "./secret-resolver.js";
 
 export interface AssignmentRuntime {
   modelProvenance?:ModelRunProvenance|undefined;
@@ -29,7 +30,8 @@ export interface WorkerAssignmentAgent {
 export interface AssignmentComputerManager {
   create(input:{name:string;kind:"ephemeral_task";image:string;resources?:Partial<ComputerRecord["resources"]>;agentHomeComputerID?:string}):Promise<ComputerRecord>;
   list():Promise<ComputerRecord[]>;
-  start(id:string):Promise<ComputerRecord>;
+  start(id:string,secrets?:Record<string,string>):Promise<ComputerRecord>;
+  rebuild(id:string,secrets?:Record<string,string>):Promise<ComputerRecord>;
   inspect(id:string):Promise<ComputerRecord>;
   runCommandIn(id:string,input:{command:string;cwd?:string;timeoutMs?:number;signal?:AbortSignal}):Promise<{stdout:string;stderr:string;exitCode:number;truncated:boolean}>;
   stop(id:string):Promise<ComputerRecord>;
@@ -104,6 +106,11 @@ export async function startWorkerAssignmentAgent(options:WorkerAssignmentAgentOp
   );
   const materializer=new WorkspaceMaterializer();
   const environments=new EnvironmentProfileService();
+  const secretResolver=new HttpWorkloadSecretResolver(
+    options.config.controlPlane.serverUrl,
+    options.identityPath??getWorkerControlPlaneIdentityPath(),
+    options.fetcher,
+  );
   // Publish persistent Agent Computers so the control plane can bind durable Agent identities to them.
   const identity=await client.loadIdentity();
   for(const record of await options.computerManager.list()){
@@ -125,7 +132,6 @@ export async function startWorkerAssignmentAgent(options:WorkerAssignmentAgentOp
     active++;options.onActiveChange?.(active);
     let computer:ComputerRecord|undefined;
     let leaseTimer:NodeJS.Timeout|undefined;
-    let started=false;
     const renew=async()=>{
       if(controller.signal.aborted||closed) return;
       try{await client.renewLease(assignment.id,assignment.lease_token,60);}
@@ -136,6 +142,9 @@ export async function startWorkerAssignmentAgent(options:WorkerAssignmentAgentOp
       }
     };
     try{
+      // Renew from the moment the claim is received, including Computer and Environment setup.
+      leaseTimer=setInterval(()=>{void renew();},LEASE_RENEW_INTERVAL_MS);
+      leaseTimer.unref?.();
       computer=await options.computerManager.create({
         name:"assignment-"+assignment.id.slice(-32),
         kind:"ephemeral_task",
@@ -169,19 +178,51 @@ export async function startWorkerAssignmentAgent(options:WorkerAssignmentAgentOp
       const executor:ComputerCommandExecutor={
         runCommand:input=>options.computerManager.runCommandIn(computer!.id,{...input,signal:input.signal??controller.signal}),
       };
+      const requiredSecretNames=new Set<string>();
       for(const resource of materialized.filter(item=>item.kind==="environment_profile")){
         const profile=environments.get(resource.path as Parameters<EnvironmentProfileService["get"]>[0]);
-        if(profile.requiredSecrets.length){
-          throw new Error("This Environment Profile requires an Assignment-scoped Secret grant; no interactive-shell credential fallback is permitted.");
-        }
+        for(const name of profile.requiredSecrets) requiredSecretNames.add(name);
+        // Prepare the environment before credentials are injected. Secret-bearing
+        // Computers intentionally reject arbitrary shell execution.
         const results=await profile.prepare(executor,controller.signal);
         const failed=results.find(result=>result.exitCode!==0);
         if(failed) throw new Error("Environment Profile preparation failed with exit code "+failed.exitCode+".");
       }
+
+      const secretRefs=assignment.secret_refs??[];
+      const secretNames=new Set<string>();
+      for(const ref of secretRefs){
+        if(!/^[A-Z][A-Z0-9_]{0,63}$/.test(ref.environment_name) ||
+          ref.purpose!=="workload_env:"+ref.environment_name ||
+          !requiredSecretNames.has(ref.environment_name) || secretNames.has(ref.environment_name)){
+          throw new Error("Assignment Secret References do not exactly match the selected Environment Profile.");
+        }
+        secretNames.add(ref.environment_name);
+      }
+      if(secretNames.size!==requiredSecretNames.size ||
+        [...requiredSecretNames].some(name=>!secretNames.has(name))){
+        throw new Error("The selected Environment Profile is missing an explicitly granted Assignment Secret Reference.");
+      }
+      if(secretRefs.length){
+        const resolved:Record<string,string>={};
+        try{
+          // Each request is independently authenticated and bound to this Worker,
+          // Assignment, active lease, exact reference, and exact environment purpose.
+          for(const ref of secretRefs){
+            const scope={workerId:identity.worker_id,assignmentId:assignment.id,leaseToken:assignment.lease_token,purpose:ref.purpose};
+            await secretResolver.validate(ref.secret_ref_id,scope,controller.signal);
+            resolved[ref.environment_name]=await secretResolver.resolve(ref.secret_ref_id,scope,controller.signal);
+          }
+          // Rebuild the disposable Computer so the only secret-bearing container
+          // is the one launched with this freshly authorized lease. PR4 persists
+          // names only and refuses interactive shell access while secrets exist.
+          computer=await options.computerManager.rebuild(computer.id,resolved);
+        }finally{
+          for(const name of Object.keys(resolved)) resolved[name]="";
+        }
+      }
+
       await client.start(assignment,computer.id,assignment.run.run_id);
-      started=true;
-      leaseTimer=setInterval(()=>{void renew();},LEASE_RENEW_INTERVAL_MS);
-      leaseTimer.unref?.();
       const runtime=await options.runtimeFactory(controller.signal,executor,computer.workspacePath);
       validateModelSnapshot(assignment,runtime);
       let eventQueue=Promise.resolve();
@@ -210,7 +251,7 @@ export async function startWorkerAssignmentAgent(options:WorkerAssignmentAgentOp
         ...(result.modelProvenance?{model_provenance:result.modelProvenance}:{}),
       });
     }catch(error){
-      if(started){
+      {
         const message=error instanceof Error?error.message:"Assignment execution failed.";
         const code=error instanceof WorkerAssignmentRequestError?error.code:
           message.includes("model snapshot")?"MODEL_SNAPSHOT_MISMATCH":

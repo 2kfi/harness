@@ -13,6 +13,12 @@ export interface ServerWorkspaceResource {
   available_node_ids:string[];
 }
 
+export interface ServerAssignmentSecretRef {
+  environment_name:string;
+  secret_ref_id:string;
+  purpose:string;
+}
+
 export interface ServerAssignment {
   id:string;
   title:string;
@@ -25,6 +31,7 @@ export interface ServerAssignment {
   workspace_resources:ServerWorkspaceResource[];
   required_capabilities?:string[];
   resource_requirements?:Record<string,number>;
+  secret_refs?:ServerAssignmentSecretRef[];
   lease_token:string;
   run:{
     run_id:string;
