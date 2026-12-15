@@ -398,6 +398,19 @@ func (s *Server) grantWorkspaceAccess(w http.ResponseWriter,r *http.Request) {
 	writeJSON(w,200,map[string]any{"workspace_id":workspaceID,"target_type":input.TargetType,"target_id":input.TargetID,"access_mode":input.AccessMode})
 }
 
+func validateAssignmentSoftPreferences(preferences map[string]any)error {
+	if len(preferences)>1{return fmt.Errorf("select at most one soft placement preference")}
+	for key,raw:=range preferences{
+		value,ok:=raw.(string)
+		if !ok||!validIdentifier(value,128){return fmt.Errorf("soft preference %q requires a valid identifier",key)}
+		switch key{
+		case "preferred_worker_id","preferred_node_id","prefer_model_profile_id":
+		default:return fmt.Errorf("unsupported soft placement preference %q",key)
+		}
+	}
+	return nil
+}
+
 func (s *Server) createWorkAssignment(w http.ResponseWriter,r *http.Request) {
 	if !allowJSON(w,r){return}
 	var input struct{
@@ -406,6 +419,9 @@ func (s *Server) createWorkAssignment(w http.ResponseWriter,r *http.Request) {
 		MaxAttempts int `json:"max_attempts"`;IdempotencyKey string `json:"idempotency_key"`
 		DeadlineAt string `json:"deadline_at"`;RequiredCapabilities []string `json:"required_capabilities"`
 		ResourceRequirements map[string]int64 `json:"resource_requirements"`
+		RequiredModelProfileID string `json:"required_model_profile_id"`
+		RequiredModelProfileRevision string `json:"required_model_profile_revision"`
+		SoftPreferences map[string]any `json:"soft_preferences"`
 		SecretRefs []struct { EnvironmentName string `json:"environment_name"`; SecretRefID string `json:"secret_ref_id"`; Purpose string `json:"purpose"` } `json:"secret_refs"`
 	}
 	if decodeJSON(r,&input,64*1024)!=nil||requireText(input.Title,200,"title")!=nil||requireText(input.Instructions,16000,"instructions")!=nil||
@@ -415,6 +431,53 @@ func (s *Server) createWorkAssignment(w http.ResponseWriter,r *http.Request) {
 	}
 	for _,capability:=range input.RequiredCapabilities{if !validIdentifier(capability,96){writeError(w,400,"invalid_capability_requirement","Capability names must be short identifiers.",false);return}}
 	for key,value:=range input.ResourceRequirements{if !map[string]bool{"cpu_millicores":true,"memory_bytes":true,"disk_bytes":true,"vram_bytes":true,"pids":true}[key]||value<0||value>1<<60{writeError(w,400,"invalid_resource_requirements","Resource requirements contain an unsupported or invalid limit.",false);return}}
+	if err:=validateAssignmentSoftPreferences(input.SoftPreferences);err!=nil{
+		writeError(w,400,"invalid_soft_preferences",err.Error(),false);return
+	}
+	if input.AgentID!=""&&len(input.SoftPreferences)>0{
+		writeError(w,400,"invalid_soft_preferences","Soft Worker placement preferences apply only to Team-target Assignments.",false);return
+	}
+	if input.SoftPreferences==nil{input.SoftPreferences=map[string]any{}}
+	if input.RequiredModelProfileID==""&&input.RequiredModelProfileRevision!=""{
+		writeError(w,400,"invalid_model_requirement","A model profile revision cannot be specified without its profile ID.",false);return
+	}
+	if input.RequiredModelProfileID!=""{
+		if !validIdentifier(input.RequiredModelProfileID,128){
+			writeError(w,400,"invalid_model_requirement","Required model profile ID is invalid.",false);return
+		}
+		var revision int
+		if err:=s.db.DB.QueryRowContext(r.Context(),"SELECT revision FROM model_profiles WHERE id=?",input.RequiredModelProfileID).Scan(&revision);err!=nil{
+			writeError(w,404,"model_profile_not_found","The required model profile does not exist.",false);return
+		}
+		currentRevision:=fmt.Sprint(revision)
+		if input.RequiredModelProfileRevision==""{input.RequiredModelProfileRevision=currentRevision}
+		if input.RequiredModelProfileRevision!=currentRevision{
+			writeError(w,409,"model_profile_revision_unavailable","The requested model profile revision is not the current assignable revision.",false);return
+		}
+	}
+	for key,raw:=range input.SoftPreferences{
+		value:=raw.(string)
+		switch key{
+		case "preferred_worker_id":
+			var exists int
+			if err:=s.db.DB.QueryRowContext(r.Context(),"SELECT COUNT(*) FROM workers WHERE id=?",value).Scan(&exists);err!=nil||exists!=1{
+				writeError(w,404,"preferred_worker_not_found","The preferred Worker does not exist; soft preferences must name a registered Worker.",false);return
+			}
+		case "preferred_node_id":
+			var exists int
+			if err:=s.db.DB.QueryRowContext(r.Context(),"SELECT COUNT(*) FROM nodes WHERE id=?",value).Scan(&exists);err!=nil||exists!=1{
+				writeError(w,404,"preferred_node_not_found","The preferred Node does not exist; soft preferences must name a registered Node.",false);return
+			}
+		case "prefer_model_profile_id":
+			var exists int
+			if err:=s.db.DB.QueryRowContext(r.Context(),"SELECT COUNT(*) FROM model_profiles WHERE id=?",value).Scan(&exists);err!=nil||exists!=1{
+				writeError(w,404,"preferred_model_profile_not_found","The preferred model profile does not exist.",false);return
+			}
+			if input.RequiredModelProfileID!=""&&input.RequiredModelProfileID!=value{
+				writeError(w,400,"conflicting_model_preferences","A preferred model cannot differ from a hard-required model profile.",false);return
+			}
+		}
+	}
 	seenSecretEnv:=map[string]bool{}
 	for _,secret:=range input.SecretRefs {
 		validEnv:=len(secret.EnvironmentName)>0&&len(secret.EnvironmentName)<=64
@@ -443,10 +506,19 @@ func (s *Server) createWorkAssignment(w http.ResponseWriter,r *http.Request) {
 	id,err:=randomID("asgn");if err!=nil{writeError(w,500,"internal_error","Could not create Assignment.",true);return}
 	state:="queued";if input.PolicyTier=="protected"{state="awaiting_approval"}
 	now:=time.Now().UTC().Format(time.RFC3339Nano)
-	_,err=s.db.DB.ExecContext(r.Context(),`INSERT INTO work_assignments(id,title,instructions,workspace_id,agent_id,team_id,state,policy_tier,max_attempts,idempotency_key,created_by,required_capabilities_json,resource_requirements_json,secret_refs_json,deadline_at,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-		id,strings.TrimSpace(input.Title),input.Instructions,input.WorkspaceID,input.AgentID,input.TeamID,state,input.PolicyTier,input.MaxAttempts,input.IdempotencyKey,user.ID,jsonBytes(input.RequiredCapabilities),jsonBytes(input.ResourceRequirements),jsonBytes(input.SecretRefs),deadline,now,now)
+	_,err=s.db.DB.ExecContext(r.Context(),`INSERT INTO work_assignments(
+		id,title,instructions,workspace_id,agent_id,team_id,state,policy_tier,max_attempts,idempotency_key,created_by,
+		required_capabilities_json,resource_requirements_json,secret_refs_json,required_model_profile_id,
+		required_model_profile_revision,soft_preferences_json,deadline_at,created_at,updated_at
+	) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		id,strings.TrimSpace(input.Title),input.Instructions,input.WorkspaceID,input.AgentID,input.TeamID,state,input.PolicyTier,input.MaxAttempts,
+		input.IdempotencyKey,user.ID,jsonBytes(input.RequiredCapabilities),jsonBytes(input.ResourceRequirements),jsonBytes(input.SecretRefs),
+		input.RequiredModelProfileID,input.RequiredModelProfileRevision,jsonBytes(input.SoftPreferences),deadline,now,now)
 	if err!=nil{writeError(w,409,"assignment_conflict","Could not create Assignment.",false);return}
-	if err=insertAssignmentEvent(s.db.DB,r.Context(),id,"","created:"+id,"assignment.created","user",user.ID,map[string]any{"policy_tier":input.PolicyTier,"target_agent_id":input.AgentID,"target_team_id":input.TeamID});err!=nil{writeError(w,500,"internal_error","Could not record Assignment creation.",true);return}
+	if err=insertAssignmentEvent(s.db.DB,r.Context(),id,"","created:"+id,"assignment.created","user",user.ID,map[string]any{
+		"policy_tier":input.PolicyTier,"target_agent_id":input.AgentID,"target_team_id":input.TeamID,
+		"required_model_profile_id":input.RequiredModelProfileID,"soft_preferences":input.SoftPreferences,
+	});err!=nil{writeError(w,500,"internal_error","Could not record Assignment creation.",true);return}
 	if state=="awaiting_approval"{
 		agentID:=input.AgentID
 		if agentID==""{_ = s.db.DB.QueryRowContext(r.Context(),`SELECT tm.agent_id FROM team_members tm JOIN teams t ON t.id=tm.team_id WHERE tm.team_id=? ORDER BY (tm.agent_id=t.coordinator_agent_id) DESC,tm.created_at,tm.agent_id LIMIT 1`,input.TeamID).Scan(&agentID)}
@@ -457,7 +529,12 @@ func (s *Server) createWorkAssignment(w http.ResponseWriter,r *http.Request) {
 			approvalID,id,agentID,workerID,"assignment.start",jsonBytes(map[string]any{"title":input.Title,"workspace_id":input.WorkspaceID}),"Protected-tier Assignment requires explicit human approval.",now)
 	}
 	s.recordAudit("user",user.ID,"assignment.created",id,map[string]any{"state":state,"policy_tier":input.PolicyTier})
-	writeJSON(w,201,map[string]any{"id":id,"title":input.Title,"state":state,"policy_tier":input.PolicyTier,"agent_id":input.AgentID,"team_id":input.TeamID,"workspace_id":input.WorkspaceID,"attempt":0,"max_attempts":input.MaxAttempts,"created_at":now})
+	writeJSON(w,201,map[string]any{
+		"id":id,"title":input.Title,"state":state,"policy_tier":input.PolicyTier,"agent_id":input.AgentID,
+		"team_id":input.TeamID,"workspace_id":input.WorkspaceID,"attempt":0,"max_attempts":input.MaxAttempts,
+		"required_model_profile_id":input.RequiredModelProfileID,"required_model_profile_revision":input.RequiredModelProfileRevision,
+		"soft_preferences":input.SoftPreferences,"created_at":now,
+	})
 }
 
 func insertAssignmentEvent(db interface { ExecContext(context.Context,string,...any) (sql.Result,error) },ctx context.Context,assignmentID,runID,eventKey,eventType,actorType,actorID string,payload any) error {
