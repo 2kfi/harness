@@ -98,7 +98,7 @@ test("Server API errors redact credential-shaped text and clear expired sessions
   await api.login("admin", "password");
   await assert.rejects(api.get("/v1/admin/workers"), error => {
     assert.ok(error instanceof ServerApiError);
-    assert.match(error.message, /api_key=\\[REDACTED\\]/);
+    assert.ok(error.message.includes("api_key=[REDACTED]"));
     assert.doesNotMatch(error.message, /supersecretvalue/);
     return true;
   });
