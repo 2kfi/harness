@@ -262,3 +262,20 @@ func TestAgentProfileAssignmentBlockResumeAndCancel(t *testing.T) {
 	response,payload=requestJSON(t,client,server.URL+"/v1/worker/assignments/next",http.MethodPost,map[string]any{},nil,"",worker.credential)
 	if response.StatusCode!=http.StatusOK||payload["assignment"]!=nil { t.Fatalf("cancelled Assignment was redelivered: %v",payload) }
 }
+
+
+func TestWorkerPersistentComputerRegistrationIsVisibleToAdmin(t *testing.T) {
+	server,_,admin:=newTestServer(t);client:=server.Client()
+	worker:=enrollOrchestrationWorker(t,server.URL,client,admin,"Debnet")
+	response,payload:=requestJSON(t,client,server.URL+"/v1/worker/computers",http.MethodPost,map[string]any{
+		"id":"cmp_persistent_agent_home_01","name":"James home","kind":"persistent","image":"python:3.12-slim","state":"running",
+		"limits":map[string]int64{"cpu_millicores":1000,"memory_bytes":536870912},
+		"network_policy":map[string]any{"mode":"none","rootless":true},
+	},nil,"",worker.credential)
+	if response.StatusCode!=http.StatusOK { t.Fatalf("register persistent Computer: status=%d body=%v",response.StatusCode,payload) }
+	response,payload=orchestrationAdminRequest(t,client,server.URL,admin,"/v1/admin/computers",http.MethodGet,map[string]any{})
+	if response.StatusCode!=http.StatusOK { t.Fatalf("list Computers: status=%d body=%v",response.StatusCode,payload) }
+	computers,ok:=payload["computers"].([]any);if !ok||len(computers)!=1 { t.Fatalf("persistent Computer missing from inventory: %v",payload) }
+	record:=computers[0].(map[string]any)
+	if record["id"]!="cmp_persistent_agent_home_01"||record["kind"]!="persistent"||record["worker_id"]!=worker.id { t.Fatalf("Computer inventory identity mismatch: %v",record) }
+}
