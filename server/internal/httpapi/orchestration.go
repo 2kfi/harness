@@ -23,6 +23,8 @@ func jsonBytes(value any) string {
 	return string(data)
 }
 
+func decodeStringArray(raw string) []string { var value []string; if json.Unmarshal([]byte(raw), &value) != nil || value == nil { return []string{} }; return value }
+
 func decodeJSONMap(raw string) map[string]any {
 	var value map[string]any
 	if json.Unmarshal([]byte(raw), &value) != nil || value == nil { return map[string]any{} }
@@ -214,7 +216,7 @@ func (s *Server) listWorkspaces(w http.ResponseWriter,r *http.Request) {
 	for rows.Next(){var id,name,description,created,updated string;if err:=rows.Scan(&id,&name,&description,&created,&updated);err!=nil{writeError(w,500,"internal_error","Could not read Workspaces.",true);return}
 		resources:=[]map[string]any{}
 		rrows,e:=s.db.DB.QueryContext(r.Context(),"SELECT id,kind,name,source,revision,access_mode,materialization,provenance_json,available_node_ids_json FROM workspace_resources WHERE workspace_id=? ORDER BY name COLLATE NOCASE",id)
-		if e==nil{for rrows.Next(){var rid,kind,rname,source,revision,access,materialization,provenance,nodes string;if rrows.Scan(&rid,&kind,&rname,&source,&revision,&access,&materialization,&provenance,&nodes)==nil{resources=append(resources,map[string]any{"id":rid,"kind":kind,"name":rname,"source":source,"revision":revision,"access_mode":access,"materialization":materialization,"provenance":decodeObject(provenance),"available_node_ids":decodeArray(nodes)})}};_=rrows.Close()}
+		if e==nil{for rrows.Next(){var rid,kind,rname,source,revision,access,materialization,provenance,nodes string;if rrows.Scan(&rid,&kind,&rname,&source,&revision,&access,&materialization,&provenance,&nodes)==nil{resources=append(resources,map[string]any{"id":rid,"kind":kind,"name":rname,"source":source,"revision":revision,"access_mode":access,"materialization":materialization,"provenance":decodeObject(provenance),"available_node_ids":decodeStringArray(nodes)})}};_=rrows.Close()}
 		items=append(items,map[string]any{"id":id,"name":name,"description":description,"resources":resources,"created_at":created,"updated_at":updated})
 	}
 	writeJSON(w,200,map[string]any{"workspaces":items})
@@ -318,7 +320,7 @@ func (s *Server) createWorkAssignment(w http.ResponseWriter,r *http.Request) {
 	writeJSON(w,201,map[string]any{"id":id,"title":input.Title,"state":state,"policy_tier":input.PolicyTier,"agent_id":input.AgentID,"team_id":input.TeamID,"workspace_id":input.WorkspaceID,"attempt":0,"max_attempts":input.MaxAttempts,"created_at":now})
 }
 
-func insertAssignmentEvent(db *sql.DB,ctx context.Context,assignmentID,runID,eventKey,eventType,actorType,actorID string,payload any) error {
+func insertAssignmentEvent(db interface { ExecContext(context.Context,string,...any) (sql.Result,error) },ctx context.Context,assignmentID,runID,eventKey,eventType,actorType,actorID string,payload any) error {
 	_,err:=db.ExecContext(ctx,"INSERT OR IGNORE INTO assignment_events(assignment_id,run_id,event_key,event_type,actor_type,actor_id,payload_json,created_at) VALUES(?,?,?,?,?,?,?,?)",
 		assignmentID,runID,eventKey,eventType,actorType,actorID,jsonBytes(payload),time.Now().UTC().Format(time.RFC3339Nano))
 	return err
@@ -351,7 +353,7 @@ func insertRunAndClaim(ctx context.Context,tx *sql.Tx,assignmentID,workerID,agen
 	_,err=tx.ExecContext(ctx,`INSERT INTO work_runs(id,assignment_id,worker_id,agent_id,computer_id,state,attempt,model_profile_id,model_profile_revision,provider_dialect,provider_model_id,created_at,updated_at) VALUES(?,?,?,?,?,'claimed',?,?,?,?,?,?,?)`,
 		runID,assignmentID,workerID,agentID,computerID,attemptNo,profileID,profileRev,dialect,modelID,now.Format(time.RFC3339Nano),now.Format(time.RFC3339Nano))
 	if err!=nil{return nil,err}
-	if err=insertAssignmentEvent(tx.DB(),ctx,assignmentID,runID,"claim:"+runID,"claimed","worker",workerID,map[string]any{"agent_id":agentID,"worker_id":workerID,"lease_expires_at":expires.Format(time.RFC3339Nano)});err!=nil{return nil,err}
+	if err=insertAssignmentEvent(tx,ctx,assignmentID,runID,"claim:"+runID,"claimed","worker",workerID,map[string]any{"agent_id":agentID,"worker_id":workerID,"lease_expires_at":expires.Format(time.RFC3339Nano)});err!=nil{return nil,err}
 	return map[string]any{"run_id":runID,"attempt":attemptNo,"lease_expires_at":expires.Format(time.RFC3339Nano),"model_profile_id":profileID,"model_profile_revision":profileRev,"provider_dialect":dialect,"provider_model_id":modelID},nil
 }
 
@@ -375,7 +377,7 @@ func (s *Server) claimNextAssignment(w http.ResponseWriter,r *http.Request) {
 	_=rows.Close()
 	var selected map[string]any
 	for _,candidate:=range candidates{
-		if candidate.deadline!=""{deadline,e:=time.Parse(time.RFC3339Nano,candidate.deadline);if e==nil&&now.After(deadline){_,_=tx.ExecContext(r.Context(),"UPDATE work_assignments SET state='expired',updated_at=? WHERE id=? AND state='queued'",now.Format(time.RFC3339Nano),candidate.id);_=insertAssignmentEvent(tx.DB(),r.Context(),candidate.id,"","deadline:"+candidate.id,"expired","system","server",map[string]any{"reason":"deadline_elapsed"});continue}}
+		if candidate.deadline!=""{deadline,e:=time.Parse(time.RFC3339Nano,candidate.deadline);if e==nil&&now.After(deadline){_,_=tx.ExecContext(r.Context(),"UPDATE work_assignments SET state='expired',updated_at=? WHERE id=? AND state='queued'",now.Format(time.RFC3339Nano),candidate.id);_=insertAssignmentEvent(tx,r.Context(),candidate.id,"","deadline:"+candidate.id,"expired","system","server",map[string]any{"reason":"deadline_elapsed"});continue}}
 		if !workerMeetsRequirements(r.Context(),tx,workerID,capabilitiesJSON,candidate.caps,candidate.resources){continue}
 		agentID:=candidate.agent
 		if agentID==""{_ = tx.QueryRowContext(r.Context(),`SELECT a.id FROM team_members tm JOIN agents a ON a.id=tm.agent_id WHERE tm.team_id=? AND a.home_worker_id=? AND a.state='active' ORDER BY tm.member_role='coordinator' DESC,a.created_at,a.id LIMIT 1`,candidate.team,workerID).Scan(&agentID)}
@@ -386,7 +388,7 @@ func (s *Server) claimNextAssignment(w http.ResponseWriter,r *http.Request) {
 		run,e:=insertRunAndClaim(r.Context(),tx,candidate.id,workerID,agentID,computerID,leaseToken,candidate.attempt+1)
 		if e==sql.ErrNoRows{continue};if e!=nil{writeError(w,500,"internal_error","Could not claim Assignment.",true);return}
 		workspace:=[]map[string]any{}
-		if candidate.workspace!=""{rr,qe:=tx.QueryContext(r.Context(),"SELECT id,kind,name,source,revision,access_mode,materialization,provenance_json,available_node_ids_json FROM workspace_resources WHERE workspace_id=? ORDER BY name COLLATE NOCASE",candidate.workspace);if qe==nil{for rr.Next(){var id,kind,name,source,revision,access,materialization,provenance,nodes string;if rr.Scan(&id,&kind,&name,&source,&revision,&access,&materialization,&provenance,&nodes)==nil{workspace=append(workspace,map[string]any{"id":id,"kind":kind,"name":name,"source":source,"revision":revision,"access_mode":access,"materialization":materialization,"provenance":decodeObject(provenance),"available_node_ids":decodeArray(nodes)})}};_=rr.Close()}}
+		if candidate.workspace!=""{rr,qe:=tx.QueryContext(r.Context(),"SELECT id,kind,name,source,revision,access_mode,materialization,provenance_json,available_node_ids_json FROM workspace_resources WHERE workspace_id=? ORDER BY name COLLATE NOCASE",candidate.workspace);if qe==nil{for rr.Next(){var id,kind,name,source,revision,access,materialization,provenance,nodes string;if rr.Scan(&id,&kind,&name,&source,&revision,&access,&materialization,&provenance,&nodes)==nil{workspace=append(workspace,map[string]any{"id":id,"kind":kind,"name":name,"source":source,"revision":revision,"access_mode":access,"materialization":materialization,"provenance":decodeObject(provenance),"available_node_ids":decodeStringArray(nodes)})}};_=rr.Close()}}
 		selected=map[string]any{"id":candidate.id,"title":candidate.title,"instructions":candidate.instructions,"workspace_id":candidate.workspace,"agent_id":agentID,"team_id":candidate.team,"policy_tier":candidate.tier,"state":"claimed","workspace_resources":workspace,"lease_token":leaseToken,"run":run}
 		break
 	}
@@ -435,7 +437,7 @@ func expireStaleAssignmentsTx(ctx context.Context,tx *sql.Tx,now time.Time)error
 			state,jsonBytes(map[string]any{"code":"lease_expired","message":"Worker lease expired before the Assignment reached a terminal state."}),now.Format(time.RFC3339Nano),item.id);if err!=nil{return err}
 		_,err=tx.ExecContext(ctx,"UPDATE work_runs SET state='interrupted',finished_at=?,updated_at=? WHERE assignment_id=? AND state IN ('claimed','running')",now.Format(time.RFC3339Nano),now.Format(time.RFC3339Nano),item.id);if err!=nil{return err}
 		_,err=tx.ExecContext(ctx,"UPDATE resource_reservations SET status='released',released_at=? WHERE assignment_id=? AND status='active'",now.Format(time.RFC3339Nano),item.id);if err!=nil{return err}
-		if err=insertAssignmentEvent(tx.DB(),ctx,item.id,"","lease-expired:"+item.id+":"+now.Format("20060102150405"),"lease.expired","system","server",map[string]any{"next_state":state});err!=nil{return err}
+		if err=insertAssignmentEvent(tx,ctx,item.id,"","lease-expired:"+item.id+":"+now.Format("20060102150405"),"lease.expired","system","server",map[string]any{"next_state":state});err!=nil{return err}
 	}
 	return nil
 }
@@ -488,7 +490,7 @@ func (s *Server) appendAssignmentEvents(w http.ResponseWriter,r *http.Request){
 	allowed:=map[string]bool{"message.delta":true,"tool.started":true,"tool.completed":true,"run.progress":true,"run.blocked":true,"artifact.created":true,"approval.requested":true,"agent.message":true}
 	for _,event:=range input.Events{if !validIdentifier(event.EventID,128)||!allowed[event.Type]||len(event.Payload)>32{writeError(w,400,"invalid_event","Event ID, type or payload is invalid.",false);return}}
 	tx,err:=s.db.DB.BeginTx(r.Context(),nil);if err!=nil{writeError(w,500,"internal_error","Could not begin event transaction.",true);return};defer tx.Rollback()
-	for _,event:=range input.Events{if err=insertAssignmentEvent(tx.DB(),r.Context(),assignmentID,runID,event.EventID,event.Type,"worker",workerID,event.Payload);err!=nil{writeError(w,500,"internal_error","Could not persist Assignment event.",true);return}}
+	for _,event:=range input.Events{if err=insertAssignmentEvent(tx,r.Context(),assignmentID,runID,event.EventID,event.Type,"worker",workerID,event.Payload);err!=nil{writeError(w,500,"internal_error","Could not persist Assignment event.",true);return}}
 	if err=tx.Commit();err!=nil{writeError(w,500,"internal_error","Could not commit Assignment events.",true);return}
 	writeJSON(w,202,map[string]any{"accepted":len(input.Events),"run_id":runID})
 }
@@ -506,7 +508,7 @@ func (s *Server) completeAssignment(w http.ResponseWriter,r *http.Request){
 	for _,artifact:=range input.Artifacts{id,_:=randomID("art");_,err=tx.ExecContext(r.Context(),`INSERT INTO work_artifacts(id,assignment_id,run_id,worker_id,name,media_type,relative_path,checksum_sha256,size_bytes,provenance_json,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
 		id,assignmentID,runID,workerID,artifact.Name,artifact.MediaType,artifact.RelativePath,artifact.Checksum,artifact.Size,jsonBytes(map[string]any{"worker_id":workerID,"run_id":runID}),now);if err!=nil{writeError(w,500,"internal_error","Could not record artifact metadata.",true);return}}
 	_,_=tx.ExecContext(r.Context(),"UPDATE resource_reservations SET status='released',released_at=? WHERE assignment_id=? AND status='active'",now,assignmentID)
-	_=insertAssignmentEvent(tx.DB(),r.Context(),assignmentID,runID,"run-complete:"+runID,"assignment.succeeded","worker",workerID,map[string]any{"artifact_count":len(input.Artifacts)})
+	_=insertAssignmentEvent(tx,r.Context(),assignmentID,runID,"run-complete:"+runID,"assignment.succeeded","worker",workerID,map[string]any{"artifact_count":len(input.Artifacts)})
 	if err=tx.Commit();err!=nil{writeError(w,500,"internal_error","Could not commit Assignment completion.",true);return}
 	s.recordAudit("worker",workerID,"assignment.succeeded",assignmentID,map[string]any{"run_id":runID,"artifact_count":len(input.Artifacts)})
 	writeJSON(w,200,map[string]any{"assignment_id":assignmentID,"run_id":runID,"state":"succeeded","artifacts":len(input.Artifacts)})
@@ -529,4 +531,175 @@ func (s *Server) failAssignment(w http.ResponseWriter,r *http.Request){
 	_=insertAssignmentEvent(s.db.DB,r.Context(),assignmentID,runID,"run-failed:"+runID,"assignment."+next,"worker",workerID,map[string]any{"code":input.Code,"retryable":input.Retryable})
 	s.recordAudit("worker",workerID,"assignment."+next,assignmentID,map[string]any{"run_id":runID,"error_code":input.Code})
 	writeJSON(w,200,map[string]any{"assignment_id":assignmentID,"run_id":runID,"state":next})
+}
+
+
+func (s *Server) sendAgentMessage(w http.ResponseWriter,r *http.Request) {
+	if !allowJSON(w,r){return}
+	var input struct {
+		ToAgentID string `json:"to_agent_id"`
+		Kind string `json:"kind"`
+		Body string `json:"body"`
+		AssignmentID string `json:"assignment_id"`
+		RunID string `json:"run_id"`
+		WorkspaceID string `json:"workspace_id"`
+		ArtifactIDs []string `json:"artifact_ids"`
+		IdempotencyKey string `json:"idempotency_key"`
+	}
+	allowed:=map[string]bool{"message":true,"task_request":true,"delegation":true,"help_request":true,"blocker":true,"review_request":true,"artifact_ready":true,"approval_request":true,"task_completed":true,"status_update":true}
+	if decodeJSON(r,&input,32*1024)!=nil||!validIdentifier(input.ToAgentID,128)||!allowed[input.Kind]||requireText(input.Body,8000,"body")!=nil||!validIdentifier(input.IdempotencyKey,128)||len(input.ArtifactIDs)>32{
+		writeError(w,400,"invalid_agent_message","Target Agent, supported kind, bounded body and idempotency key are required.",false);return
+	}
+	workerID:=workerIDFromContext(r);var senderState,targetState,senderWorker string
+	if err:=s.db.DB.QueryRowContext(r.Context(),"SELECT state,home_worker_id FROM agents WHERE id=?",inputFromAgentID(r)).Scan(&senderState,&senderWorker);err!=nil{
+		writeError(w,403,"sender_agent_invalid","Sender Agent is not registered.",false);return
+	}
+	_ = targetState
+	_ = senderState
+	_ = senderWorker
+	// The sender identity is supplied by the enrolled Worker only after the
+	// server verifies that the Agent is assigned to that Worker.
+	var fromAgentID string
+	if err:=s.db.DB.QueryRowContext(r.Context(),"SELECT id FROM agents WHERE home_worker_id=? AND state='active' ORDER BY created_at,id LIMIT 1",workerID).Scan(&fromAgentID);err!=nil{
+		writeError(w,403,"sender_agent_required","Worker has no active Agent identity for this message.",false);return
+	}
+	now:=time.Now().UTC().Format(time.RFC3339Nano)
+	if input.WorkspaceID!="" {
+		var access int
+		_ = s.db.DB.QueryRowContext(r.Context(),`SELECT
+			(SELECT COUNT(*) FROM agent_workspaces WHERE agent_id=? AND workspace_id=?) +
+			(SELECT COUNT(*) FROM team_members tm JOIN team_workspaces tw ON tw.team_id=tm.team_id WHERE tm.agent_id=? AND tw.workspace_id=?)`,
+			fromAgentID,input.WorkspaceID,fromAgentID,input.WorkspaceID).Scan(&access)
+		if access==0{writeError(w,403,"workspace_access_denied","Sender Agent cannot access the referenced Workspace.",false);return}
+	}
+	var canReach int
+	err:=s.db.DB.QueryRowContext(r.Context(),`SELECT
+		(SELECT COUNT(*) FROM team_members a JOIN team_members b ON b.team_id=a.team_id WHERE a.agent_id=? AND b.agent_id=?) +
+		(SELECT COUNT(*) FROM agent_workspaces a JOIN agent_workspaces b ON b.workspace_id=a.workspace_id WHERE a.agent_id=? AND b.agent_id=?) +
+		(SELECT COUNT(*) FROM team_members a JOIN team_workspaces w ON w.team_id=a.team_id JOIN agent_workspaces b ON b.workspace_id=w.workspace_id WHERE a.agent_id=? AND b.agent_id=?)`,
+		fromAgentID,input.ToAgentID,fromAgentID,input.ToAgentID,fromAgentID,input.ToAgentID).Scan(&canReach)
+	if err!=nil||canReach==0{
+		writeError(w,403,"agent_message_scope_denied","Agents may message only across a shared Team or explicitly shared Workspace.",false);return
+	}
+	if input.AssignmentID!="" {
+		var scoped int
+		_ = s.db.DB.QueryRowContext(r.Context(),`SELECT COUNT(*) FROM work_assignments a WHERE a.id=? AND
+			(a.agent_id=? OR (a.team_id<>'' AND a.team_id IN (SELECT team_id FROM team_members WHERE agent_id IN (?,?))))`,
+			input.AssignmentID,fromAgentID,fromAgentID,input.ToAgentID).Scan(&scoped)
+		if scoped!=1{writeError(w,403,"assignment_message_scope_denied","Message is not within a shared Assignment scope.",false);return}
+	}
+	id,err:=randomID("msg");if err!=nil{writeError(w,500,"internal_error","Could not create Agent message.",true);return}
+	_,err=s.db.DB.ExecContext(r.Context(),`INSERT INTO agent_messages(id,from_agent_id,to_agent_id,kind,body,assignment_id,run_id,workspace_id,artifact_ids_json,idempotency_key,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
+		id,fromAgentID,input.ToAgentID,input.Kind,input.Body,input.AssignmentID,input.RunID,input.WorkspaceID,jsonBytes(input.ArtifactIDs),input.IdempotencyKey,now)
+	if err!=nil{
+		var existingID string
+		if s.db.DB.QueryRowContext(r.Context(),"SELECT id FROM agent_messages WHERE from_agent_id=? AND idempotency_key=?",fromAgentID,input.IdempotencyKey).Scan(&existingID)==nil{
+			writeJSON(w,200,map[string]any{"id":existingID,"idempotent_replay":true});return
+		}
+		writeError(w,409,"message_conflict","Could not create Agent message.",false);return
+	}
+	_=insertAssignmentEvent(s.db.DB,r.Context(),input.AssignmentID,input.RunID,"message:"+id,"agent.message","worker",workerID,map[string]any{"message_id":id,"to_agent_id":input.ToAgentID,"kind":input.Kind})
+	s.recordAudit("worker",workerID,"agent.message_sent",id,map[string]any{"from_agent_id":fromAgentID,"to_agent_id":input.ToAgentID,"kind":input.Kind})
+	writeJSON(w,201,map[string]any{"id":id,"from_agent_id":fromAgentID,"to_agent_id":input.ToAgentID,"kind":input.Kind,"created_at":now})
+}
+
+func inputFromAgentID(r *http.Request) string {
+	// Worker authentication does not carry a caller-selected Agent ID. This
+	// intentionally returns a sentinel; the Worker-to-Agent binding is resolved
+	// from the authenticated Worker in sendAgentMessage.
+	return ""
+}
+
+func (s *Server) listAgentMessages(w http.ResponseWriter,r *http.Request) {
+	workerID:=workerIDFromContext(r)
+	rows,err:=s.db.DB.QueryContext(r.Context(),`SELECT m.id,m.from_agent_id,fa.name,fa.role,m.to_agent_id,ta.name,ta.role,m.kind,m.body,m.assignment_id,m.run_id,m.workspace_id,m.artifact_ids_json,m.created_at,m.delivered_at,m.read_at
+		FROM agent_messages m JOIN agents fa ON fa.id=m.from_agent_id JOIN agents ta ON ta.id=m.to_agent_id
+		WHERE ta.home_worker_id=? AND ta.state='active' AND m.read_at='' ORDER BY m.created_at,m.id LIMIT 200`,workerID)
+	if err!=nil{writeError(w,500,"internal_error","Could not list Agent inbox.",true);return};defer rows.Close()
+	items:=[]map[string]any{};now:=time.Now().UTC().Format(time.RFC3339Nano)
+	for rows.Next(){var id,from,fromName,fromRole,to,toName,toRole,kind,body,assignment,run,workspace,artifacts,created,delivered,read string
+		if err:=rows.Scan(&id,&from,&fromName,&fromRole,&to,&toName,&toRole,&kind,&body,&assignment,&run,&workspace,&artifacts,&created,&delivered,&read);err!=nil{writeError(w,500,"internal_error","Could not read Agent inbox.",true);return}
+		if delivered==""{_,_=s.db.DB.ExecContext(r.Context(),"UPDATE agent_messages SET delivered_at=? WHERE id=? AND delivered_at=''",now,id);delivered=now}
+		items=append(items,map[string]any{"id":id,"from_agent_id":from,"from_agent_name":fromName,"from_agent_role":fromRole,"to_agent_id":to,"to_agent_name":toName,"to_agent_role":toRole,"kind":kind,"body":body,"assignment_id":assignment,"run_id":run,"workspace_id":workspace,"artifact_ids":decodeStringArray(artifacts),"created_at":created,"delivered_at":delivered,"read_at":read})
+	}
+	writeJSON(w,200,map[string]any{"messages":items})
+}
+
+func (s *Server) acknowledgeAgentMessage(w http.ResponseWriter,r *http.Request) {
+	if !allowJSON(w,r){return}
+	var input struct{AgentID string `json:"agent_id"`}
+	if decodeJSON(r,&input,8*1024)!=nil||!validIdentifier(input.AgentID,128){writeError(w,400,"invalid_message_ack","A valid recipient Agent ID is required.",false);return}
+	workerID:=workerIDFromContext(r);messageID:=r.PathValue("id");now:=time.Now().UTC().Format(time.RFC3339Nano)
+	result,err:=s.db.DB.ExecContext(r.Context(),`UPDATE agent_messages SET read_at=? WHERE id=? AND to_agent_id=? AND to_agent_id IN (SELECT id FROM agents WHERE home_worker_id=?) AND read_at=''`,
+		now,messageID,input.AgentID,workerID)
+	if err!=nil{writeError(w,500,"internal_error","Could not acknowledge Agent message.",true);return}
+	changed,_:=result.RowsAffected();if changed!=1{writeError(w,404,"message_not_found","Unread message was not found for this Worker.",false);return}
+	writeJSON(w,200,map[string]any{"id":messageID,"read_at":now})
+}
+
+func (s *Server) listAdminMessages(w http.ResponseWriter,r *http.Request) {
+	rows,err:=s.db.DB.QueryContext(r.Context(),`SELECT m.id,m.from_agent_id,fa.name,m.to_agent_id,ta.name,m.kind,m.body,m.assignment_id,m.run_id,m.workspace_id,m.created_at,m.delivered_at,m.read_at
+		FROM agent_messages m JOIN agents fa ON fa.id=m.from_agent_id JOIN agents ta ON ta.id=m.to_agent_id ORDER BY m.created_at DESC,m.id DESC LIMIT 300`)
+	if err!=nil{writeError(w,500,"internal_error","Could not list Agent messages.",true);return};defer rows.Close()
+	items:=[]map[string]any{}
+	for rows.Next(){var id,from,fromName,to,toName,kind,body,assignment,run,workspace,created,delivered,read string;if rows.Scan(&id,&from,&fromName,&to,&toName,&kind,&body,&assignment,&run,&workspace,&created,&delivered,&read)==nil{items=append(items,map[string]any{"id":id,"from_agent_id":from,"from_agent_name":fromName,"to_agent_id":to,"to_agent_name":toName,"kind":kind,"body":body,"assignment_id":assignment,"run_id":run,"workspace_id":workspace,"created_at":created,"delivered_at":delivered,"read_at":read})}}
+	writeJSON(w,200,map[string]any{"messages":items})
+}
+
+func (s *Server) requestApproval(w http.ResponseWriter,r *http.Request) {
+	if !allowJSON(w,r){return}
+	var input struct{LeaseToken string `json:"lease_token"`;Operation string `json:"operation"`;Details map[string]any `json:"details"`;RiskReason string `json:"risk_reason"`}
+	if decodeJSON(r,&input,24*1024)!=nil||requireText(input.Operation,128,"operation")!=nil||requireText(input.RiskReason,1000,"risk_reason")!=nil||len(input.Details)>32{writeError(w,400,"invalid_approval_request","Operation, risk reason and bounded details are required.",false);return}
+	workerID:=workerIDFromContext(r);assignmentID:=r.PathValue("id")
+	runID,err:=s.validateAssignmentLease(r.Context(),workerID,assignmentID,input.LeaseToken);if err!=nil{writeError(w,409,"lease_invalid","Assignment lease is invalid or expired.",false);return}
+	var agentID string;if err=s.db.DB.QueryRowContext(r.Context(),"SELECT agent_id FROM work_runs WHERE id=? AND worker_id=?",runID,workerID).Scan(&agentID);err!=nil{writeError(w,404,"run_not_found","Active run was not found.",false);return}
+	id,err:=randomID("apr");if err!=nil{writeError(w,500,"internal_error","Could not create approval request.",true);return}
+	now:=time.Now().UTC().Format(time.RFC3339Nano)
+	_,err=s.db.DB.ExecContext(r.Context(),`INSERT INTO approval_requests(id,assignment_id,run_id,requested_by_agent_id,worker_id,operation,details_json,risk_reason,status,requested_at) VALUES(?,?,?,?,?,?,?,?,'pending',?)`,
+		id,assignmentID,runID,agentID,workerID,input.Operation,jsonBytes(input.Details),input.RiskReason,now)
+	if err!=nil{writeError(w,500,"internal_error","Could not persist approval request.",true);return}
+	_,_=s.db.DB.ExecContext(r.Context(),"UPDATE work_assignments SET state='awaiting_approval',updated_at=? WHERE id=?",now,assignmentID)
+	_=insertAssignmentEvent(s.db.DB,r.Context(),assignmentID,runID,"approval:"+id,"approval.requested","worker",workerID,map[string]any{"approval_id":id,"operation":input.Operation,"risk_reason":input.RiskReason})
+	s.recordAudit("worker",workerID,"approval.requested",id,map[string]any{"assignment_id":assignmentID,"operation":input.Operation})
+	writeJSON(w,201,map[string]any{"id":id,"assignment_id":assignmentID,"run_id":runID,"operation":input.Operation,"details":input.Details,"risk_reason":input.RiskReason,"status":"pending","requested_at":now})
+}
+
+func (s *Server) listApprovals(w http.ResponseWriter,r *http.Request) {
+	rows,err:=s.db.DB.QueryContext(r.Context(),`SELECT p.id,p.assignment_id,p.run_id,p.requested_by_agent_id,a.name,p.worker_id,p.operation,p.details_json,p.risk_reason,p.status,p.requested_at,p.decided_by,p.decided_at,p.decision_reason
+		FROM approval_requests p JOIN agents a ON a.id=p.requested_by_agent_id ORDER BY CASE p.status WHEN 'pending' THEN 0 ELSE 1 END,p.requested_at DESC LIMIT 300`)
+	if err!=nil{writeError(w,500,"internal_error","Could not list approvals.",true);return};defer rows.Close()
+	items:=[]map[string]any{}
+	for rows.Next(){var id,assignment,run,agent,name,worker,operation,details,reason,status,requested,decidedBy,decidedAt,decisionReason string
+		if rows.Scan(&id,&assignment,&run,&agent,&name,&worker,&operation,&details,&reason,&status,&requested,&decidedBy,&decidedAt,&decisionReason)==nil{items=append(items,map[string]any{"id":id,"assignment_id":assignment,"run_id":run,"requested_by_agent_id":agent,"agent_name":name,"worker_id":worker,"operation":operation,"details":decodeObject(details),"risk_reason":reason,"status":status,"requested_at":requested,"decided_by":decidedBy,"decided_at":decidedAt,"decision_reason":decisionReason})}}
+	writeJSON(w,200,map[string]any{"approvals":items})
+}
+
+func (s *Server) decideApproval(w http.ResponseWriter,r *http.Request) {
+	if !allowJSON(w,r){return}
+	var input struct{Decision string `json:"decision"`;Reason string `json:"reason"`}
+	if decodeJSON(r,&input,8*1024)!=nil||(input.Decision!="approve"&&input.Decision!="deny")||len(input.Reason)>1000{writeError(w,400,"invalid_approval_decision","Decision must be approve or deny; reason is bounded.",false);return}
+	id:=r.PathValue("id");user:=userFromContext(r);now:=time.Now().UTC().Format(time.RFC3339Nano)
+	tx,err:=s.db.DB.BeginTx(r.Context(),nil);if err!=nil{writeError(w,500,"internal_error","Could not begin approval decision.",true);return};defer tx.Rollback()
+	var assignmentID,runID,status string
+	if err=tx.QueryRowContext(r.Context(),"SELECT assignment_id,run_id,status FROM approval_requests WHERE id=?",id).Scan(&assignmentID,&runID,&status);err!=nil{writeError(w,404,"approval_not_found","Approval request was not found.",false);return}
+	if status!="pending"{writeError(w,409,"approval_already_decided","Approval request is no longer pending.",false);return}
+	nextAssignment:="queued";if input.Decision=="deny"{nextAssignment="cancelled"}
+	if _,err=tx.ExecContext(r.Context(),"UPDATE approval_requests SET status=?,decided_by=?,decided_at=?,decision_reason=? WHERE id=? AND status='pending'",map[bool]string{true:"approved",false:"denied"}[input.Decision=="approve"],user.ID,now,strings.TrimSpace(input.Reason),id);err!=nil{writeError(w,500,"internal_error","Could not persist approval decision.",true);return}
+	if _,err=tx.ExecContext(r.Context(),"UPDATE work_assignments SET state=?,assigned_worker_id='',lease_token_hash='',lease_expires_at='',updated_at=? WHERE id=?",nextAssignment,now,assignmentID);err!=nil{writeError(w,500,"internal_error","Could not resume or cancel Assignment.",true);return}
+	if runID!=""{_,_=tx.ExecContext(r.Context(),"UPDATE work_runs SET state='interrupted',finished_at=?,updated_at=? WHERE id=? AND state IN ('claimed','running')",now,now,runID)}
+	if _,err=tx.ExecContext(r.Context(),"UPDATE resource_reservations SET status='released',released_at=? WHERE assignment_id=? AND status='active'",now,assignmentID);err!=nil{writeError(w,500,"internal_error","Could not release approval reservations.",true);return}
+	if err=insertAssignmentEvent(tx,r.Context(),assignmentID,runID,"approval-decision:"+id,"approval."+input.Decision,"user",user.ID,map[string]any{"approval_id":id,"reason":input.Reason,"next_assignment_state":nextAssignment});err!=nil{writeError(w,500,"internal_error","Could not record approval decision.",true);return}
+	if err=tx.Commit();err!=nil{writeError(w,500,"internal_error","Could not commit approval decision.",true);return}
+	_,_=s.bumpControlVersion();s.recordAudit("user",user.ID,"approval."+input.Decision,id,map[string]any{"assignment_id":assignmentID,"reason":input.Reason})
+	writeJSON(w,200,map[string]any{"id":id,"status":map[bool]string{true:"approved",false:"denied"}[input.Decision=="approve"],"assignment_id":assignmentID,"assignment_state":nextAssignment})
+}
+
+func (s *Server) listAssignmentActivity(w http.ResponseWriter,r *http.Request) {
+	assignmentID:=r.URL.Query().Get("assignment_id")
+	if assignmentID==""{writeError(w,400,"assignment_id_required","assignment_id query parameter is required.",false);return}
+	rows,err:=s.db.DB.QueryContext(r.Context(),"SELECT sequence,run_id,event_key,event_type,actor_type,actor_id,payload_json,created_at FROM assignment_events WHERE assignment_id=? ORDER BY sequence LIMIT 1000",assignmentID)
+	if err!=nil{writeError(w,500,"internal_error","Could not load Assignment activity.",true);return};defer rows.Close()
+	items:=[]map[string]any{}
+	for rows.Next(){var seq int64;var run,key,kind,actorType,actorID,payload,created string;if rows.Scan(&seq,&run,&key,&kind,&actorType,&actorID,&payload,&created)==nil{items=append(items,map[string]any{"sequence":seq,"run_id":run,"event_key":key,"type":kind,"actor_type":actorType,"actor_id":actorID,"payload":decodeObject(payload),"created_at":created})}}
+	writeJSON(w,200,map[string]any{"events":items})
 }
