@@ -449,3 +449,81 @@ func TestSchedulerAccountsForActiveReservationsAndStaleTelemetry(t *testing.T) {
 		t.Fatalf("expected two distinct committed reservations, got %d (err=%v)",activeReservations,err)
 	}
 }
+
+
+func TestTeamCommunicationPolicyAndCoordinatorOversightAreEnforced(t *testing.T) {
+	server,_,admin:=newTestServer(t)
+	client:=server.Client()
+	debnet:=enrollOrchestrationWorker(t,server.URL,client,admin,"Debnet")
+	deb3:=enrollOrchestrationWorker(t,server.URL,client,admin,"Deb3")
+	james:=createOrchestrationAgent(t,server.URL,client,admin,debnet,"James","Security Engineer")
+	specialist:=createOrchestrationAgent(t,server.URL,client,admin,deb3,"Specialist","Application Security Specialist")
+	coordinator:=createOrchestrationAgent(t,server.URL,client,admin,deb3,"Atlas","Fleet Coordinator")
+
+	response,payload:=orchestrationAdminRequest(t,client,server.URL,admin,"/v1/admin/teams",http.MethodPost,map[string]any{
+		"name":"Policy-bound Security Team","purpose":"Test configurable communication permissions.",
+		"coordinator_agent_id":coordinator,"agent_ids":[]string{james,specialist,coordinator},
+		"communication_policy":map[string]any{
+			"allow_agent_to_agent":true,
+			"allow_shared_workspace":true,
+			"allowed_message_types":[]string{"help_request","blocker"},
+			"coordinator_oversight":false,
+			"escalate_kinds":[]string{"help_request"},
+		},
+	})
+	if response.StatusCode!=http.StatusCreated{t.Fatalf("create policy-bound Team: status=%d body=%v",response.StatusCode,payload)}
+	teamID,_:=payload["id"].(string)
+
+	response,payload=requestJSON(t,client,server.URL+"/v1/worker/messages",http.MethodPost,map[string]any{
+		"from_agent_id":james,"to_agent_id":specialist,"kind":"message","body":"This type is not allowed by the Team policy.",
+		"idempotency_key":"policy-denied-message-01",
+	},nil,"",debnet.credential)
+	if response.StatusCode!=http.StatusForbidden{t.Fatalf("disallowed Team message type must be rejected: status=%d body=%v",response.StatusCode,payload)}
+
+	response,payload=requestJSON(t,client,server.URL+"/v1/worker/messages",http.MethodPost,map[string]any{
+		"from_agent_id":james,"to_agent_id":specialist,"kind":"help_request","body":"Please review the authorization boundary.",
+		"idempotency_key":"policy-help-request-01",
+	},nil,"",debnet.credential)
+	if response.StatusCode!=http.StatusCreated||payload["coordinator_oversight_copies"]!=float64(1){
+		t.Fatalf("allowed escalated message should be delivered with coordinator oversight: status=%d body=%v",response.StatusCode,payload)
+	}
+
+	response,payload=requestJSON(t,client,server.URL+"/v1/worker/messages",http.MethodGet,map[string]any{},nil,"",deb3.credential)
+	if response.StatusCode!=http.StatusOK{t.Fatalf("read Deb3 inbox: status=%d body=%v",response.StatusCode,payload)}
+	messages,ok:=payload["messages"].([]any)
+	if !ok||len(messages)!=2{t.Fatalf("specialist and coordinator should each receive one durable message: %v",payload)}
+	seenSpecialist,seenCoordinator:=false,false
+	for _,raw:=range messages{
+		message:=raw.(map[string]any)
+		switch message["to_agent_id"]{
+		case specialist:
+			seenSpecialist=true
+			if message["body"]!="Please review the authorization boundary."{t.Fatalf("recipient message was altered: %v",message)}
+		case coordinator:
+			seenCoordinator=true
+			if !strings.Contains(message["body"].(string),"Coordinator oversight copy for Team "+teamID){
+				t.Fatalf("coordinator did not receive a marked oversight copy: %v",message)
+			}
+		}
+	}
+	if !seenSpecialist||!seenCoordinator{t.Fatalf("message recipients incomplete: %v",messages)}
+
+	response,payload=orchestrationAdminRequest(t,client,server.URL,admin,"/v1/admin/teams/"+teamID+"/communication-policy","PATCH",map[string]any{
+		"communication_policy":map[string]any{
+			"allow_agent_to_agent":false,
+			"allow_shared_workspace":true,
+			"allowed_message_types":[]string{"help_request"},
+		},
+	})
+	if response.StatusCode!=http.StatusOK{t.Fatalf("update Team communication policy: status=%d body=%v",response.StatusCode,payload)}
+	response,payload=requestJSON(t,client,server.URL+"/v1/worker/messages",http.MethodPost,map[string]any{
+		"from_agent_id":james,"to_agent_id":specialist,"kind":"help_request","body":"Direct Agent communication is now disabled.",
+		"idempotency_key":"policy-disabled-direct-02",
+	},nil,"",debnet.credential)
+	if response.StatusCode!=http.StatusForbidden{t.Fatalf("Team policy must block direct messages after update: status=%d body=%v",response.StatusCode,payload)}
+
+	response,payload=orchestrationAdminRequest(t,client,server.URL,admin,"/v1/admin/teams/"+teamID+"/communication-policy","PATCH",map[string]any{
+		"communication_policy":map[string]any{"allowed_message_types":[]string{}},
+	})
+	if response.StatusCode!=http.StatusOK{t.Fatalf("set explicit empty message allowlist: status=%d body=%v",response.StatusCode,payload)}
+}
