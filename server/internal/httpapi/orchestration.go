@@ -140,20 +140,23 @@ func (s *Server) updateAgentState(w http.ResponseWriter,r *http.Request) {
 	writeJSON(w,200,map[string]any{"id":id,"state":input.State})
 }
 
-func (s *Server) listTeams(w http.ResponseWriter,r *http.Request) {
-	rows,err:=s.db.DB.QueryContext(r.Context(),`SELECT id,name,purpose,coordinator_agent_id,created_at,updated_at FROM teams ORDER BY name COLLATE NOCASE`)
-	if err!=nil { writeError(w,500,"internal_error","Could not list Teams.",true); return }
-	defer rows.Close(); items:=[]map[string]any{}
-	for rows.Next() {
-		var id,name,purpose,coordinator,created,updated string
-		if err:=rows.Scan(&id,&name,&purpose,&coordinator,&created,&updated);err!=nil { writeError(w,500,"internal_error","Could not read Teams.",true);return }
+func (s *Server) listTeams(w http.ResponseWriter, r *http.Request) {
+	rows, err := s.db.DB.QueryContext(r.Context(), `SELECT id,name,purpose,coordinator_agent_id,created_at,updated_at FROM teams ORDER BY name COLLATE NOCASE`)
+	if err != nil { writeError(w,500,"internal_error","Could not list Teams.",true); return }
+	type record struct{id,name,purpose,coordinator,created,updated string}
+	records:=[]record{}
+	for rows.Next(){var v record;if err:=rows.Scan(&v.id,&v.name,&v.purpose,&v.coordinator,&v.created,&v.updated);err!=nil{_=rows.Close();writeError(w,500,"internal_error","Could not read Teams.",true);return};records=append(records,v)}
+	if err:=rows.Err();err!=nil{_=rows.Close();writeError(w,500,"internal_error","Could not read Teams.",true);return}
+	_=rows.Close()
+	items:=make([]map[string]any,0,len(records))
+	for _,v:=range records{
 		members:=[]string{}
-		memberRows,e:=s.db.DB.QueryContext(r.Context(),"SELECT agent_id FROM team_members WHERE team_id=? ORDER BY agent_id",id)
-		if e==nil { for memberRows.Next(){ var value string; if memberRows.Scan(&value)==nil { members=append(members,value) } }; _=memberRows.Close() }
+		memberRows,e:=s.db.DB.QueryContext(r.Context(),"SELECT agent_id FROM team_members WHERE team_id=? ORDER BY agent_id",v.id)
+		if e==nil{for memberRows.Next(){var value string;if memberRows.Scan(&value)==nil{members=append(members,value)}};_=memberRows.Close()}
 		workspaces:=[]string{}
-		workspaceRows,e:=s.db.DB.QueryContext(r.Context(),"SELECT workspace_id FROM team_workspaces WHERE team_id=? ORDER BY workspace_id",id)
-		if e==nil { for workspaceRows.Next(){ var value string; if workspaceRows.Scan(&value)==nil { workspaces=append(workspaces,value) } }; _=workspaceRows.Close() }
-		items=append(items,map[string]any{"id":id,"name":name,"purpose":purpose,"coordinator_agent_id":coordinator,"agent_ids":members,"workspace_ids":workspaces,"created_at":created,"updated_at":updated})
+		workspaceRows,e:=s.db.DB.QueryContext(r.Context(),"SELECT workspace_id FROM team_workspaces WHERE team_id=? ORDER BY workspace_id",v.id)
+		if e==nil{for workspaceRows.Next(){var value string;if workspaceRows.Scan(&value)==nil{workspaces=append(workspaces,value)}};_=workspaceRows.Close()}
+		items=append(items,map[string]any{"id":v.id,"name":v.name,"purpose":v.purpose,"coordinator_agent_id":v.coordinator,"agent_ids":members,"workspace_ids":workspaces,"created_at":v.created,"updated_at":v.updated})
 	}
 	writeJSON(w,200,map[string]any{"teams":items})
 }
@@ -210,15 +213,20 @@ func (s *Server) updateTeamMember(w http.ResponseWriter,r *http.Request) {
 	writeJSON(w,200,map[string]any{"team_id":teamID,"agent_id":input.AgentID,"action":input.Action})
 }
 
-func (s *Server) listWorkspaces(w http.ResponseWriter,r *http.Request) {
+func (s *Server) listWorkspaces(w http.ResponseWriter, r *http.Request) {
 	rows,err:=s.db.DB.QueryContext(r.Context(),"SELECT id,name,description,created_at,updated_at FROM workspaces ORDER BY name COLLATE NOCASE")
-	if err!=nil{writeError(w,500,"internal_error","Could not list Workspaces.",true);return};defer rows.Close()
-	items:=[]map[string]any{}
-	for rows.Next(){var id,name,description,created,updated string;if err:=rows.Scan(&id,&name,&description,&created,&updated);err!=nil{writeError(w,500,"internal_error","Could not read Workspaces.",true);return}
+	if err!=nil{writeError(w,500,"internal_error","Could not list Workspaces.",true);return}
+	type record struct{id,name,description,created,updated string}
+	records:=[]record{}
+	for rows.Next(){var v record;if err:=rows.Scan(&v.id,&v.name,&v.description,&v.created,&v.updated);err!=nil{_=rows.Close();writeError(w,500,"internal_error","Could not read Workspaces.",true);return};records=append(records,v)}
+	if err:=rows.Err();err!=nil{_=rows.Close();writeError(w,500,"internal_error","Could not read Workspaces.",true);return}
+	_=rows.Close()
+	items:=make([]map[string]any,0,len(records))
+	for _,v:=range records{
 		resources:=[]map[string]any{}
-		rrows,e:=s.db.DB.QueryContext(r.Context(),"SELECT id,kind,name,source,revision,access_mode,materialization,provenance_json,available_node_ids_json FROM workspace_resources WHERE workspace_id=? ORDER BY name COLLATE NOCASE",id)
+		rrows,e:=s.db.DB.QueryContext(r.Context(),"SELECT id,kind,name,source,revision,access_mode,materialization,provenance_json,available_node_ids_json FROM workspace_resources WHERE workspace_id=? ORDER BY name COLLATE NOCASE",v.id)
 		if e==nil{for rrows.Next(){var rid,kind,rname,source,revision,access,materialization,provenance,nodes string;if rrows.Scan(&rid,&kind,&rname,&source,&revision,&access,&materialization,&provenance,&nodes)==nil{resources=append(resources,map[string]any{"id":rid,"kind":kind,"name":rname,"source":source,"revision":revision,"access_mode":access,"materialization":materialization,"provenance":decodeObject(provenance),"available_node_ids":decodeStringArray(nodes)})}};_=rrows.Close()}
-		items=append(items,map[string]any{"id":id,"name":name,"description":description,"resources":resources,"created_at":created,"updated_at":updated})
+		items=append(items,map[string]any{"id":v.id,"name":v.name,"description":v.description,"resources":resources,"created_at":v.created,"updated_at":v.updated})
 	}
 	writeJSON(w,200,map[string]any{"workspaces":items})
 }
@@ -609,12 +617,14 @@ func (s *Server) listAgentMessages(w http.ResponseWriter,r *http.Request) {
 	rows,err:=s.db.DB.QueryContext(r.Context(),`SELECT m.id,m.from_agent_id,fa.name,fa.role,m.to_agent_id,ta.name,ta.role,m.kind,m.body,m.assignment_id,m.run_id,m.workspace_id,m.artifact_ids_json,m.created_at,m.delivered_at,m.read_at
 		FROM agent_messages m JOIN agents fa ON fa.id=m.from_agent_id JOIN agents ta ON ta.id=m.to_agent_id
 		WHERE ta.home_worker_id=? AND ta.state='active' AND m.read_at='' ORDER BY m.created_at,m.id LIMIT 200`,workerID)
-	if err!=nil{writeError(w,500,"internal_error","Could not list Agent inbox.",true);return};defer rows.Close()
-	items:=[]map[string]any{};now:=time.Now().UTC().Format(time.RFC3339Nano)
-	for rows.Next(){var id,from,fromName,fromRole,to,toName,toRole,kind,body,assignment,run,workspace,artifacts,created,delivered,read string
-		if err:=rows.Scan(&id,&from,&fromName,&fromRole,&to,&toName,&toRole,&kind,&body,&assignment,&run,&workspace,&artifacts,&created,&delivered,&read);err!=nil{writeError(w,500,"internal_error","Could not read Agent inbox.",true);return}
-		if delivered==""{_,_=s.db.DB.ExecContext(r.Context(),"UPDATE agent_messages SET delivered_at=? WHERE id=? AND delivered_at=''",now,id);delivered=now}
-		items=append(items,map[string]any{"id":id,"from_agent_id":from,"from_agent_name":fromName,"from_agent_role":fromRole,"to_agent_id":to,"to_agent_name":toName,"to_agent_role":toRole,"kind":kind,"body":body,"assignment_id":assignment,"run_id":run,"workspace_id":workspace,"artifact_ids":decodeStringArray(artifacts),"created_at":created,"delivered_at":delivered,"read_at":read})
+	if err!=nil{writeError(w,500,"internal_error","Could not list Agent inbox.",true);return}
+	type message struct{id,from,fromName,fromRole,to,toName,toRole,kind,body,assignment,run,workspace,artifacts,created,delivered,read string}
+	messages:=[]message{}
+	for rows.Next(){var v message;if err:=rows.Scan(&v.id,&v.from,&v.fromName,&v.fromRole,&v.to,&v.toName,&v.toRole,&v.kind,&v.body,&v.assignment,&v.run,&v.workspace,&v.artifacts,&v.created,&v.delivered,&v.read);err!=nil{_=rows.Close();writeError(w,500,"internal_error","Could not read Agent inbox.",true);return};messages=append(messages,v)}
+	if err:=rows.Err();err!=nil{_=rows.Close();writeError(w,500,"internal_error","Could not read Agent inbox.",true);return};_=rows.Close()
+	items:=make([]map[string]any,0,len(messages));now:=time.Now().UTC().Format(time.RFC3339Nano)
+	for _,v:=range messages{if v.delivered==""{_,_=s.db.DB.ExecContext(r.Context(),"UPDATE agent_messages SET delivered_at=? WHERE id=? AND delivered_at=''",now,v.id);v.delivered=now}
+		items=append(items,map[string]any{"id":v.id,"from_agent_id":v.from,"from_agent_name":v.fromName,"from_agent_role":v.fromRole,"to_agent_id":v.to,"to_agent_name":v.toName,"to_agent_role":v.toRole,"kind":v.kind,"body":v.body,"assignment_id":v.assignment,"run_id":v.run,"workspace_id":v.workspace,"artifact_ids":decodeStringArray(v.artifacts),"created_at":v.created,"delivered_at":v.delivered,"read_at":v.read})
 	}
 	writeJSON(w,200,map[string]any{"messages":items})
 }
