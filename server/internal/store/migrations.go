@@ -391,6 +391,15 @@ CREATE TABLE work_artifact_blobs (
 );
 `,
 	},
+	{
+		version: 7,
+		name: "assignment_model_constraints_and_soft_preferences",
+		sql: `
+ALTER TABLE work_assignments ADD COLUMN required_model_profile_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE work_assignments ADD COLUMN required_model_profile_revision TEXT NOT NULL DEFAULT '';
+ALTER TABLE work_assignments ADD COLUMN soft_preferences_json TEXT NOT NULL DEFAULT '{}';
+`,
+	},
 }
 
 func applyMigrations(db *sql.DB) error {
