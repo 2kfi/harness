@@ -318,12 +318,13 @@ export function formatNodeDetail(node: NodeDTO): string[] {
     "CPU " + (cpu.model ?? "not reported") + " · " +
       (displayNumber(cpu.logical_cores) ?? "logical cores not reported") + " logical / " +
       (displayNumber(cpu.physical_cores) ?? "physical cores not reported"),
-    "CPU utilization " + freshness + (typeof telemetry.cpu_utilization === "number"
-      ? telemetry.cpu_utilization.toFixed(1) + "%" : "not reported"),
-    "RAM " + formatBytes(memory.total_bytes) + " total · " + freshness +
-      formatBytes(telemetry.memory_available_bytes) + " available",
-    "Swap " + formatBytes(memory.swap_total_bytes) + " total · " + freshness +
-      formatBytes(telemetry.swap_used_bytes) + " used",
+    "CPU utilization " + (typeof telemetry.cpu_utilization === "number"
+      ? telemetry.cpu_utilization.toFixed(1) + "%" : "not reported") +
+      (telemetryStatus === "stale" ? " · STALE" : telemetryStatus === "unavailable" ? " · unavailable" : ""),
+    "RAM " + formatBytes(memory.total_bytes) + " total · " +
+      formatBytes(telemetry.memory_available_bytes) + " available" + freshnessSuffix(telemetryStatus),
+    "Swap " + formatBytes(memory.swap_total_bytes) + " total · " +
+      formatBytes(telemetry.swap_used_bytes) + " used" + freshnessSuffix(telemetryStatus),
     "Container runtime " + (runtime["kind"] ?? "not reported") + " " +
       (runtime["version"] ?? "") + " · rootless " + yesNo(runtime["rootless_enabled"]),
     "Telemetry " + (telemetryStatus === "stale" ? "STALE · " + (node.telemetry_sampled_at ?? "sample time not reported")
@@ -789,6 +790,10 @@ function telemetryMarkFor(status: "current" | "stale" | "unavailable"): string {
 
 function formatGpuUtil(value: unknown): string {
   return typeof value === "number" && Number.isFinite(value) ? value.toFixed(1) + "% utilization" : "utilization not reported";
+}
+
+function freshnessSuffix(status: "current" | "stale" | "unavailable"): string {
+  return status === "stale" ? " · STALE" : status === "unavailable" ? " · unavailable" : "";
 }
 
 function capabilityState(value: JsonObject): string {
