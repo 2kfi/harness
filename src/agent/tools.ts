@@ -66,6 +66,28 @@ export function createBuiltinTools(
     },
   ];
 
+  if(options.computerExecutor?.runWorkloadOperation){
+    tools.push({
+      definition:{type:"function",function:{
+        name:"kaggle_download",
+        description:"Download a Kaggle dataset or competition archive using the Assignment-scoped KAGGLE_TOKEN. Available only when the Worker has authorized the python-kaggle Environment Profile. This fixed operation never exposes the credential and does not execute arbitrary shell commands.",
+        parameters:objectSchema({
+          operation:{type:"string",enum:["kaggle_dataset_download","kaggle_competition_download"]},
+          resource_id:stringField("Kaggle dataset owner/name or competition slug"),
+          destination:stringField("Optional destination directory inside /workspace"),
+        },["operation","resource_id"]),
+      }},
+      execute:async args=>{
+        const result=await options.computerExecutor!.runWorkloadOperation!({
+          operation:String(args["operation"]) as "kaggle_dataset_download"|"kaggle_competition_download",
+          resourceId:String(args["resource_id"]),
+          ...(typeof args["destination"]==="string"?{destination:args["destination"]}:{}),
+        });
+        return JSON.stringify(result);
+      },
+    });
+  }
+
   if (config.agent.allowShell) {
     tools.push({
       definition: { type: "function", function: { name: "run_command", description: "Run a shell command in the active workspace. This capability is explicitly enabled in local config; keep commands focused and report exit status.", parameters: objectSchema({ command: stringField("Command to run"), timeout_ms: { type: "integer", minimum: 1000, maximum: 120000 } }, ["command"]) } },

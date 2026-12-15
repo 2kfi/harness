@@ -71,6 +71,11 @@ function fakeComputerManager(root:string) {
       preparedCommands.push(input.command);
       return {stdout:"",stderr:"",exitCode:0,truncated:false};
     },
+    async runWorkloadOperationIn(_id:string,input:{operation:"kaggle_dataset_download"|"kaggle_competition_download";resourceId:string;destination?:string}){
+      assert.equal(input.operation,"kaggle_dataset_download");
+      assert.equal(input.resourceId,"2kfi/security-fixtures");
+      return {operation:input.operation,destination:input.destination??"/workspace/datasets/security-fixtures",exitCode:0,status:"completed" as const};
+    },
     async stop(_id:string):Promise<ComputerRecord>{assert.ok(record);record={...record,state:"stopped"};return record;},
     async remove(_id:string):Promise<void>{removed=true;},
   };
@@ -123,10 +128,15 @@ test("Worker resolves Assignment-scoped python-kaggle Secret and injects it only
       config:config(root),computerManager:computer.manager,
       identityPath,fetcher,pollIntervalMs:60_000,
       runtimeFactory:(_signal,_executor,workspaceRoot)=>{
-        // The runtime receives only the normal Computer command interface, never secret values.
+        // Runtime receives a constrained non-shell operation, not the credential value.
         assert.ok(!JSON.stringify(_executor).includes(fakeCredential));
         return {run:async(task:string):Promise<AgentRunResult>=>{
           assert.ok(!task.includes(fakeCredential),"credential must not enter Agent context");
+          assert.ok(_executor.runWorkloadOperation,"authorized Kaggle operation must be available to AgentRuntime");
+          const download=await _executor.runWorkloadOperation({
+            operation:"kaggle_dataset_download",resourceId:"2kfi/security-fixtures",
+          });
+          assert.deepEqual(download,{operation:"kaggle_dataset_download",destination:"/workspace/datasets/security-fixtures",exitCode:0,status:"completed"});
           await fs.mkdir(path.join(workspaceRoot,"AI_out"),{recursive:true});
           await fs.writeFile(path.join(workspaceRoot,"AI_out","kaggle-report.md"),"KAGGLE_TOKEN="+fakeCredential+"\nEnvironment prepared.");
           return {sessionId:"run_kaggle_test",text:"Environment prepared.",toolCalls:0};

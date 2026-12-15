@@ -35,6 +35,7 @@ export interface AssignmentComputerManager {
   rebuild(id:string,secrets?:Record<string,string>):Promise<ComputerRecord>;
   inspect(id:string):Promise<ComputerRecord>;
   runCommandIn(id:string,input:{command:string;cwd?:string;timeoutMs?:number;signal?:AbortSignal}):Promise<{stdout:string;stderr:string;exitCode:number;truncated:boolean}>;
+  runWorkloadOperationIn?(id:string,input:{operation:"kaggle_dataset_download"|"kaggle_competition_download";resourceId:string;destination?:string}):Promise<{operation:"kaggle_dataset_download"|"kaggle_competition_download";destination:string;exitCode:number;status:"completed"|"failed"}>;
   stop(id:string):Promise<ComputerRecord>;
   remove(id:string):Promise<void>;
 }
@@ -186,6 +187,9 @@ export async function startWorkerAssignmentAgent(options:WorkerAssignmentAgentOp
       });
       const executor:ComputerCommandExecutor={
         runCommand:input=>options.computerManager.runCommandIn(computer!.id,{...input,signal:input.signal??controller.signal}),
+        ...(options.computerManager.runWorkloadOperationIn?{
+          runWorkloadOperation:input=>options.computerManager.runWorkloadOperationIn!(computer!.id,input),
+        }:{}),
       };
       const requiredSecretNames=new Set<string>();
       for(const resource of materialized.filter(item=>item.kind==="environment_profile")){

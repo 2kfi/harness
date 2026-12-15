@@ -54,6 +54,8 @@ export interface ComputerCommandResult {
 
 export interface ComputerCommandExecutor {
   runCommand(input: ComputerCommand): Promise<ComputerCommandResult>;
+  /** Optional fixed operation support for authorized secret-bearing task Computers. */
+  runWorkloadOperation?(input:ComputerWorkloadOperationInput):Promise<ComputerWorkloadOperationResult>;
 }
 
 export type ComputerWorkloadOperation = "kaggle_dataset_download" | "kaggle_competition_download";
