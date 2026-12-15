@@ -281,6 +281,7 @@ export async function startWorkerAssignmentAgent(options:WorkerAssignmentAgentOp
       }
     }finally{
       if(leaseTimer) clearInterval(leaseTimer);
+      for(let i=0;i<secretValues.length;i++) secretValues[i]="";
       if(computer){
         try{
           await client.registerComputer({
