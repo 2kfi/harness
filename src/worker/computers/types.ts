@@ -91,6 +91,8 @@ export interface ContainerRuntime {
   stop(containerId: string, timeoutSeconds: number): Promise<void>;
   remove(containerId: string, force?: boolean): Promise<void>;
   inspect(containerId: string): Promise<{id:string;running:boolean;image:string}>;
+  /** Lists containers carrying the Harness managed label, including stopped containers. */
+  listManaged?():Promise<string[]>;
   exec(containerId: string,args: string[],options:{cwd:string;timeoutMs:number;signal?:AbortSignal}):Promise<ComputerCommandResult>;
 }
 

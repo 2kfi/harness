@@ -55,6 +55,7 @@ class FakeRuntime implements ContainerRuntime {
     if(!value) throw new Error("not found");
     return {id,running:value.running,image:value.image};
   }
+  async listManaged():Promise<string[]> { return [...this.containers.keys()]; }
   async exec(id:string,args:string[],options:{cwd:string;timeoutMs:number;signal?:AbortSignal}):Promise<ComputerCommandResult> {
     this.calls.push({method:"exec",args:[id,...args,options.cwd,options.timeoutMs]});
     return {stdout:this.execStdout,stderr:"",exitCode:0,truncated:false};
@@ -298,6 +299,54 @@ test("Worker restart removes orphaned secret-bearing task Computers but preserve
     assert.equal(recoveredPersistent!.state,"running");
     assert.equal(await fs.readFile(identityFile,"utf8"),"James durable identity");
     assert.equal(runtime.containers.get("harness-"+persistent.id)?.running,true);
+  }finally{
+    await fs.rm(root,{recursive:true,force:true});
+  }
+});
+
+
+test("persistent Agent Computer metadata is durable before runtime start and recovers after a crash",async()=>{
+  const root=await fs.mkdtemp(path.join(os.tmpdir(),"harness-computer-persistent-crash-"));
+  const runtime=new FakeRuntime();
+  try{
+    const first=new ManagedComputerManager(runtime,{
+      rootDirectory:root,requireRootless:true,allowedImages:["python:3.12-slim"],
+    });
+    await first.initialize();
+    const originalStart=runtime.start.bind(runtime);
+    let failOnce=true;
+    runtime.start=async(id:string)=>{
+      if(failOnce){failOnce=false;throw new Error("simulated Worker crash during initial Computer start");}
+      return originalStart(id);
+    };
+    let failedID="";
+    await assert.rejects(async()=>{
+      try{
+        await first.create({name:"James home",kind:"persistent_agent",image:"python:3.12-slim"});
+      }catch(error){
+        const files=await fs.readdir(path.join(root,"metadata"));
+        failedID=files.find(file=>file.endsWith(".json"))?.slice(0,-5)??"";
+        throw error;
+      }
+    });
+    assert.match(failedID,/^cmp_[a-f0-9-]{16,40}$/);
+    const metadata=JSON.parse(await fs.readFile(path.join(root,"metadata",failedID+".json"),"utf8")) as {kind:string;state:string};
+    assert.equal(metadata.kind,"persistent_agent");
+    assert.equal(metadata.state,"failed");
+
+    const home=path.join(root,"homes",failedID);
+    const identityFile=path.join(home,"identity.json");
+    await fs.writeFile(identityFile,"permanent Agent identity");
+    const restarted=new ManagedComputerManager(runtime,{
+      rootDirectory:root,requireRootless:true,allowedImages:["python:3.12-slim"],
+    });
+    await restarted.initialize();
+    const record=(await restarted.list()).find(item=>item.id===failedID);
+    assert.ok(record,"persistent Computer identity must survive a failed runtime start");
+    assert.equal(record!.state,"stopped");
+    await restarted.start(failedID);
+    assert.equal((await restarted.inspect(failedID)).state,"running");
+    assert.equal(await fs.readFile(identityFile,"utf8"),"permanent Agent identity");
   }finally{
     await fs.rm(root,{recursive:true,force:true});
   }
