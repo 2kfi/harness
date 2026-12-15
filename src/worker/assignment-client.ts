@@ -20,6 +20,7 @@ export interface ServerAssignment {
   workspace_id:string;
   agent_id:string;
   team_id:string;
+  agent_home_computer_id?:string;
   policy_tier:"routine"|"restricted"|"protected";
   workspace_resources:ServerWorkspaceResource[];
   required_capabilities?:string[];
