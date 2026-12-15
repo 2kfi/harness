@@ -183,7 +183,8 @@ func (s *Server) createTeam(w http.ResponseWriter,r *http.Request) {
 	for _,agentID:=range input.AgentIDs {
 		var active int
 		if err=tx.QueryRowContext(r.Context(),"SELECT COUNT(*) FROM agents WHERE id=? AND state='active'",agentID).Scan(&active);err!=nil||active!=1{writeError(w,400,"invalid_team_member","Every Team member must be an active Agent.",false);return}
-		if _,err=tx.ExecContext(r.Context(),"INSERT INTO team_members(team_id,agent_id,created_at) VALUES(?,?,?)",id,agentID,now);err!=nil{writeError(w,409,"team_member_conflict","Could not add Team member.",false);return}
+		memberRole:="member";if agentID==input.CoordinatorAgentID{memberRole="coordinator"}
+		if _,err=tx.ExecContext(r.Context(),"INSERT INTO team_members(team_id,agent_id,member_role,created_at) VALUES(?,?,?,?)",id,agentID,memberRole,now);err!=nil{writeError(w,409,"team_member_conflict","Could not add Team member.",false);return}
 	}
 	for _,workspaceID:=range input.WorkspaceIDs {
 		if _,err=tx.ExecContext(r.Context(),"INSERT INTO team_workspaces(team_id,workspace_id,created_at) VALUES(?,?,?)",id,workspaceID,now);err!=nil{writeError(w,400,"invalid_team_workspace","A referenced Workspace does not exist or is duplicated.",false);return}
@@ -204,10 +205,15 @@ func (s *Server) updateTeamMember(w http.ResponseWriter,r *http.Request) {
 		var active int
 		if err:=s.db.DB.QueryRowContext(r.Context(),"SELECT COUNT(*) FROM agents WHERE id=? AND state='active'",input.AgentID).Scan(&active);err!=nil||active!=1{writeError(w,404,"agent_not_found","Active Agent was not found.",false);return}
 		role:=input.MemberRole;if role==""{role="member"};if role!="member"&&role!="coordinator" {writeError(w,400,"invalid_member_role","Member role must be member or coordinator.",false);return}
-		_,err:=s.db.DB.ExecContext(r.Context(),"INSERT OR IGNORE INTO team_members(team_id,agent_id,member_role,created_at) VALUES(?,?,?,?)",teamID,input.AgentID,role,now)
-		if err!=nil{writeError(w,404,"team_not_found","Team was not found.",false);return}
+		tx,err:=s.db.DB.BeginTx(r.Context(),nil);if err!=nil{writeError(w,500,"internal_error","Could not update Team membership.",true);return};defer tx.Rollback()
+		if _,err=tx.ExecContext(r.Context(),"INSERT INTO team_members(team_id,agent_id,member_role,created_at) VALUES(?,?,?,?) ON CONFLICT(team_id,agent_id) DO UPDATE SET member_role=excluded.member_role",teamID,input.AgentID,role,now);err!=nil{writeError(w,404,"team_not_found","Team was not found.",false);return}
+		if role=="coordinator"{if _,err=tx.ExecContext(r.Context(),"UPDATE teams SET coordinator_agent_id=?,updated_at=? WHERE id=?",input.AgentID,now,teamID);err!=nil{writeError(w,500,"internal_error","Could not update Team coordinator.",true);return}}
+		if err=tx.Commit();err!=nil{writeError(w,500,"internal_error","Could not commit Team membership.",true);return}
 	} else {
-		if _,err:=s.db.DB.ExecContext(r.Context(),"DELETE FROM team_members WHERE team_id=? AND agent_id=?",teamID,input.AgentID);err!=nil{writeError(w,500,"internal_error","Could not remove Team member.",true);return}
+		tx,err:=s.db.DB.BeginTx(r.Context(),nil);if err!=nil{writeError(w,500,"internal_error","Could not remove Team member.",true);return};defer tx.Rollback()
+		if _,err=tx.ExecContext(r.Context(),"DELETE FROM team_members WHERE team_id=? AND agent_id=?",teamID,input.AgentID);err!=nil{writeError(w,500,"internal_error","Could not remove Team member.",true);return}
+		if _,err=tx.ExecContext(r.Context(),"UPDATE teams SET coordinator_agent_id='',updated_at=? WHERE id=? AND coordinator_agent_id=?",now,teamID,input.AgentID);err!=nil{writeError(w,500,"internal_error","Could not clear Team coordinator.",true);return}
+		if err=tx.Commit();err!=nil{writeError(w,500,"internal_error","Could not commit Team membership removal.",true);return}
 	}
 	_,_=s.bumpControlVersion();user:=userFromContext(r);s.recordAudit("user",user.ID,"team.member_"+input.Action,teamID,map[string]any{"agent_id":input.AgentID})
 	writeJSON(w,200,map[string]any{"team_id":teamID,"agent_id":input.AgentID,"action":input.Action})
@@ -318,7 +324,7 @@ func (s *Server) createWorkAssignment(w http.ResponseWriter,r *http.Request) {
 	if err=insertAssignmentEvent(s.db.DB,r.Context(),id,"","created:"+id,"assignment.created","user",user.ID,map[string]any{"policy_tier":input.PolicyTier,"target_agent_id":input.AgentID,"target_team_id":input.TeamID});err!=nil{writeError(w,500,"internal_error","Could not record Assignment creation.",true);return}
 	if state=="awaiting_approval"{
 		agentID:=input.AgentID
-		if agentID==""{_ = s.db.DB.QueryRowContext(r.Context(),"SELECT agent_id FROM team_members WHERE team_id=? ORDER BY agent_id LIMIT 1",input.TeamID).Scan(&agentID)}
+		if agentID==""{_ = s.db.DB.QueryRowContext(r.Context(),`SELECT tm.agent_id FROM team_members tm JOIN teams t ON t.id=tm.team_id WHERE tm.team_id=? ORDER BY (tm.agent_id=t.coordinator_agent_id) DESC,tm.created_at,tm.agent_id LIMIT 1`,input.TeamID).Scan(&agentID)}
 		var workerID string
 		_ = s.db.DB.QueryRowContext(r.Context(),"SELECT home_worker_id FROM agents WHERE id=?",agentID).Scan(&workerID)
 		approvalID,_:=randomID("apr")
