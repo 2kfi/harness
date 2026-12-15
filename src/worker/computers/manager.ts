@@ -6,6 +6,7 @@ import { randomUUID } from "node:crypto";
 import type {
   ComputerCommand,ComputerCommandExecutor,ComputerManager,ComputerManagerOptions,
   ComputerRecord,ContainerRuntime,ContainerRuntimeInfo,CreateComputerInput,ComputerCommandResult,
+  ComputerWorkloadExecutor,ComputerWorkloadOperationInput,ComputerWorkloadOperationResult,
 } from "./types.js";
 import { ComputerRuntimeError } from "./types.js";
 
@@ -156,7 +157,7 @@ function safeName(name:string):string {
   return value || "computer";
 }
 
-export class ManagedComputerManager implements ComputerManager,ComputerCommandExecutor {
+export class ManagedComputerManager implements ComputerManager,ComputerCommandExecutor,ComputerWorkloadExecutor {
   private readonly metadataDirectory:string;
   private readonly homesDirectory:string;
   private readonly cacheDirectory:string;
@@ -397,6 +398,48 @@ export class ManagedComputerManager implements ComputerManager,ComputerCommandEx
     return this.runCommandIn(records[0]!.id,input);
   }
 
+
+  async runWorkloadOperationIn(id:string,input:ComputerWorkloadOperationInput):Promise<ComputerWorkloadOperationResult> {
+    const record=await this.readRecord(id);
+    if(record.state!=="running") throw new ComputerRuntimeError("COMPUTER_NOT_RUNNING","Managed Computer is not running.");
+    const required=record.requiredSecretEnvironmentKeys ?? [];
+    if(!required.includes("KAGGLE_TOKEN") || required.some(key=>key!=="KAGGLE_TOKEN") || !this.activeSecretValues.has(id)) {
+      throw new ComputerRuntimeError("COMPUTER_WORKLOAD_SECRET_UNAVAILABLE","This Computer is not an active Kaggle workload with an authorized token.");
+    }
+    if(input.operation!=="kaggle_dataset_download" && input.operation!=="kaggle_competition_download") {
+      throw new ComputerRuntimeError("COMPUTER_WORKLOAD_OPERATION_DENIED","The requested non-shell workload operation is not supported.");
+    }
+    const validID=input.operation==="kaggle_dataset_download"
+      ? /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\\/[A-Za-z0-9][A-Za-z0-9._-]{0,100}$/.test(input.resourceId)
+      : /^[A-Za-z0-9][A-Za-z0-9._-]{0,120}$/.test(input.resourceId);
+    if(!validID) throw new ComputerRuntimeError("COMPUTER_WORKLOAD_ARGUMENT_INVALID","The Kaggle resource identifier is invalid.");
+    const destination=input.destination ?? "/workspace/datasets/"+input.resourceId.split("/").pop();
+    const normalized=path.posix.normalize(destination);
+    if(!destination.startsWith("/workspace/") || normalized!==destination || destination.includes("\\0") ||
+      destination.split("/").some(part=>part==="." || part==="..")) {
+      throw new ComputerRuntimeError("COMPUTER_PATH_DENIED","Workload destination must remain inside /workspace.");
+    }
+    const relative=path.relative("/workspace",destination);
+    const hostDestination=path.resolve(record.workspacePath,relative);
+    if(hostDestination!==record.workspacePath && !hostDestination.startsWith(record.workspacePath+path.sep)) {
+      throw new ComputerRuntimeError("COMPUTER_PATH_DENIED","Workload destination escaped the assigned workspace.");
+    }
+    const args=input.operation==="kaggle_dataset_download"
+      ? ["/workspace/.venv/bin/kaggle","datasets","download","-d",input.resourceId,"-p",destination,"--force"]
+      : ["/workspace/.venv/bin/kaggle","competitions","download","-c",input.resourceId,"-p",destination,"--force"];
+    const result=await this.runtime.exec("harness-"+record.id,args,{
+      cwd:"/workspace",timeoutMs:Math.min(record.resources.timeoutMs,60*60*1000),
+    });
+    // Never forward workload stdout/stderr: a credential-bearing CLI must not
+    // be able to echo its environment, headers, or request diagnostics to the model.
+    return {
+      operation:input.operation,
+      destination,
+      exitCode:result.exitCode,
+      status:result.exitCode===0?"completed":"failed",
+    };
+  }
+
   async runCommandIn(id:string,input:ComputerCommand):Promise<ComputerCommandResult> {
     const record=await this.readRecord(id);
     if(record.state!=="running") throw new ComputerRuntimeError("COMPUTER_NOT_RUNNING","Managed Computer is not running.");
@@ -406,8 +449,8 @@ export class ManagedComputerManager implements ComputerManager,ComputerCommandEx
       normalized!==cwd || cwd.includes("\0")) {
       throw new ComputerRuntimeError("COMPUTER_PATH_DENIED","Computer command working directory must remain inside /workspace.");
     }
-    if((record.requiredSecretEnvironmentKeys?.length ?? 0)>0 && !this.activeSecretValues.has(id)) {
-      throw new ComputerRuntimeError("COMPUTER_SECRET_REFRESH_REQUIRED","Secret-bearing Computer must be re-authorized after Worker restart before commands can run.");
+    if((record.requiredSecretEnvironmentKeys?.length ?? 0)>0) {
+      throw new ComputerRuntimeError("COMPUTER_SECRET_EXECUTION_DENIED","Secret-bearing workload Computers do not expose an interactive shell. Use an explicitly supported non-shell workload operation.");
     }
     const result=await this.runtime.exec("harness-"+record.id,["sh","-lc",input.command],{
       cwd,timeoutMs:Math.max(1000,Math.min(input.timeoutMs ?? record.resources.timeoutMs,record.resources.timeoutMs)),
