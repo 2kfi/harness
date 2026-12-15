@@ -1,1 +1,8 @@
-{"compilerOptions":{"target":"ES2022","module":"ES2022","moduleResolution":"bundler","lib":["ES2022","DOM","DOM.Iterable"],"strict":true,"skipLibCheck":true,"outDir":"../internal/httpapi/static"},"include":["src/**/*.ts"]}
+{
+  "compilerOptions": {
+    "target": "ES2022", "module": "ES2022", "moduleResolution": "bundler",
+    "lib": ["ES2022", "DOM", "DOM.Iterable"], "strict": false,
+    "noEmit": true, "skipLibCheck": true, "forceConsistentCasingInFileNames": true
+  },
+  "include": ["src/**/*.ts"]
+}

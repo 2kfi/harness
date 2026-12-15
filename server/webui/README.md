@@ -1,21 +1,32 @@
 # Harness Server WebUI
 
-A TypeScript browser client embedded in the existing Go Server at `/ui/`. It is not a second backend or control plane.
+The WebUI is a TypeScript application served by the existing Go Server at `/ui/`.
+It is a browser client, not a second backend or control plane.
 
 ## Build
 
-From `server/`:
+Requirements: Node.js 22.13+ and npm.
 
 ```sh
-cd webui
+cd server/webui
 npm install
 npm run check
 npm run build
-cd ..
-go test ./...
-go vet ./...
 ```
 
-The build emits the compiled browser client and copies the HTML/CSS shell into `internal/httpapi/static/`. Rebuild the Go binary after changing WebUI assets. No Node process is required at runtime.
+`npm run build` compiles the TypeScript entry point into `server/internal/httpapi/static`
+and copies the HTML shell and stylesheet into the Go embed directory. Rebuild the
+Go Server after changing embedded assets. The runtime does not require Node.js.
 
-The client calls the authenticated `/v1` APIs with same-origin cookies and CSRF headers. Server authorization, persistence, scheduling, secret delivery and Worker lifecycle remain authoritative. Operational pages refresh every 30 seconds; there is no SSE API or historical telemetry endpoint in this Server revision, so no synthetic stream or trend data is shown. Missing routes and stale telemetry are explicit.
+## Architecture and boundaries
+
+- The Go Server remains authoritative for authentication, authorization, state,
+  scheduling, secrets, policy and audit history.
+- The browser sends same-origin `/v1` requests using the Server session cookie
+  and `X-CSRF-Token`; UI-side role gating is not the security boundary.
+- Operational views refresh periodically using the APIs currently exposed.
+  The current Server has no event-stream API, so no synthetic live stream or
+  historical resource charts are generated.
+- Missing API routes and telemetry are displayed as unavailable rather than
+  being filled with invented/sample values.
+- The client exposes no host shell, Docker socket or arbitrary Computer command.

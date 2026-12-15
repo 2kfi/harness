@@ -1,20 +1,43 @@
 name: WebUI CI
+
 on:
   push:
-    paths: ["server/webui/**","server/internal/httpapi/static/**","server/internal/httpapi/ui.go",".github/workflows/webui-ci.yml"]
+    paths:
+      - "server/webui/**"
+      - "server/internal/httpapi/static/**"
+      - "server/internal/httpapi/ui.go"
+      - "server/internal/httpapi/ui_test.go"
+      - ".github/workflows/webui-ci.yml"
   pull_request:
-    paths: ["server/webui/**","server/internal/httpapi/static/**","server/internal/httpapi/ui.go",".github/workflows/webui-ci.yml"]
+    paths:
+      - "server/webui/**"
+      - "server/internal/httpapi/static/**"
+      - "server/internal/httpapi/ui.go"
+      - "server/internal/httpapi/ui_test.go"
+      - ".github/workflows/webui-ci.yml"
+
 permissions:
   contents: read
+
 jobs:
   webui:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
-        with: { node-version: "22", cache: npm, cache-dependency-path: server/webui/package-lock.json }
-      - run: npm install --ignore-scripts
+        with:
+          node-version: "22"
+      - name: Install frontend tooling
         working-directory: server/webui
-      - run: npm run check && npm run build
+        run: npm install --ignore-scripts --no-audit --no-fund
+      - name: Type-check
         working-directory: server/webui
-      - run: git diff --exit-code -- server/internal/httpapi/static
+        run: npm run check
+      - name: Build embedded assets
+        working-directory: server/webui
+        run: npm run build
+      - name: Test generated assets
+        working-directory: server/webui
+        run: npm test
+      - name: Verify generated assets are current
+        run: git diff --exit-code -- server/internal/httpapi/static
