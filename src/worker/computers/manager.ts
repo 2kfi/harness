@@ -247,6 +247,7 @@ export class ManagedComputerManager implements ComputerManager,ComputerCommandEx
       "--cpus",String(record.resources.cpuCores),
       "--tmpfs","/tmp:rw,nosuid,nodev,noexec,size=64m,mode=1777",
       "--mount","type=bind,src="+record.workspacePath+",dst=/workspace",
+      ...(record.agentHomeComputerID?[await this.persistentHomeMount(record.agentHomeComputerID)]:[]),
       "--mount","type=bind,src="+this.cachePath("pip")+",dst=/cache/pip",
       "--mount","type=bind,src="+this.cachePath("npm")+",dst=/cache/npm",
       "--mount","type=bind,src="+this.cachePath("go")+",dst=/cache/go",
@@ -262,7 +263,17 @@ export class ManagedComputerManager implements ComputerManager,ComputerCommandEx
     }
   }
 
+  private async persistentHomeMount(id:string):Promise<string> {
+    const home=await this.readRecord(id);
+    if(home.kind!=="persistent_agent"||home.state==="removed"||home.workspacePath!==this.homePath(id)) {
+      throw new ComputerRuntimeError("AGENT_HOME_INVALID","Task Computer persistent home must reference an existing persistent Agent Computer.");
+    }
+    return "type=bind,src="+home.workspacePath+",dst=/agent-home";
+  }
+
   async create(input:CreateComputerInput):Promise<ComputerRecord> {
+    if(input.agentHomeComputerID && input.kind!=="ephemeral_task") throw new ComputerRuntimeError("AGENT_HOME_SCOPE_INVALID","Only disposable task Computers may mount a persistent Agent home.");
+    if(input.agentHomeComputerID) await this.persistentHomeMount(input.agentHomeComputerID);
     if(!this.allowedImages.has(input.image)) throw new ComputerRuntimeError("COMPUTER_IMAGE_DENIED","Computer image is not in the operator-configured allowlist.");
     const info=await this.runtime.info();
     if(!info.available || (this.options.requireRootless ?? true)&&!info.rootless) throw new ComputerRuntimeError("ROOTLESS_RUNTIME_REQUIRED","A rootless Docker runtime is required for managed computers.");
