@@ -720,3 +720,77 @@ func TestTeamCommunicationPolicyAndCoordinatorOversight(t *testing.T) {
 	response,payload=orchestrationAdminRequest(t,client,server.URL,admin,"/v1/admin/teams/"+teamID+"/communication-policy",http.MethodPatch,invalid)
 	if response.StatusCode!=http.StatusBadRequest{t.Fatalf("invalid message policy must be rejected: status=%d body=%v",response.StatusCode,payload)}
 }
+
+
+func TestWorkerApprovalPauseReleasesRunAndReservationsBeforeDecision(t *testing.T) {
+	server,db,admin:=newTestServer(t)
+	client:=server.Client()
+	worker:=enrollOrchestrationWorker(t,server.URL,client,admin,"Approval Node")
+	agentID:=createOrchestrationAgent(t,server.URL,client,admin,worker,"Approval Agent","Security Engineer")
+
+	response,payload:=orchestrationAdminRequest(t,client,server.URL,admin,"/v1/admin/work-assignments",http.MethodPost,map[string]any{
+		"title":"Restricted change","instructions":"Inspect and propose a change; request approval before execution.",
+		"agent_id":agentID,"policy_tier":"routine","max_attempts":2,"idempotency_key":"worker-approval-pause-01",
+		"resource_requirements":map[string]any{"cpu_millicores":1000,"memory_bytes":536870912},
+	})
+	if response.StatusCode!=http.StatusCreated{t.Fatalf("create Approval Assignment: status=%d body=%v",response.StatusCode,payload)}
+	assignmentID,_:=payload["id"].(string)
+	response,payload=requestJSON(t,client,server.URL+"/v1/worker/assignments/next",http.MethodPost,map[string]any{},nil,"",worker.credential)
+	if response.StatusCode!=http.StatusOK{t.Fatalf("claim Approval Assignment: status=%d body=%v",response.StatusCode,payload)}
+	claimed,ok:=payload["assignment"].(map[string]any)
+	if !ok||claimed["id"]!=assignmentID{t.Fatalf("Assignment not claimed: %v",payload)}
+	lease,_:=claimed["lease_token"].(string)
+	run:=claimed["run"].(map[string]any)
+	runID,_:=run["run_id"].(string)
+
+	computerID:="cmp_approval_run_0001"
+	response,payload=requestJSON(t,client,server.URL+"/v1/worker/computers",http.MethodPost,map[string]any{
+		"id":computerID,"name":"approval task","kind":"ephemeral","image":"python:3.12-slim","state":"running",
+		"limits":map[string]any{"cpu_millicores":1000,"memory_bytes":536870912},
+		"network_policy":map[string]any{"mode":"none"},"assignment_id":assignmentID,"agent_id":agentID,
+	},nil,"",worker.credential)
+	if response.StatusCode!=http.StatusOK{t.Fatalf("register ephemeral Computer: status=%d body=%v",response.StatusCode,payload)}
+	response,payload=requestJSON(t,client,server.URL+"/v1/worker/assignments/"+assignmentID+"/start",http.MethodPost,map[string]any{
+		"lease_token":lease,"computer_id":computerID,"local_run_id":"approval-local-run",
+	},nil,"",worker.credential)
+	if response.StatusCode!=http.StatusOK{t.Fatalf("start Assignment Run: status=%d body=%v",response.StatusCode,payload)}
+
+	response,payload=requestJSON(t,client,server.URL+"/v1/worker/approvals",http.MethodPost,map[string]any{
+		"assignment_id":assignmentID,"lease_token":lease,"operation":"run_command",
+		"details":map[string]any{"tool_name":"run_command","argument_names":[]string{"command"},"policy_tier":"restricted"},
+		"risk_reason":"Worker restricted-tier policy requires an operator decision.",
+	},nil,"",worker.credential)
+	if response.StatusCode!=http.StatusCreated||payload["status"]!="pending"{
+		t.Fatalf("request operation approval: status=%d body=%v",response.StatusCode,payload)
+	}
+	approvalID,_:=payload["id"].(string)
+
+	var assignmentState,runState string
+	if err:=db.DB.QueryRow("SELECT state FROM work_assignments WHERE id=?",assignmentID).Scan(&assignmentState);err!=nil{t.Fatal(err)}
+	if err:=db.DB.QueryRow("SELECT state FROM work_runs WHERE id=?",runID).Scan(&runState);err!=nil{t.Fatal(err)}
+	if assignmentState!="awaiting_approval"||runState!="interrupted"{
+		t.Fatalf("approval pause must close the active Run: Assignment=%q Run=%q",assignmentState,runState)
+	}
+	var activeReservations int
+	if err:=db.DB.QueryRow("SELECT COUNT(*) FROM resource_reservations WHERE assignment_id=? AND status='active'",assignmentID).Scan(&activeReservations);err!=nil||activeReservations!=0{
+		t.Fatalf("approval pause leaked resource reservations: active=%d err=%v",activeReservations,err)
+	}
+	response,payload=requestJSON(t,client,server.URL+"/v1/worker/assignments/"+assignmentID+"/lease",http.MethodPost,map[string]any{
+		"lease_token":lease,"extend_seconds":60,
+	},nil,"",worker.credential)
+	if response.StatusCode!=http.StatusConflict{t.Fatalf("old Worker lease must not renew while awaiting approval: status=%d body=%v",response.StatusCode,payload)}
+
+	response,payload=orchestrationAdminRequest(t,client,server.URL,admin,"/v1/admin/approvals/"+approvalID+"/decision",http.MethodPost,map[string]any{
+		"decision":"approve","reason":"Reviewed by the operator.",
+	})
+	if response.StatusCode!=http.StatusOK||payload["assignment_state"]!="queued"{
+		t.Fatalf("approve operation and requeue Assignment: status=%d body=%v",response.StatusCode,payload)
+	}
+	response,payload=requestJSON(t,client,server.URL+"/v1/worker/assignments/next",http.MethodPost,map[string]any{},nil,"",worker.credential)
+	if response.StatusCode!=http.StatusOK{t.Fatalf("claim approved retry: status=%d body=%v",response.StatusCode,payload)}
+	reclaimed,ok:=payload["assignment"].(map[string]any)
+	if !ok||reclaimed["id"]!=assignmentID{t.Fatalf("approved Assignment was not requeued: %v",payload)}
+	nextRun:=reclaimed["run"].(map[string]any)
+	if nextRun["attempt"]!=float64(2){t.Fatalf("approval resume should create the next bounded Run attempt: %v",nextRun)}
+	if reclaimed["lease_token"]==lease{t.Fatal("approval retry reused the previous lease token")}
+}

@@ -1222,6 +1222,17 @@ func (s *Server) requestApproval(w http.ResponseWriter,r *http.Request) {
 	if err!=nil{writeError(w,500,"internal_error","Could not pause Assignment for approval.",true);return}
 	changed,_:=updated.RowsAffected()
 	if changed!=1{writeError(w,409,"lease_invalid","Assignment was transitioned before the approval could be recorded.",false);return}
+	// The Worker has stopped the in-flight operation and will tear down its
+	// disposable Computer. Close the Run and release capacity in the same
+	// transaction that moves the Assignment to awaiting_approval.
+	if _,err=tx.ExecContext(r.Context(),`UPDATE work_runs SET state='interrupted',error_json=?,finished_at=?,updated_at=?
+		WHERE id=? AND worker_id=? AND state IN ('claimed','running')`,
+		jsonBytes(map[string]any{"code":"APPROVAL_REQUIRED","operation":input.Operation}),now,now,runID,workerID);err!=nil{
+		writeError(w,500,"internal_error","Could not pause the active Run for approval.",true);return
+	}
+	if _,err=tx.ExecContext(r.Context(),"UPDATE resource_reservations SET status='released',released_at=? WHERE assignment_id=? AND status='active'",now,assignmentID);err!=nil{
+		writeError(w,500,"internal_error","Could not release resources while awaiting approval.",true);return
+	}
 	if err=insertAssignmentEvent(tx,r.Context(),assignmentID,runID,"approval:"+id,"approval.requested","worker",workerID,map[string]any{
 		"approval_id":id,"operation":input.Operation,"risk_reason":input.RiskReason,
 	});err!=nil{writeError(w,500,"internal_error","Could not record approval event.",true);return}
