@@ -185,6 +185,42 @@ export class ManagedComputerManager implements ComputerManager,ComputerCommandEx
     if((this.options.requireRootless ?? true) && !info.rootless) {
       throw new ComputerRuntimeError("ROOTLESS_RUNTIME_REQUIRED","Managed computers require a rootless Docker daemon; no workload container will be started on a rootful daemon.");
     }
+
+    // A Worker process may have died while a task Computer still held workload
+    // credentials. Never resume an old task container after a process restart:
+    // tear it down and delete its task workspace before accepting new work.
+    // Persistent Agent Computers are identity storage and are reconciled, not purged.
+    const files=await fs.readdir(this.metadataDirectory);
+    for(const file of files){
+      if(!file.endsWith(".json"))continue;
+      const id=file.slice(0,-5);
+      const record=await this.readRecord(id);
+      const containerName="harness-"+record.id;
+      if(record.kind==="ephemeral_task"){
+        try{await this.runtime.stop(containerName,5);}
+        catch(error){if(!isMissingContainer(error))throw new ComputerRuntimeError("COMPUTER_ORPHAN_CLEANUP_FAILED","Could not stop an orphaned disposable Computer; Worker startup is blocked.");}
+        try{await this.runtime.remove(containerName,true);}
+        catch(error){if(!isMissingContainer(error))throw new ComputerRuntimeError("COMPUTER_ORPHAN_CLEANUP_FAILED","Could not remove an orphaned disposable Computer; Worker startup is blocked.");}
+        this.activeSecretValues.delete(record.id);
+        try{
+          await fs.rm(this.metadataPath(record.id),{force:true});
+          await fs.rm(record.workspacePath,{recursive:true,force:true});
+        }catch{
+          throw new ComputerRuntimeError("COMPUTER_ORPHAN_CLEANUP_FAILED","Could not remove orphaned task metadata or workspace; Worker startup is blocked.");
+        }
+        continue;
+      }
+
+      try{
+        const runtimeState=await this.runtime.inspect(containerName);
+        record.state=runtimeState.running?"running":"stopped";
+      }catch(error){
+        if(!isMissingContainer(error))throw new ComputerRuntimeError("COMPUTER_RECONCILIATION_FAILED","Could not reconcile a persistent Agent Computer; Worker startup is blocked.");
+        record.state="stopped";
+      }
+      record.updatedAt=new Date().toISOString();
+      await this.writeRecord(record);
+    }
   }
 
   private metadataPath(id:string):string {

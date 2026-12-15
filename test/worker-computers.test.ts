@@ -257,3 +257,48 @@ test("disposable task Computer mounts only the selected persistent Agent home",a
     );
   }finally{await fs.rm(root,{recursive:true,force:true});}
 });
+
+
+test("Worker restart removes orphaned secret-bearing task Computers but preserves persistent Agent identity and data",async()=>{
+  const root=await fs.mkdtemp(path.join(os.tmpdir(),"harness-computer-restart-reconcile-"));
+  const runtime=new FakeRuntime();
+  try{
+    const first=new ManagedComputerManager(runtime,{
+      rootDirectory:root,requireRootless:true,allowedImages:["python:3.12-slim"],
+    });
+    await first.initialize();
+    const persistent=await first.create({
+      name:"James persistent home",kind:"persistent_agent",image:"python:3.12-slim",
+    });
+    const identityFile=path.join(persistent.workspacePath,"identity.json");
+    await fs.writeFile(identityFile,"James durable identity");
+    const task=await first.create({
+      name:"crashed Kaggle task",kind:"ephemeral_task",image:"python:3.12-slim",
+      secrets:{KAGGLE_TOKEN:"fake-restart-kaggle-token"},
+    });
+    const taskWorkspace=task.workspacePath;
+    await fs.writeFile(path.join(taskWorkspace,"partial-output.txt"),"untrusted partial task output");
+    assert.equal(runtime.containers.get("harness-"+task.id)?.running,true);
+
+    // Constructing a new manager models a Worker process restart: its in-memory
+    // activeSecretValues map is empty, but Docker and on-disk Computer records remain.
+    const restarted=new ManagedComputerManager(runtime,{
+      rootDirectory:root,requireRootless:true,allowedImages:["python:3.12-slim"],
+    });
+    await restarted.initialize();
+
+    assert.equal(runtime.containers.has("harness-"+task.id),false,
+      "orphaned secret-bearing container must be removed before the Worker accepts new Assignments");
+    await assert.rejects(()=>fs.stat(taskWorkspace),{code:"ENOENT"});
+    await assert.rejects(()=>fs.stat(path.join(root,"metadata",task.id+".json")),{code:"ENOENT"});
+    const recovered=await restarted.list();
+    const recoveredPersistent=recovered.find(record=>record.id===persistent.id);
+    assert.ok(recoveredPersistent,"permanent Agent Computer record must survive task cleanup");
+    assert.equal(recoveredPersistent!.kind,"persistent_agent");
+    assert.equal(recoveredPersistent!.state,"running");
+    assert.equal(await fs.readFile(identityFile,"utf8"),"James durable identity");
+    assert.equal(runtime.containers.get("harness-"+persistent.id)?.running,true);
+  }finally{
+    await fs.rm(root,{recursive:true,force:true});
+  }
+});
