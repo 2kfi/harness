@@ -31,7 +31,11 @@ test("Workspace materializer copies Worker-local folders without following symli
     assert.equal(await fs.readFile(path.join(result[0]!.path,"docs","overview.md"),"utf8"),"Local-only documentation");
     const mode=(await fs.stat(path.join(result[0]!.path,"README.md"))).mode&0o777;
     assert.equal(mode&0o222,0,"read-only resources must not be writable inside the task Computer");
-  }finally{await fs.rm(root,{recursive:true,force:true});}
+  }finally{
+    await fs.chmod(path.join(root,"computer","workspace","project-files"),0o755).catch(()=>undefined);
+    await fs.chmod(path.join(root,"computer","workspace"),0o755).catch(()=>undefined);
+    await fs.rm(root,{recursive:true,force:true});
+  }
 });
 
 test("Workspace materializer rejects traversal, cross-Worker and symlink paths",async()=>{
