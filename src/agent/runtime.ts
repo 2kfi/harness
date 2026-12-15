@@ -31,6 +31,8 @@ export interface AgentRunOptions {
   onEvent?: (event: AgentRuntimeEvent) => void;
   /** Worker-owned operation authorization; runs immediately before every tool invocation. */
   authorizeOperation?:(operation:string,args:Record<string,unknown>)=>Promise<void>|void;
+  additionalTools?:RuntimeTool[];
+  sanitizeToolArguments?:(operation:string,args:Record<string,unknown>)=>Record<string,unknown>;
 }
 
 export class AgentRuntime {
@@ -72,6 +74,7 @@ export class AgentRuntime {
         ...(options.signal ? { signal: options.signal } : {}),
         ...(this.computerExecutor ? { computerExecutor: this.computerExecutor } : {}),
       }),
+      ...(options.additionalTools??[]),
       ...this.mcp.listTools(),
     ];
     if (this.config.agent.toolMode !== "native" && messages[0]?.role === "system") {
@@ -158,7 +161,8 @@ export class AgentRuntime {
           const args = parseArguments(call.function.arguments);
           await options.authorizeOperation?.(call.function.name,args);
           output = await tool.execute(args);
-          output = recordToolOutput(this.db, sessionId, call.function.name, args, output, this.config.agent.maxToolOutputChars);
+          const recordedArgs=options.sanitizeToolArguments?.(call.function.name,args)??args;
+          output = recordToolOutput(this.db, sessionId, call.function.name, recordedArgs, output, this.config.agent.maxToolOutputChars);
           options.onEvent?.({ type: "tool.completed", data: { call_id: call.id, name: call.function.name, success: true, duration_ms: Date.now() - startedAt } });
         } catch (error) {
           if (options.signal?.aborted) throw error;
