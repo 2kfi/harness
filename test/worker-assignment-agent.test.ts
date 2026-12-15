@@ -45,6 +45,7 @@ function fakeComputerManager(root:string) {
   let record:ComputerRecord|undefined;
   let injected:Record<string,string>|undefined;
   const preparedCommands:string[]=[];
+  let workloadCalls=0;
   let removed=false;
   const manager={
     async create(input:{name:string;kind:"ephemeral_task";image:string;resources?:Partial<ComputerRecord["resources"]>;agentHomeComputerID?:string}):Promise<ComputerRecord>{
@@ -72,6 +73,7 @@ function fakeComputerManager(root:string) {
       return {stdout:"",stderr:"",exitCode:0,truncated:false};
     },
     async runWorkloadOperationIn(_id:string,input:{operation:"kaggle_dataset_download"|"kaggle_competition_download";resourceId:string;destination?:string}){
+      workloadCalls++;
       assert.equal(input.operation,"kaggle_dataset_download");
       assert.equal(input.resourceId,"2kfi/security-fixtures");
       return {operation:input.operation,destination:input.destination??"/workspace/datasets/security-fixtures",exitCode:0,status:"completed" as const};
@@ -79,7 +81,7 @@ function fakeComputerManager(root:string) {
     async stop(_id:string):Promise<ComputerRecord>{assert.ok(record);record={...record,state:"stopped"};return record;},
     async remove(_id:string):Promise<void>{removed=true;},
   };
-  return {manager,injected:()=>injected,preparedCommands,wasRemoved:()=>removed};
+  return {manager,injected:()=>injected,preparedCommands,workloadCalls:()=>workloadCalls,wasRemoved:()=>removed};
 }
 
 test("Worker resolves Assignment-scoped python-kaggle Secret and injects it only into the disposable Computer",async()=>{
@@ -372,6 +374,76 @@ test("routine Worker policy recognizes the actual built-in knowledge and memory 
     assert.ok(requests.some(route=>route.endsWith("/complete")),"routine policy should permit the built-in knowledge and memory operations");
     assert.ok(!requests.some(route=>route.endsWith("/approvals")),"correctly recognized routine built-ins must not trigger approval");
     assert.ok(!requests.some(route=>route.endsWith("/fail")),"routine built-in operations must not fail due to policy-name mismatch");
+  }finally{
+    await fs.rm(root,{recursive:true,force:true});
+  }
+});
+
+
+test("Worker fails closed when a Kaggle grant is revoked after injection but before workload use",async()=>{
+  const root=await fs.mkdtemp(path.join(os.tmpdir(),"harness-assignment-secret-revoked-midrun-"));
+  const identityPath=path.join(root,"worker-identity.json");
+  await fs.writeFile(identityPath,JSON.stringify({
+    worker_id:"worker_debnet",node_id:"node_debnet",credential:"fake-worker-credential",
+  }),{mode:0o600});
+  const target=assignment();
+  const computer=fakeComputerManager(root);
+  let claimed=false;
+  let validations=0;
+  let failureBody:Record<string,unknown>|undefined;
+  let completed=false;
+  const requests:Array<{path:string;body?:Record<string,unknown>}>=[];
+  const fetcher:typeof fetch=async(input,init)=>{
+    const url=new URL(String(input));
+    const body=typeof init?.body==="string"?JSON.parse(init.body) as Record<string,unknown>:undefined;
+    requests.push({path:url.pathname,body});
+    if(url.pathname.endsWith("/assignments/next")){
+      if(claimed)return new Response(JSON.stringify({assignment:null}),{status:200});
+      claimed=true;return new Response(JSON.stringify({assignment:target}),{status:200});
+    }
+    if(url.pathname==="/v1/worker/secrets/resolve"){
+      assert.equal(((init?.headers??{}) as Record<string,string>).authorization,"Bearer fake-worker-credential");
+      assert.equal(body?.["secret_ref_id"],"sec_fake_kaggle");
+      assert.equal(body?.["assignment_id"],target.id);
+      assert.equal(body?.["lease_token"],target.lease_token);
+      assert.equal(body?.["purpose"],"workload_env:KAGGLE_TOKEN");
+      if(body?.["validate_only"]===true){
+        validations++;
+        if(validations===1)return new Response(JSON.stringify({authorized:true,version:"1"}),{status:200});
+        return new Response(JSON.stringify({error:{code:"secret_grant_revoked",message:"grant revoked"}}),{
+          status:403,headers:{"content-type":"application/json"},
+        });
+      }
+      return new Response(JSON.stringify({value:fakeCredential,version:"1"}),{status:200,headers:{"content-type":"application/json"}});
+    }
+    if(url.pathname.endsWith("/fail"))failureBody=body;
+    if(url.pathname.endsWith("/complete"))completed=true;
+    return new Response(JSON.stringify({id:"ok"}),{status:200,headers:{"content-type":"application/json"}});
+  };
+  try{
+    const agent=await startWorkerAssignmentAgent({
+      config:config(root),computerManager:computer.manager,identityPath,fetcher,pollIntervalMs:60_000,
+      runtimeFactory:(_signal,executor)=>({
+        run:async():Promise<AgentRunResult>=>{
+          assert.ok(executor.runWorkloadOperation,"the fixed Kaggle operation should be available after Secret injection");
+          await executor.runWorkloadOperation({
+            operation:"kaggle_dataset_download",resourceId:"2kfi/security-fixtures",
+          });
+          throw new Error("revoked grant must block the workload before it executes");
+        },
+      }),
+    });
+    const deadline=Date.now()+5000;
+    while(!failureBody&&!completed&&Date.now()<deadline)await new Promise(resolve=>setTimeout(resolve,10));
+    await agent.close();
+    assert.equal(validations,2,"Worker validates before resolution and again immediately before using the injected credential");
+    assert.deepEqual(computer.injected(),{KAGGLE_TOKEN:fakeCredential},"fake credential is injected only after the initial authorized grant");
+    assert.equal(computer.workloadCalls(),0,"revocation prevents the non-shell Kaggle operation from running");
+    assert.ok(failureBody,"the revoked lease/grant must be reported as a failed execution");
+    assert.equal(failureBody["code"],"secret_grant_revoked");
+    assert.ok(!JSON.stringify(failureBody).includes(fakeCredential),"failure reports must not contain the resolved credential");
+    assert.equal(completed,false,"the Assignment cannot complete after the grant is revoked");
+    assert.ok(computer.wasRemoved(),"the secret-bearing disposable Computer is removed after authorization failure");
   }finally{
     await fs.rm(root,{recursive:true,force:true});
   }
