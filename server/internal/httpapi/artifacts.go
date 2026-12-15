@@ -142,7 +142,12 @@ func (s *Server) workerDownloadArtifact(w http.ResponseWriter,r *http.Request) {
 			writeError(w,410,"artifact_expired","Artifact retention period has expired.",false);return
 		}
 	}
-	authorized:=ownerWorker==workerID&&workspaceID==""
+	authorized:=false
+	if workspaceID==""&&ownerWorker==workerID{
+		var ownerActive int
+		_=s.db.DB.QueryRowContext(r.Context(),"SELECT COUNT(*) FROM agents WHERE id=? AND home_worker_id=? AND state='active'",ownerAgent,workerID).Scan(&ownerActive)
+		authorized=ownerActive==1
+	}
 	if workspaceID!=""{
 		rows,e:=s.db.DB.QueryContext(r.Context(),"SELECT id FROM agents WHERE home_worker_id=? AND state='active' ORDER BY id",workerID)
 		if e!=nil{writeError(w,500,"internal_error","Could not inspect Worker artifact access.",true);return}
