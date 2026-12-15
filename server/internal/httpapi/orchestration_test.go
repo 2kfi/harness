@@ -141,6 +141,7 @@ func TestTeamMessagingProtectedApprovalAndLeaseRecovery(t *testing.T) {
 	})
 	if response.StatusCode!=http.StatusCreated { t.Fatalf("create cross-node Team: status=%d body=%v",response.StatusCode,payload) }
 	teamID,_:=payload["id"].(string)
+	if teamID==""{t.Fatalf("Team ID missing: %v",payload)}
 
 	response,payload=requestJSON(t,client,server.URL+"/v1/worker/messages",http.MethodPost,map[string]any{
 		"from_agent_id":james,"to_agent_id":specialist,"kind":"help_request","body":"Please review the authentication boundary.",
