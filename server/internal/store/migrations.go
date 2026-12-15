@@ -253,6 +253,7 @@ CREATE TABLE work_assignments (
   created_by TEXT NOT NULL,
   required_capabilities_json TEXT NOT NULL DEFAULT '[]',
   resource_requirements_json TEXT NOT NULL DEFAULT '{}',
+  secret_refs_json TEXT NOT NULL DEFAULT '[]',
   placement_reason TEXT NOT NULL DEFAULT '',
   lease_token_hash TEXT NOT NULL DEFAULT '',
   lease_expires_at TEXT NOT NULL DEFAULT '',
