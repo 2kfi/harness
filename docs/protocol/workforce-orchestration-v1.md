@@ -32,6 +32,7 @@ All routes use the existing authenticated admin middleware and existing JSON err
 | Method | Route | Purpose |
 |---|---|---|
 | GET, POST | `/v1/admin/agents` | List/create Agent identities |
+| PATCH | `/v1/admin/agents/{id}` | Edit friendly name, role, and description |
 | PATCH | `/v1/admin/agents/{id}/state` | Activate, pause, or archive an Agent |
 | GET, POST | `/v1/admin/teams` | List/create Teams |
 | POST | `/v1/admin/teams/{id}/members` | Add/remove a Team member |
@@ -39,6 +40,8 @@ All routes use the existing authenticated admin middleware and existing JSON err
 | POST | `/v1/admin/workspaces/{id}/resources` | Add a typed Workspace resource |
 | POST | `/v1/admin/workspaces/{id}/access` | Grant explicit Agent/Team Workspace access |
 | GET, POST | `/v1/admin/work-assignments` | List/create durable Assignments |
+| POST | `/v1/admin/work-assignments/{id}/cancel` | Cancel a non-terminal Assignment and release its reservation |
+| POST | `/v1/admin/work-assignments/{id}/resume` | Requeue a blocked Assignment |
 | GET | `/v1/admin/messages` | Inspect durable Agent messages |
 | GET | `/v1/admin/activity?assignment_id=...` | Read ordered Assignment event history |
 | GET | `/v1/admin/approvals` | List approval requests |
@@ -59,6 +62,7 @@ All routes require the enrolled Worker's bearer credential.
 | POST | `/v1/worker/assignments/{id}/events` | Append idempotent Run events |
 | POST | `/v1/worker/assignments/{id}/complete` | Complete the Run and record artifact metadata |
 | POST | `/v1/worker/assignments/{id}/fail` | Fail or request a bounded retry |
+| POST | `/v1/worker/assignments/{id}/block` | Block a leased Assignment with a reason |
 | GET, POST | `/v1/worker/messages` | Read inbox / send Server-mediated message |
 | POST | `/v1/worker/messages/{id}/ack` | Mark a message read |
 | POST | `/v1/worker/approvals` | Request approval for an operation |
@@ -69,7 +73,7 @@ A successful claim returns the Assignment, lease token and expiry, Run ID/attemp
 
 The schema supports these states: `created`, `queued`, `offered`, `claimed`, `running`, `awaiting_approval`, `blocked`, `succeeded`, `failed`, `cancelled`, and `expired`.
 
-The implemented first slice creates queued or approval-waiting Assignments, claims eligible queued work, renews bounded leases, records Runs/events, completes or fails work, retries retryable failures up to `max_attempts`, and expires overdue queued/leased work during claim recovery. The schema reserves additional states for subsequent lifecycle operations; not every state currently has a public transition endpoint.
+The implemented first slice creates queued or approval-waiting Assignments, supports Agent profile edits and lifecycle state, claims eligible queued work, renews bounded leases, records Runs/events, completes or fails work, retries retryable failures up to `max_attempts`, blocks and resumes work, cancels non-terminal Assignments, and expires overdue queued/leased work during claim recovery. The schema reserves additional states for subsequent lifecycle operations; not every state currently has a public transition endpoint.
 
 A Run is one execution attempt under an Assignment. The Server pins the Worker's applied model profile ID/revision and provider model metadata at claim time. The Worker executes inside a PR4-managed disposable Computer and sends progress/completion back to the Server. Expired leases are recovered server-side; duplicate claims are guarded by transactional state updates.
 
@@ -106,4 +110,4 @@ The Server persists approval requests and decisions and returns the decision to 
 
 ## Current limitations
 
-This version does not yet expose Agent metadata editing, Assignment cancel/block/unblock endpoints, Team communication-policy editing, a complete cross-node local-folder sync/object-store/artifact transfer service, or a TUI. Temporary-Agent archival/cleanup and full protected-operation enforcement require integration work. The final Debnet/Deb3 acceptance scenario is not certified by CI.
+This version does not yet expose Team communication-policy editing, a complete cross-node local-folder sync/object-store/artifact transfer service, or a TUI. Temporary-Agent archival/cleanup and full protected-operation enforcement require integration work. The final Debnet/Deb3 acceptance scenario is not certified by CI.
