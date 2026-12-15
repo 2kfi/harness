@@ -287,7 +287,8 @@ export class ManagedComputerManager implements ComputerManager,ComputerCommandEx
     const record:ComputerRecord={
       id,name:safeName(input.name),kind:input.kind,state:"created",image:input.image,
       createdAt:now,updatedAt:now,workspacePath,resources,networkPolicy:"none",rootless:true,
-      ...(Object.keys(secrets).length?{requiredSecretEnvironmentKeys:Object.keys(secrets).sort()}:{})
+      ...(Object.keys(secrets).length?{requiredSecretEnvironmentKeys:Object.keys(secrets).sort()}:{}),
+      ...(input.agentHomeComputerID?{agentHomeComputerID:input.agentHomeComputerID}:{})
     };
     try {
       const containerId=await this.createContainer(record,secrets);
