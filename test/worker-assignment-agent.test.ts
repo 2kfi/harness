@@ -94,6 +94,7 @@ test("Worker resolves Assignment-scoped python-kaggle Secret and injects it only
   const requests:Array<{path:string;body?:Record<string,unknown>;authorization?:string;headers:Record<string,string>}>=[];
   const artifactBodies:Buffer[]=[];
   let claimCount=0;
+  let inboxFetchCount=0;
   let completed!:()=>void;
   const completion=new Promise<void>(resolve=>{completed=resolve;});
   const fetcher:typeof fetch=async(input,init)=>{
@@ -110,13 +111,15 @@ test("Worker resolves Assignment-scoped python-kaggle Secret and injects it only
       return new Response(JSON.stringify({id:"art_fake_report"}),{status:201,headers:{"content-type":"application/json"}});
     }
     if(url.pathname==="/v1/worker/messages"&&init?.method==="GET"){
-      return new Response(JSON.stringify({messages:[{
+      inboxFetchCount++;
+      const messages=inboxFetchCount===1?[]:[{
         id:"msg_from_specialist",from_agent_id:"agt_specialist",from_agent_name:"Specialist",
         from_agent_role:"Application Security Specialist",to_agent_id:target.agent_id,
         to_agent_name:"James",to_agent_role:"Security Engineer",kind:"help_request",
         body:"Please check whether the auth middleware validates Worker ownership.",
         assignment_id:target.id,run_id:"",workspace_id:"ws_test",artifact_ids:[],created_at:"2026-12-15T15:00:00Z",
-      }]}),{status:200,headers:{"content-type":"application/json"}});
+      }];
+      return new Response(JSON.stringify({messages}),{status:200,headers:{"content-type":"application/json"}});
     }
     if(url.pathname==="/v1/worker/messages"&&init?.method==="POST"){
       return new Response(JSON.stringify({id:"msg_reply_01"}),{status:201,headers:{"content-type":"application/json"}});

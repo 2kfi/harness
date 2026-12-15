@@ -25,6 +25,29 @@ export interface AgentRuntimeEvent {
   data: Record<string, unknown>;
 }
 
+
+/**
+ * Redacts tool arguments before they enter durable conversation history.
+ * Execution still receives the original call so tools can apply scoped redaction
+ * at their own trust boundary.
+ */
+export function sanitizeToolCallsForHistory<T extends {function:{name:string;arguments:string}}>(
+  calls:T[],
+  sanitizer?: (operation:string,args:Record<string,unknown>)=>Record<string,unknown>,
+):T[] {
+  if(!sanitizer)return calls;
+  return calls.map(call=>{
+    try{
+      const parsed=parseArguments(call.function.arguments);
+      const safe=sanitizer(call.function.name,parsed);
+      return {...call,function:{...call.function,arguments:JSON.stringify(safe)}} as T;
+    }catch{
+      // Malformed arguments are not needed for replay; do not persist raw text.
+      return {...call,function:{...call.function,arguments:"{}"}} as T;
+    }
+  });
+}
+
 export interface AgentRunOptions {
   signal?: AbortSignal;
   clientInstructions?: string;
@@ -134,8 +157,9 @@ export class AgentRuntime {
       const calls = response.toolCalls.length ? response.toolCalls : textAction?.action === "tool"
         ? [{ id: `text_${randomUUID()}`, type: "function" as const, function: { name: textAction.name, arguments: JSON.stringify(textAction.arguments) } }]
         : [];
+      const historyCalls=sanitizeToolCallsForHistory(calls,options.sanitizeToolArguments);
       const assistantMessage: ChatMessage = calls.length
-        ? { role: "assistant", content: response.toolCalls.length ? response.content : null, tool_calls: calls }
+        ? { role: "assistant", content: response.toolCalls.length ? response.content : null, tool_calls: historyCalls }
         : { role: "assistant", content: textAction?.action === "final" ? textAction.answer : response.content };
       this.db.saveMessage(sessionId, assistantMessage);
       messages.push(assistantMessage);

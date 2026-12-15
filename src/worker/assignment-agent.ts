@@ -309,8 +309,9 @@ export async function startWorkerAssignmentAgent(options:WorkerAssignmentAgentOp
         }},
         execute:async()=>{
           const messages=(await client.listMessages()).filter(message=>message.to_agent_id===assignment.agent_id);
-          for(const message of messages)seenMessages.set(message.id,message);
-          return JSON.stringify(messages.map(message=>({
+          const newlyArrived=messages.filter(message=>!seenMessages.has(message.id));
+          for(const message of newlyArrived)seenMessages.set(message.id,message);
+          return JSON.stringify(newlyArrived.map(message=>({
             id:message.id,from_agent_id:message.from_agent_id,from_agent_name:message.from_agent_name,
             from_agent_role:message.from_agent_role,kind:message.kind,body:message.body,
             assignment_id:message.assignment_id,workspace_id:message.workspace_id,created_at:message.created_at,
