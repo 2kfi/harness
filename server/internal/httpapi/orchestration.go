@@ -139,7 +139,6 @@ func (s *Server) createAgent(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w,201,map[string]any{"id":id,"name":strings.TrimSpace(input.Name),"role":strings.TrimSpace(input.Role),"kind":input.Kind,"home_node_id":input.HomeNodeID,"home_worker_id":input.HomeWorkerID,"computer_id":input.ComputerID,"policy_tier":input.PolicyTier,"state":"active","created_at":now})
 }
 
-
 func (s *Server) updateAgentProfile(w http.ResponseWriter,r *http.Request) {
 	if !allowJSON(w,r) { return }
 	var input struct { Name string `json:"name"`; Role string `json:"role"`; Description string `json:"description"` }
@@ -181,7 +180,6 @@ func (s *Server) updateAgentState(w http.ResponseWriter,r *http.Request) {
 	user:=userFromContext(r); s.recordAudit("user",user.ID,"agent.state_changed",id,map[string]any{"state":input.State})
 	writeJSON(w,200,map[string]any{"id":id,"state":input.State})
 }
-
 
 type teamCommunicationPolicy struct {
 	AllowAgentToAgent *bool `json:"allow_agent_to_agent,omitempty"`
@@ -559,7 +557,7 @@ func (s *Server) listWorkAssignments(w http.ResponseWriter,r *http.Request) {
 func insertRunAndClaim(ctx context.Context,tx *sql.Tx,assignmentID,workerID,agentID,computerID,leaseToken string,attempt int,placementReason string)(map[string]any,error){
 	now:=time.Now().UTC();expires:=now.Add(assignmentLeaseTTL)
 	var profileID,profileRev,dialect,modelID string
-	err:=tx.QueryRowContext(ctx,`SELECT w.applied_model_profile_id,COALESCE(CAST(m.revision AS TEXT),w.applied_model_profile_revision),w.applied_provider_dialect,w.applied_provider_model_id FROM workers w LEFT JOIN model_profiles m ON m.id=w.applied_model_profile_id WHERE w.id=? AND w.status='active'`,workerID).Scan(&profileID,&profileRev,&dialect,&modelID)
+	err:=tx.QueryRowContext(ctx,"SELECT applied_model_profile_id,applied_model_profile_revision,applied_provider_dialect,applied_provider_model_id FROM workers WHERE id=? AND status='active'",workerID).Scan(&profileID,&profileRev,&dialect,&modelID)
 	if err!=nil{return nil,err}
 	runID,err:=randomID("run");if err!=nil{return nil,err}
 	result,err:=tx.ExecContext(ctx,`UPDATE work_assignments SET state='claimed',assigned_worker_id=?,computer_id=?,attempt=attempt+1,lease_token_hash=?,lease_expires_at=?,placement_reason=?,updated_at=? WHERE id=? AND state='queued'`,
@@ -637,9 +635,8 @@ func (s *Server) claimNextAssignment(w http.ResponseWriter,r *http.Request) {
 func workerMeetsRequirements(ctx context.Context,tx *sql.Tx,workerID,agentID,teamID,assignmentID,workspaceID,secretRefsJSON,requiredModelProfileID,requiredModelProfileRevision,softPreferencesJSON,capabilitiesJSON,requiredCapabilitiesJSON,requirementsJSON string,telemetryMaxAge time.Duration)(bool,string){
 	if requiredModelProfileID!="" {
 		var appliedID,appliedRevision string
-		err:=tx.QueryRowContext(ctx,`SELECT w.applied_model_profile_id,
-			COALESCE(CAST(m.revision AS TEXT),w.applied_model_profile_revision)
-			FROM workers w LEFT JOIN model_profiles m ON m.id=w.applied_model_profile_id WHERE w.id=?`,workerID).Scan(&appliedID,&appliedRevision)
+		err:=tx.QueryRowContext(ctx,"SELECT applied_model_profile_id,applied_model_profile_revision FROM workers WHERE id=?",workerID).Scan(&appliedID,&appliedRevision)
+
 		if err!=nil||appliedID!=requiredModelProfileID||appliedRevision!=requiredModelProfileRevision {
 			return false,fmt.Sprintf("Worker model profile mismatch: required %s@%s, applied %s@%s",requiredModelProfileID,requiredModelProfileRevision,appliedID,appliedRevision)
 		}
@@ -816,8 +813,6 @@ func workerMeetsRequirements(ctx context.Context,tx *sql.Tx,workerID,agentID,tea
 	if preferenceReason!=""&&!matched{reason+="; soft preference fallback: "+preferenceReason}
 	return true,reason
 }
-
-
 
 func evaluateSoftPlacementPreference(ctx context.Context,tx *sql.Tx,currentWorkerID,teamID,currentAgentID,assignmentID,workspaceID,secretRefsJSON,
 	requiredModelProfileID,requiredModelProfileRevision,softPreferencesJSON,requiredCapabilitiesJSON,requirementsJSON string,telemetryMaxAge time.Duration)(bool,bool,string){
