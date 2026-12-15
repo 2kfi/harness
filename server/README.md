@@ -185,9 +185,24 @@ Expired or consumed enrollment tokens cannot be reused. Revoking a Worker immedi
 
 MCP definitions reject ordinary fields named like passwords, tokens, secrets, credentials, or authorization material. An opaque field such as `access_token_ref` can represent an external secret reference. This PR does **not** implement an encrypted secret vault, OAuth authorization/refresh, or secret-value delivery to Workers. A reference is metadata, not a working credential; a Worker must not assume it can resolve one. Keep authenticated MCP credentials out of definitions and provision them out of band until a dedicated secret-provider interface and encrypted delivery protocol are implemented.
 
-## Administration UI
+## Administration WebUI
 
-The embedded UI provides login, dashboard, Worker inventory/detail, groups, MCP definitions, skills, shared knowledge, user/role inventory, and audit log pages. It is intentionally operational and compact; the versioned management API is the full management interface.
+The Server embeds a responsive TypeScript management client at `/ui/`. It is part of this Go binary; no separate WebUI backend, Node runtime, or execution service is required. Source lives in `webui/`, and generated static files are embedded from `internal/httpapi/static/`.
+
+Build the client from `server/`:
+
+```sh
+cd webui
+npm install
+npm run check
+npm run build
+cd ..
+go test ./...
+go vet ./...
+CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o ./dist/harness-server ./cmd/harness-server
+```
+
+The UI uses the authenticated `/v1` APIs with HttpOnly session cookies and CSRF headers. It does not independently implement scheduling, permissions, secret delivery, or Computer lifecycle. The Server middleware remains authoritative. Pages refresh from the currently exposed APIs; missing routes and stale/missing telemetry are indicated rather than filled with sample data. The Server currently has no SSE event stream or historical telemetry endpoint, so the UI does not present synthetic streaming or trend charts.
 
 ## Versioned management API
 
