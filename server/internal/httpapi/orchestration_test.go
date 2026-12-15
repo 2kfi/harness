@@ -89,8 +89,15 @@ func TestWorkAssignmentClaimLeaseEventAndArtifactLifecycle(t *testing.T) {
 	workspaceResources,ok:=claimed["workspace_resources"].([]any)
 	if !ok||len(workspaceResources)!=1 { t.Fatalf("claim omitted Workspace resource graph: %v",claimed) }
 
+	computerID:="cmp_test_assignment_0001"
+	response,payload=requestJSON(t,client,server.URL+"/v1/worker/computers",http.MethodPost,map[string]any{
+		"id":computerID,"name":"assignment-test","kind":"ephemeral","image":"python:3.12-slim","state":"running",
+		"limits":map[string]int64{"cpu_millicores":1000,"memory_bytes":1073741824},
+		"network_policy":map[string]any{"mode":"none"},"assignment_id":assignmentID,"agent_id":agentID,
+	},nil,"",worker.credential)
+	if response.StatusCode!=http.StatusOK { t.Fatalf("register assignment Computer: status=%d body=%v",response.StatusCode,payload) }
 	response,payload=requestJSON(t,client,server.URL+"/v1/worker/assignments/"+assignmentID+"/start",http.MethodPost,map[string]any{
-		"lease_token":leaseToken,"local_run_id":"local-run-1",
+		"lease_token":leaseToken,"local_run_id":"local-run-1","computer_id":computerID,
 	},nil,"",worker.credential)
 	if response.StatusCode!=http.StatusOK { t.Fatalf("start Assignment: status=%d body=%v",response.StatusCode,payload) }
 
