@@ -311,7 +311,7 @@ export class ManagedComputerManager implements ComputerManager,ComputerCommandEx
     const records:ComputerRecord[]=[];
     for(const file of files) {
       if(!file.endsWith(".json")) continue;
-      try { records.push(await this.readRecord(file.slice(0,-5)); } catch {}
+      try { records.push(await this.readRecord(file.slice(0,-5))); } catch {}
     }
     return records.sort((a,b)=>a.createdAt.localeCompare(b.createdAt));
   }
