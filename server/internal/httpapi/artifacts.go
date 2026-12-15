@@ -126,13 +126,13 @@ func (s *Server) workerDownloadArtifact(w http.ResponseWriter,r *http.Request) {
 	s.purgeExpiredWorkArtifacts(r)
 	workerID:=workerIDFromContext(r)
 	artifactID:=r.PathValue("id")
-	var assignmentID,ownerWorker,workspaceID,ownerAgent,name,mediaType,checksum,retentionUntil string
+	var assignmentID,ownerWorker,workspaceID,ownerAgent,name,mediaType,relativePath,checksum,retentionUntil string
 	var size int64
 	var content []byte
-	err:=s.db.DB.QueryRowContext(r.Context(),`SELECT a.assignment_id,a.worker_id,a.workspace_id,a.owner_agent_id,a.name,a.media_type,
+	err:=s.db.DB.QueryRowContext(r.Context(),`SELECT a.assignment_id,a.worker_id,a.workspace_id,a.owner_agent_id,a.name,a.media_type,a.relative_path,
 		a.checksum_sha256,a.size_bytes,a.retention_until,b.content
 		FROM work_artifacts a JOIN work_artifact_blobs b ON b.artifact_id=a.id
-		WHERE a.id=? AND a.state='available'`,artifactID).Scan(&assignmentID,&ownerWorker,&workspaceID,&ownerAgent,&name,&mediaType,&checksum,&size,&retentionUntil,&content)
+		WHERE a.id=? AND a.state='available'`,artifactID).Scan(&assignmentID,&ownerWorker,&workspaceID,&ownerAgent,&name,&mediaType,&relativePath,&checksum,&size,&retentionUntil,&content)
 	if err==sql.ErrNoRows{writeError(w,404,"artifact_not_found","Artifact content is unavailable.",false);return}
 	if err!=nil{writeError(w,500,"internal_error","Could not read artifact content.",true);return}
 	if retentionUntil!=""{
@@ -161,6 +161,9 @@ func (s *Server) workerDownloadArtifact(w http.ResponseWriter,r *http.Request) {
 	}
 	w.Header().Set("Content-Type",mediaType)
 	w.Header().Set("Content-Length",fmt.Sprint(len(content)))
+	w.Header().Set("X-Harness-Artifact-Name",name)
+	w.Header().Set("X-Harness-Artifact-Media-Type",mediaType)
+	w.Header().Set("X-Harness-Artifact-Path",relativePath)
 	w.Header().Set("X-Harness-Artifact-ID",artifactID)
 	w.Header().Set("X-Harness-Artifact-SHA256",checksum)
 	w.Header().Set("X-Harness-Artifact-Version",func()string{
