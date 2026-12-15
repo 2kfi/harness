@@ -24,7 +24,7 @@ export interface WorkerControlPlaneAgent {
   close(): Promise<void>;
 }
 
-function validateModelAssignment(assignment:WorkerModelAssignment,workerId:string):{ok:true}|{ok:false;code:string;message:string} {
+function validateModelAssignment(assignment:WorkerModelAssignment,workerId:string,secretResolverAvailable:boolean):{ok:true}|{ok:false;code:string;message:string} {
   if(assignment.worker_id!==workerId) return {ok:false,code:"MODEL_ASSIGNMENT_WORKER_MISMATCH",message:"Model assignment is addressed to a different Worker."};
   if(!["openai_chat_completions","openai_responses","anthropic_messages","openai_compatible"].includes(assignment.provider_dialect)) {
     return {ok:false,code:"UNSUPPORTED_PROVIDER_DIALECT",message:"The assigned provider dialect is not supported by this Worker."};
@@ -38,7 +38,7 @@ function validateModelAssignment(assignment:WorkerModelAssignment,workerId:strin
   if(url.protocol!=="https:" && !(url.protocol==="http:" && local)) {
     return {ok:false,code:"INSECURE_PROVIDER_ENDPOINT",message:"Remote provider endpoints must use HTTPS."};
   }
-  if(assignment.secret_ref_id) {
+  if(assignment.secret_ref_id && !secretResolverAvailable) {
     return {ok:false,code:"SECRET_RESOLVER_UNAVAILABLE",message:"This Worker has no protected Secret Service resolver; the assigned model credential was not delivered."};
   }
   if(!assignment.profile_id || !assignment.profile_revision || !assignment.provider_model_id ||
@@ -59,7 +59,7 @@ function supportsDesiredState(desired: WorkerDesiredState,workerId:string): {ok:
   if(hasResources || hasConfiguration) {
     return {ok:false,code:"UNSUPPORTED_DESIRED_STATE",message:"This Worker build cannot safely apply the requested resource or configuration assignment."};
   }
-  if(desired.model_assignment) return validateModelAssignment(desired.model_assignment,workerId);
+  if(desired.model_assignment) return validateModelAssignment(desired.model_assignment,workerId,secretResolverAvailable);
   return {ok:true};
 }
 
@@ -115,6 +115,8 @@ function createWorkerInventory(node?:NodeInventory):WorkerInventory {
 export async function startWorkerControlPlaneAgent(
   config:HarnessConfig,
   getActiveRuns:()=>number,
+  secretResolverAvailable=false,
+  validateSecretAssignment?:(assignment:WorkerModelAssignment)=>Promise<void>,
 ):Promise<WorkerControlPlaneAgent> {
   const settings=config.controlPlane;
   // Never allow an enrollment token to survive into Worker child processes,
@@ -170,7 +172,15 @@ export async function startWorkerControlPlaneAgent(
       }
     }
     const desired=await transport.getDesiredState(identity,currentRevision);
-    const validation=supportsDesiredState(desired,identity.worker_id);
+    let validation=supportsDesiredState(desired,identity.worker_id,secretResolverAvailable);
+    if(validation.ok && desired.model_assignment?.secret_ref_id) {
+      try {
+        if(!validateSecretAssignment) throw new Error("Secret grant validation is unavailable.");
+        await validateSecretAssignment(desired.model_assignment);
+      } catch {
+        validation={ok:false,code:"SECRET_GRANT_NOT_AUTHORIZED",message:"This Worker is not currently authorized to resolve the assigned provider credential."};
+      }
+    }
     // Telemetry was already persisted with the heartbeat; do not write the same
     // sample a second time when reporting the applied revision.
     const report:WorkerActualState={
