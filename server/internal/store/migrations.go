@@ -372,6 +372,25 @@ CREATE TABLE resource_reservations (
 CREATE INDEX idx_resource_reservations_worker ON resource_reservations(worker_id,status);
 `,
 	},
+	{
+		version: 6,
+		name: "durable_workspace_artifacts",
+		sql: `
+ALTER TABLE work_artifacts ADD COLUMN workspace_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE work_artifacts ADD COLUMN owner_agent_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE work_artifacts ADD COLUMN team_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE work_artifacts ADD COLUMN version INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE work_artifacts ADD COLUMN state TEXT NOT NULL DEFAULT 'metadata_only';
+ALTER TABLE work_artifacts ADD COLUMN retention_until TEXT NOT NULL DEFAULT '';
+CREATE INDEX idx_work_artifacts_workspace ON work_artifacts(workspace_id,created_at);
+CREATE INDEX idx_work_artifacts_version ON work_artifacts(assignment_id,relative_path,version);
+CREATE TABLE work_artifact_blobs (
+  artifact_id TEXT PRIMARY KEY REFERENCES work_artifacts(id) ON DELETE CASCADE,
+  content BLOB NOT NULL,
+  created_at TEXT NOT NULL
+);
+`,
+	},
 }
 
 func applyMigrations(db *sql.DB) error {
