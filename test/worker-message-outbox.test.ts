@@ -23,11 +23,13 @@ test("Worker outbox durably queues offline messages and reconciles idempotently 
     const stat=await fs.stat(file);
     assert.equal(stat.mode&0o777,0o600,"outbox must be private to the Worker account");
     let attempts=0;
-    await assert.rejects(()=>outbox.flush(async()=>{
+    const offline=await outbox.flush(async()=>{
       attempts++;
       const error=Object.assign(new Error("offline"),{status:0,code:"CONTROL_PLANE_UNREACHABLE"});
       throw error;
-    }));
+    });
+    assert.deepEqual(offline,{sent:0,failed:0,pending:1});
+    assert.equal(attempts,1);
     const stillQueued=await outbox.snapshot();
     assert.deepEqual(stillQueued,{pending:1,failed:0});
     const replayed:Array<string>=[];
