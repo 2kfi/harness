@@ -1,0 +1,187 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import type { HarnessConfig } from "../src/config.js";
+import type { AgentRunResult } from "../src/agent/runtime.js";
+import type { ComputerRecord } from "../src/worker/computers/types.js";
+import { startWorkerAssignmentAgent } from "../src/worker/assignment-agent.js";
+import type { ServerAssignment } from "../src/worker/assignment-client.js";
+
+const fakeCredential="fake-kaggle-token-never-log";
+
+function assignment():ServerAssignment {
+  return {
+    id:"asgn_kaggle_test",title:"Prepare Kaggle dataset",instructions:"Prepare the assigned dataset and report its status.",
+    workspace_id:"ws_test",agent_id:"agt_james",team_id:"",policy_tier:"routine",
+    workspace_resources:[{
+      id:"res_env",kind:"environment_profile",name:"Kaggle Python",source:"env://python-kaggle",revision:"1",
+      access_mode:"read_write",materialization:"download",provenance:{},available_node_ids:["node_debnet"],
+    }],
+    secret_refs:[{environment_name:"KAGGLE_TOKEN",secret_ref_id:"sec_fake_kaggle",purpose:"workload_env:KAGGLE_TOKEN"}],
+    lease_token:"lease_fake_assignment",run:{
+      run_id:"run_kaggle_test",attempt:1,lease_expires_at:"2026-12-15T20:00:00Z",
+      model_profile_id:"",model_profile_revision:"",provider_dialect:"",provider_model_id:"",
+    },
+  };
+}
+
+function config(workspace:string):HarnessConfig {
+  return {
+    controlPlane:{enabled:true,serverUrl:"https://control.example",displayName:"test",syncIntervalMs:30000},
+    computers:{
+      enabled:true,rootDirectory:path.join(workspace,"computers"),requireRootless:true,
+      defaultImage:"python:3.12-slim",allowedImages:["python:3.12-slim"],
+      maxCpuCores:2,maxMemoryBytes:2*1024*1024*1024,maxPids:128,
+    },
+    paths:{raw:path.join(workspace,"RAW"),wiki:path.join(workspace,"wiki"),aiOut:path.join(workspace,"AI_out"),
+      state:path.join(workspace,"state"),workspace},
+  } as HarnessConfig;
+}
+
+function fakeComputerManager(root:string) {
+  let record:ComputerRecord|undefined;
+  let injected:Record<string,string>|undefined;
+  const preparedCommands:string[]=[];
+  let removed=false;
+  const manager={
+    async create(input:{name:string;kind:"ephemeral_task";image:string;resources?:Partial<ComputerRecord["resources"]>;agentHomeComputerID?:string}):Promise<ComputerRecord>{
+      const workspacePath=path.join(root,"computer-workspace");
+      await fs.mkdir(workspacePath,{recursive:true});
+      record={
+        id:"cmp_01234567-89ab-cdef-0123-456789abcdef",name:input.name,kind:"ephemeral_task",state:"running",
+        image:input.image,createdAt:new Date().toISOString(),updatedAt:new Date().toISOString(),workspacePath,
+        resources:{cpuCores:1,memoryBytes:512*1024*1024,pidsLimit:64,timeoutMs:60000},
+        networkPolicy:"none",rootless:true,
+      };
+      return record;
+    },
+    async list():Promise<ComputerRecord[]>{return [];},
+    async start(_id:string):Promise<ComputerRecord>{assert.ok(record);return record;},
+    async rebuild(_id:string,secrets:Record<string,string>={}):Promise<ComputerRecord>{
+      assert.ok(record);
+      injected={...secrets};
+      record={...record,requiredSecretEnvironmentKeys:Object.keys(secrets).sort()};
+      return record;
+    },
+    async inspect(_id:string):Promise<ComputerRecord>{assert.ok(record);return record;},
+    async runCommandIn(_id:string,input:{command:string}):Promise<{stdout:string;stderr:string;exitCode:number;truncated:boolean}>{
+      preparedCommands.push(input.command);
+      return {stdout:"",stderr:"",exitCode:0,truncated:false};
+    },
+    async stop(_id:string):Promise<ComputerRecord>{assert.ok(record);record={...record,state:"stopped"};return record;},
+    async remove(_id:string):Promise<void>{removed=true;},
+  };
+  return {manager,injected:()=>injected,preparedCommands,wasRemoved:()=>removed};
+}
+
+test("Worker resolves Assignment-scoped python-kaggle Secret and injects it only into the disposable Computer",async()=>{
+  const root=await fs.mkdtemp(path.join(os.tmpdir(),"harness-assignment-secret-"));
+  const identityPath=path.join(root,"worker-identity.json");
+  await fs.writeFile(identityPath,JSON.stringify({
+    worker_id:"worker_debnet",node_id:"node_debnet",credential:"fake-worker-credential",
+  }),{mode:0o600});
+
+  const target=assignment();
+  const computer=fakeComputerManager(root);
+  const requests:Array<{path:string;body?:Record<string,unknown>;authorization?:string}>=[];
+  let claimCount=0;
+  let completed!:()=>void;
+  const completion=new Promise<void>(resolve=>{completed=resolve;});
+  const fetcher:typeof fetch=async(input,init)=>{
+    const url=new URL(String(input));
+    const body=typeof init?.body==="string"?JSON.parse(init.body) as Record<string,unknown>:undefined;
+    const headers=(init?.headers??{}) as Record<string,string>;
+    requests.push({path:url.pathname,body,authorization:headers.authorization});
+    if(url.pathname==="/v1/worker/assignments/next"){
+      claimCount++;
+      return new Response(JSON.stringify({assignment:claimCount===1?target:null}),{status:200});
+    }
+    if(url.pathname==="/v1/worker/secrets/resolve"){
+      assert.equal(headers.authorization,"Bearer fake-worker-credential");
+      assert.equal(body?.["secret_ref_id"],"sec_fake_kaggle");
+      assert.equal(body?.["assignment_id"],target.id);
+      assert.equal(body?.["lease_token"],target.lease_token);
+      assert.equal(body?.["purpose"],"workload_env:KAGGLE_TOKEN");
+      return new Response(JSON.stringify(body?.["validate_only"]===true
+        ?{authorized:true,version:"1"}
+        :{value:fakeCredential,version:"1"}),{status:200,headers:{"content-type":"application/json"}});
+    }
+    if(url.pathname.endsWith("/complete")) completed();
+    return new Response(JSON.stringify({id:"ok"}),{status:200,headers:{"content-type":"application/json"}});
+  };
+
+  try{
+    const agent=await startWorkerAssignmentAgent({
+      config:config(root),computerManager:computer.manager,
+      identityPath,fetcher,pollIntervalMs:60_000,
+      runtimeFactory:(_signal,_executor)=>{
+        // The runtime receives only the normal Computer command interface, never secret values.
+        assert.ok(!JSON.stringify(_executor).includes(fakeCredential));
+        return {run:async(task:string):Promise<AgentRunResult>=>{
+          assert.ok(!task.includes(fakeCredential),"credential must not enter Agent context");
+          return {sessionId:"run_kaggle_test",text:"Environment prepared.",toolCalls:0};
+        }};
+      },
+    });
+    await Promise.race([
+      completion,
+      new Promise<never>((_,reject)=>setTimeout(()=>reject(new Error("Worker assignment did not complete")),5000)),
+    ]);
+    await agent.close();
+
+    assert.deepEqual(computer.preparedCommands.length,4,"python-kaggle Environment Profile is prepared before secret injection");
+    assert.deepEqual(computer.injected(),{KAGGLE_TOKEN:fakeCredential});
+    assert.ok(computer.wasRemoved(),"the disposable secret-bearing Computer is removed after the Assignment");
+    const secretRequests=requests.filter(request=>request.path==="/v1/worker/secrets/resolve");
+    assert.equal(secretRequests.length,2,"the Worker authorizes and then resolves the exact workload grant");
+    assert.equal(secretRequests[0]!.body?.["validate_only"],true);
+    assert.equal(secretRequests[1]!.body?.["validate_only"],false);
+    assert.ok(requests.some(request=>request.path.endsWith("/start")));
+    assert.ok(requests.some(request=>request.path.endsWith("/complete")));
+    assert.ok(requests.every(request=>!JSON.stringify(request.body??{}).includes(fakeCredential)));
+  }finally{
+    await fs.rm(root,{recursive:true,force:true});
+  }
+});
+
+test("Worker fails closed when Assignment Secret authorization is revoked or unavailable",async()=>{
+  const root=await fs.mkdtemp(path.join(os.tmpdir(),"harness-assignment-secret-deny-"));
+  const identityPath=path.join(root,"worker-identity.json");
+  await fs.writeFile(identityPath,JSON.stringify({worker_id:"worker_debnet",credential:"fake-worker-credential"}),{mode:0o600});
+  const computer=fakeComputerManager(root);
+  const target=assignment();
+  let claimed=false;
+  let failureBody:Record<string,unknown>|undefined;
+  const fetcher:typeof fetch=async(input,init)=>{
+    const url=new URL(String(input));
+    const body=typeof init?.body==="string"?JSON.parse(init.body) as Record<string,unknown>:undefined;
+    if(url.pathname.endsWith("/assignments/next")){
+      if(claimed) return new Response(JSON.stringify({assignment:null}),{status:200});
+      claimed=true;return new Response(JSON.stringify({assignment:target}),{status:200});
+    }
+    if(url.pathname==="/v1/worker/secrets/resolve"){
+      return new Response(JSON.stringify({error:{code:"secret_grant_missing",message:"denied"}}),{
+        status:403,headers:{"content-type":"application/json"},
+      });
+    }
+    if(url.pathname.endsWith("/fail")) failureBody=body;
+    return new Response(JSON.stringify({id:"ok"}),{status:200});
+  };
+  try{
+    const agent=await startWorkerAssignmentAgent({
+      config:config(root),computerManager:computer.manager,identityPath,fetcher,pollIntervalMs:60_000,
+      runtimeFactory:()=>({run:async():Promise<AgentRunResult>=>({sessionId:"x",text:"must not run",toolCalls:0})}),
+    });
+    const deadline=Date.now()+5000;
+    while(!failureBody && Date.now()<deadline) await new Promise(resolve=>setTimeout(resolve,10));
+    await agent.close();
+    assert.ok(failureBody,"authorization failure is reported against the claimed Assignment lease");
+    assert.equal(failureBody["code"],"secret_grant_missing");
+    assert.equal(computer.injected(),undefined,"no credential is injected after a grant denial");
+    assert.ok(computer.wasRemoved(),"provisioned Computer is cleaned up after denial");
+  }finally{
+    await fs.rm(root,{recursive:true,force:true});
+  }
+});
