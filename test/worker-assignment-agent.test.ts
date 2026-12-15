@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { collectAIOutArtifacts } from "../src/worker/artifact-collector.js";
 import type { HarnessConfig } from "../src/config.js";
-import type { AgentRunResult } from "../src/agent/runtime.js";
+import { sanitizeToolCallsForHistory,type AgentRunResult } from "../src/agent/runtime.js";
 import type { ComputerRecord } from "../src/worker/computers/types.js";
 import { startWorkerAssignmentAgent } from "../src/worker/assignment-agent.js";
 import type { ServerAssignment } from "../src/worker/assignment-client.js";
@@ -309,4 +309,25 @@ test("restricted Worker policy pauses an Assignment for approval before a write 
   }finally{
     await fs.rm(root,{recursive:true,force:true});
   }
+});
+
+
+test("AgentRuntime sanitizes tool-call arguments before durable conversation history",()=>{
+  const calls=[{
+    id:"call_message_01",type:"function" as const,
+    function:{name:"agent_send_message",arguments:JSON.stringify({
+      to_agent_id:"agt_specialist",body:"KAGGLE_TOKEN="+fakeCredential,
+    })},
+  }];
+  const history=sanitizeToolCallsForHistory(calls,(_operation,args)=>({
+    ...args,body:String(args["body"]).split(fakeCredential).join("[REDACTED]"),
+  }));
+  assert.equal(JSON.parse(history[0]!.function.arguments).body,"KAGGLE_TOKEN=[REDACTED]");
+  assert.equal(JSON.parse(calls[0]!.function.arguments).body,"KAGGLE_TOKEN="+fakeCredential,
+    "execution arguments remain unchanged so the Worker tool can apply its own redaction boundary");
+
+  const malformed=sanitizeToolCallsForHistory([{
+    id:"call_malformed",type:"function" as const,function:{name:"agent_send_message",arguments:"not-json KAGGLE_TOKEN="+fakeCredential},
+  }],(_operation,args)=>args);
+  assert.equal(malformed[0]!.function.arguments,"{}","malformed tool payload text must never be copied verbatim to session history");
 });
