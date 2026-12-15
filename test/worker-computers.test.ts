@@ -232,3 +232,28 @@ test("workload secrets are rejected for persistent Computers and unsafe environm
     await fs.rm(root,{recursive:true,force:true});
   }
 });
+
+
+test("disposable task Computer mounts only the selected persistent Agent home",async()=>{
+  const root=await fs.mkdtemp(path.join(os.tmpdir(),"harness-computer-agent-home-"));
+  const runtime=new FakeRuntime();
+  try{
+    const manager=new ManagedComputerManager(runtime,{rootDirectory:root,allowedImages:["python:3.12-slim"]});
+    await manager.initialize();
+    const home=await manager.create({name:"James home",kind:"persistent_agent",image:"python:3.12-slim"});
+    const identity=path.join(home.workspacePath,"identity.json");
+    await fs.writeFile(identity,"james-stable-identity");
+    const task=await manager.create({
+      name:"James task",kind:"ephemeral_task",image:"python:3.12-slim",agentHomeComputerID:home.id,
+    });
+    const args=runtime.calls.filter(call=>call.method==="create").at(-1)!.args as string[];
+    assert.ok(args.includes("type=bind,src="+home.workspacePath+",dst=/agent-home"));
+    assert.equal(task.agentHomeComputerID,home.id);
+    await manager.remove(task.id);
+    assert.equal(await fs.readFile(identity,"utf8"),"james-stable-identity");
+    await assert.rejects(
+      ()=>manager.create({name:"invalid",kind:"persistent_agent",image:"python:3.12-slim",agentHomeComputerID:home.id}),
+      (error:unknown)=>error instanceof ComputerRuntimeError&&error.code==="AGENT_HOME_SCOPE_INVALID",
+    );
+  }finally{await fs.rm(root,{recursive:true,force:true});}
+});
