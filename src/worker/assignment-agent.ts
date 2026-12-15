@@ -3,6 +3,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import type { HarnessConfig } from "../config.js";
 import type { AgentRunOptions,AgentRunResult } from "../agent/runtime.js";
+import type { ModelRunProvenance } from "../providers/types.js";
 import type { ComputerCommandExecutor,ComputerRecord } from "./computers/types.js";
 import { EnvironmentProfileService } from "./computers/environments.js";
 import { getWorkerControlPlaneIdentityPath } from "./control-plane.js";
@@ -14,13 +15,7 @@ import {
 import { WorkspaceMaterializer } from "./workspace-materializer.js";
 
 export interface AssignmentRuntime {
-  modelProvenance?:{
-    model_profile_id:string;
-    model_profile_revision:string;
-    provider_connection_id?:string;
-    provider_dialect:string;
-    provider_model_id:string;
-  }|undefined;
+  modelProvenance?:ModelRunProvenance|undefined;
   run(task:string,sessionID:string,options?:AgentRunOptions):Promise<AgentRunResult>;
 }
 
