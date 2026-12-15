@@ -172,7 +172,7 @@ func TestTeamMessagingProtectedApprovalAndLeaseRecovery(t *testing.T) {
 
 	response,payload=orchestrationAdminRequest(t,client,server.URL,admin,"/v1/admin/work-assignments",http.MethodPost,map[string]any{
 		"title":"Protected maintenance operation","instructions":"Do not execute until the operator approves it.",
-		"agent_id":james,"policy_tier":"protected","max_attempts":2,"idempotency_key":"protected-approval-1",
+		"team_id":teamID,"policy_tier":"protected","max_attempts":2,"idempotency_key":"protected-approval-1",
 	})
 	if response.StatusCode!=http.StatusCreated||payload["state"]!="awaiting_approval" { t.Fatalf("protected Assignment should await approval: status=%d body=%v",response.StatusCode,payload) }
 	assignmentID,_:=payload["id"].(string)
@@ -188,7 +188,8 @@ func TestTeamMessagingProtectedApprovalAndLeaseRecovery(t *testing.T) {
 
 	response,payload=requestJSON(t,client,server.URL+"/v1/worker/assignments/next",http.MethodPost,map[string]any{},nil,"",debnet.credential)
 	if response.StatusCode!=http.StatusOK { t.Fatalf("claim approved protected Assignment: status=%d body=%v",response.StatusCode,payload) }
-	claimed:=payload["assignment"].(map[string]any)
+	claimed,ok:=payload["assignment"].(map[string]any)
+	if !ok { t.Fatalf("approved protected Team Assignment was not claimable: response=%v",payload) }
 	if claimed["id"]!=assignmentID||claimed["policy_tier"]!="protected" { t.Fatalf("approved protected Assignment claim mismatch: %v",claimed) }
 	lease1,_:=claimed["lease_token"].(string)
 	if lease1=="" { t.Fatalf("claim did not return lease token: %v",claimed) }
