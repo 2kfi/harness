@@ -1,0 +1,7 @@
+{
+  "name":"@2kfi/harness-server-webui",
+  "private":true,
+  "type":"module",
+  "scripts":{"check":"tsc --noEmit -p tsconfig.json","build":"tsc -p tsconfig.json --noEmit false --outDir ../internal/httpapi/static && node scripts/copy-static.mjs"},
+  "devDependencies":{"typescript":"^5.8.3"}
+}
