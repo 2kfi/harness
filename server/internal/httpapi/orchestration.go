@@ -880,6 +880,16 @@ func (s *Server) blockAssignment(w http.ResponseWriter,r *http.Request) {
 	writeJSON(w,200,map[string]any{"assignment_id":assignmentID,"run_id":runID,"state":"blocked"})
 }
 
+func (s *Server) agentHasWorkspaceAccess(ctx context.Context,agentID,workspaceID string)bool{
+	var count int
+	err:=s.db.DB.QueryRowContext(ctx,`SELECT COUNT(*) FROM (
+		SELECT workspace_id FROM agent_workspaces WHERE agent_id=?
+		UNION
+		SELECT tw.workspace_id FROM team_members tm JOIN team_workspaces tw ON tw.team_id=tm.team_id WHERE tm.agent_id=?
+	) access WHERE workspace_id=?`,agentID,agentID,workspaceID).Scan(&count)
+	return err==nil&&count>0
+}
+
 func (s *Server) sendAgentMessage(w http.ResponseWriter,r *http.Request) {
 	if !allowJSON(w,r){return}
 	var input struct {
@@ -893,8 +903,7 @@ func (s *Server) sendAgentMessage(w http.ResponseWriter,r *http.Request) {
 		ArtifactIDs []string `json:"artifact_ids"`
 		IdempotencyKey string `json:"idempotency_key"`
 	}
-	allowed:=map[string]bool{"message":true,"task_request":true,"delegation":true,"help_request":true,"blocker":true,"review_request":true,"artifact_ready":true,"approval_request":true,"task_completed":true,"status_update":true}
-	if decodeJSON(r,&input,32*1024)!=nil||!validIdentifier(input.FromAgentID,128)||!validIdentifier(input.ToAgentID,128)||!allowed[input.Kind]||requireText(input.Body,8000,"body")!=nil||!validIdentifier(input.IdempotencyKey,128)||len(input.ArtifactIDs)>32{
+	if decodeJSON(r,&input,32*1024)!=nil||!validIdentifier(input.FromAgentID,128)||!validIdentifier(input.ToAgentID,128)||!workforceMessageKinds[input.Kind]||requireText(input.Body,8000,"body")!=nil||!validIdentifier(input.IdempotencyKey,128)||len(input.ArtifactIDs)>32{
 		writeError(w,400,"invalid_agent_message","Target Agent, supported kind, bounded body and idempotency key are required.",false);return
 	}
 	workerID:=workerIDFromContext(r)
@@ -903,44 +912,119 @@ func (s *Server) sendAgentMessage(w http.ResponseWriter,r *http.Request) {
 	if err:=s.db.DB.QueryRowContext(r.Context(),"SELECT state,home_worker_id FROM agents WHERE id=?",fromAgentID).Scan(&senderState,&senderWorker);err!=nil||senderState!="active"||senderWorker!=workerID{
 		writeError(w,403,"sender_agent_invalid","Sender Agent must be active and assigned to the authenticated Worker.",false);return
 	}
-	now:=time.Now().UTC().Format(time.RFC3339Nano)
-	if input.WorkspaceID!="" {
-		var access int
-		_ = s.db.DB.QueryRowContext(r.Context(),`SELECT
-			(SELECT COUNT(*) FROM agent_workspaces WHERE agent_id=? AND workspace_id=?) +
-			(SELECT COUNT(*) FROM team_members tm JOIN team_workspaces tw ON tw.team_id=tm.team_id WHERE tm.agent_id=? AND tw.workspace_id=?)`,
-			fromAgentID,input.WorkspaceID,fromAgentID,input.WorkspaceID).Scan(&access)
-		if access==0{writeError(w,403,"workspace_access_denied","Sender Agent cannot access the referenced Workspace.",false);return}
+	var recipientState string
+	if err:=s.db.DB.QueryRowContext(r.Context(),"SELECT state FROM agents WHERE id=?",input.ToAgentID).Scan(&recipientState);err!=nil||recipientState!="active"{
+		writeError(w,403,"recipient_agent_invalid","Recipient Agent must exist and be active.",false);return
 	}
-	var canReach int
-	err:=s.db.DB.QueryRowContext(r.Context(),`SELECT
-		(SELECT COUNT(*) FROM team_members a JOIN team_members b ON b.team_id=a.team_id WHERE a.agent_id=? AND b.agent_id=?) +
-		(SELECT COUNT(*) FROM agent_workspaces a JOIN agent_workspaces b ON b.workspace_id=a.workspace_id WHERE a.agent_id=? AND b.agent_id=?) +
-		(SELECT COUNT(*) FROM team_members a JOIN team_workspaces w ON w.team_id=a.team_id JOIN agent_workspaces b ON b.workspace_id=w.workspace_id WHERE a.agent_id=? AND b.agent_id=?)`,
-		fromAgentID,input.ToAgentID,fromAgentID,input.ToAgentID,fromAgentID,input.ToAgentID).Scan(&canReach)
-	if err!=nil||canReach==0{
-		writeError(w,403,"agent_message_scope_denied","Agents may message only across a shared Team or explicitly shared Workspace.",false);return
+	if input.WorkspaceID!=""{
+		if !s.agentHasWorkspaceAccess(r.Context(),fromAgentID,input.WorkspaceID)||!s.agentHasWorkspaceAccess(r.Context(),input.ToAgentID,input.WorkspaceID){
+			writeError(w,403,"workspace_access_denied","Both sender and recipient must have explicit access to the referenced Workspace.",false);return
+		}
 	}
-	if input.AssignmentID!="" {
+	var sharedWorkspaceCount int
+	err:=s.db.DB.QueryRowContext(r.Context(),`SELECT COUNT(*) FROM agent_workspaces a JOIN agent_workspaces b ON b.workspace_id=a.workspace_id
+		WHERE a.agent_id=? AND b.agent_id=?`,fromAgentID,input.ToAgentID).Scan(&sharedWorkspaceCount)
+	if err!=nil{writeError(w,500,"internal_error","Could not validate shared Workspace access.",true);return}
+
+	type oversight struct{teamID,coordinatorID string}
+	oversightTargets:=[]oversight{}
+	teamReachable:=false
+	teamSharedWorkspace:=false
+	rows,err:=s.db.DB.QueryContext(r.Context(),`SELECT t.id,t.communication_policy_json,t.coordinator_agent_id,
+		(SELECT COUNT(*) FROM team_workspaces tw WHERE tw.team_id=t.id)
+		FROM teams t
+		JOIN team_members sender ON sender.team_id=t.id AND sender.agent_id=?
+		JOIN team_members recipient ON recipient.team_id=t.id AND recipient.agent_id=?
+		ORDER BY t.id`,fromAgentID,input.ToAgentID)
+	if err!=nil{writeError(w,500,"internal_error","Could not inspect Team communication policy.",true);return}
+	for rows.Next(){
+		var teamID,policyJSON,coordinatorID string
+		var workspaceCount int
+		if err=rows.Scan(&teamID,&policyJSON,&coordinatorID,&workspaceCount);err!=nil{_=rows.Close();writeError(w,500,"internal_error","Could not read Team communication policy.",true);return}
+		policy,e:=parseTeamCommunicationPolicy(policyJSON)
+		if e!=nil{_=rows.Close();writeError(w,500,"team_communication_policy_invalid","Stored Team communication policy is invalid; messages are denied.",false);return}
+		if !teamPolicyAllows(policy,input.Kind){continue}
+		teamReachable=true
+		if workspaceCount>0&&input.WorkspaceID!=""&&policy.AllowSharedWorkspace!=nil&&!*policy.AllowSharedWorkspace{
+			// Direct Agent Workspace grants remain valid; the Team's own Workspace
+			// binding is not treated as an independent permission.
+			var direct int
+			_=s.db.DB.QueryRowContext(r.Context(),"SELECT COUNT(*) FROM agent_workspaces a JOIN agent_workspaces b ON b.workspace_id=a.workspace_id WHERE a.agent_id=? AND b.agent_id=? AND a.workspace_id=?",fromAgentID,input.ToAgentID,input.WorkspaceID).Scan(&direct)
+			if direct==0{teamReachable=false}
+		}
+		if teamPolicyWantsOversight(policy,input.Kind)&&coordinatorID!=""&&coordinatorID!=fromAgentID&&coordinatorID!=input.ToAgentID{
+			var active int
+			_=s.db.DB.QueryRowContext(r.Context(),"SELECT COUNT(*) FROM agents WHERE id=? AND state='active'",coordinatorID).Scan(&active)
+			if active==1{oversightTargets=append(oversightTargets,oversight{teamID:teamID,coordinatorID:coordinatorID})}
+		}
+	}
+	if err=rows.Err();err!=nil{_=rows.Close();writeError(w,500,"internal_error","Could not read Team communication policies.",true);return}
+	_=rows.Close()
+
+	// Direct Agent-to-Agent Workspace grants are separate from Team membership.
+	// Team-scoped Workspace bindings are governed by each Team's allow_shared_workspace rule.
+	workspaceReachable:=sharedWorkspaceCount>0
+	if input.WorkspaceID!=""{
+		var direct int
+		_=s.db.DB.QueryRowContext(r.Context(),"SELECT COUNT(*) FROM agent_workspaces a JOIN agent_workspaces b ON b.workspace_id=a.workspace_id WHERE a.agent_id=? AND b.agent_id=? AND a.workspace_id=?",fromAgentID,input.ToAgentID,input.WorkspaceID).Scan(&direct)
+		workspaceReachable=direct>0
+		if !workspaceReachable{
+			for _,target:=range oversightTargets{_ = target}
+			var allowed int
+			_=s.db.DB.QueryRowContext(r.Context(),`SELECT COUNT(*) FROM team_workspaces tw
+				JOIN team_members a ON a.team_id=tw.team_id AND a.agent_id=?
+				JOIN team_members b ON b.team_id=tw.team_id AND b.agent_id=?
+				JOIN teams t ON t.id=tw.team_id
+				WHERE tw.workspace_id=? AND json_extract(t.communication_policy_json,'$.allow_shared_workspace') IS NOT 0`,
+				fromAgentID,input.ToAgentID,input.WorkspaceID).Scan(&allowed)
+			workspaceReachable=allowed>0
+		}
+	}
+	if !teamReachable&&!workspaceReachable{
+		writeError(w,403,"agent_message_scope_denied","Message is not permitted by a shared Team communication policy or explicit shared Workspace access.",false);return
+	}
+	if input.AssignmentID!=""{
 		var scoped int
-		_ = s.db.DB.QueryRowContext(r.Context(),`SELECT COUNT(*) FROM work_assignments a WHERE a.id=? AND
+		_=s.db.DB.QueryRowContext(r.Context(),`SELECT COUNT(*) FROM work_assignments a WHERE a.id=? AND
 			(a.agent_id=? OR (a.team_id<>'' AND a.team_id IN (SELECT team_id FROM team_members WHERE agent_id IN (?,?))))`,
 			input.AssignmentID,fromAgentID,fromAgentID,input.ToAgentID).Scan(&scoped)
 		if scoped!=1{writeError(w,403,"assignment_message_scope_denied","Message is not within a shared Assignment scope.",false);return}
 	}
-	id,err:=randomID("msg");if err!=nil{writeError(w,500,"internal_error","Could not create Agent message.",true);return}
-	_,err=s.db.DB.ExecContext(r.Context(),`INSERT INTO agent_messages(id,from_agent_id,to_agent_id,kind,body,assignment_id,run_id,workspace_id,artifact_ids_json,idempotency_key,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
-		id,fromAgentID,input.ToAgentID,input.Kind,input.Body,input.AssignmentID,input.RunID,input.WorkspaceID,jsonBytes(input.ArtifactIDs),input.IdempotencyKey,now)
+
+	now:=time.Now().UTC().Format(time.RFC3339Nano)
+	id,err:=randomID("msg")
+	if err!=nil{writeError(w,500,"internal_error","Could not create Agent message.",true);return}
+	tx,err:=s.db.DB.BeginTx(r.Context(),nil)
+	if err!=nil{writeError(w,500,"internal_error","Could not begin durable message transaction.",true);return}
+	defer tx.Rollback()
+	_,err=tx.ExecContext(r.Context(),`INSERT INTO agent_messages(id,from_agent_id,to_agent_id,kind,body,assignment_id,run_id,workspace_id,artifact_ids_json,idempotency_key,created_at)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?)`,id,fromAgentID,input.ToAgentID,input.Kind,input.Body,input.AssignmentID,input.RunID,input.WorkspaceID,jsonBytes(input.ArtifactIDs),input.IdempotencyKey,now)
 	if err!=nil{
 		var existingID string
-		if s.db.DB.QueryRowContext(r.Context(),"SELECT id FROM agent_messages WHERE from_agent_id=? AND idempotency_key=?",fromAgentID,input.IdempotencyKey).Scan(&existingID)==nil{
+		if tx.QueryRowContext(r.Context(),"SELECT id FROM agent_messages WHERE from_agent_id=? AND idempotency_key=?",fromAgentID,input.IdempotencyKey).Scan(&existingID)==nil{
 			writeJSON(w,200,map[string]any{"id":existingID,"idempotent_replay":true});return
 		}
 		writeError(w,409,"message_conflict","Could not create Agent message.",false);return
 	}
-	_=insertAssignmentEvent(s.db.DB,r.Context(),input.AssignmentID,input.RunID,"message:"+id,"agent.message","worker",workerID,map[string]any{"message_id":id,"to_agent_id":input.ToAgentID,"kind":input.Kind})
-	s.recordAudit("worker",workerID,"agent.message_sent",id,map[string]any{"from_agent_id":fromAgentID,"to_agent_id":input.ToAgentID,"kind":input.Kind})
-	writeJSON(w,201,map[string]any{"id":id,"from_agent_id":fromAgentID,"to_agent_id":input.ToAgentID,"kind":input.Kind,"created_at":now})
+	oversightCopies:=0
+	seenCoordinators:=map[string]bool{}
+	for _,target:=range oversightTargets{
+		if seenCoordinators[target.coordinatorID]{continue}
+		seenCoordinators[target.coordinatorID]=true
+		copyID,e:=randomID("msg")
+		if e!=nil{writeError(w,500,"internal_error","Could not create coordinator oversight message.",true);return}
+		oversightKey:=input.IdempotencyKey+":oversight:"+target.teamID
+		oversightBody:="Coordinator oversight copy for Team "+target.teamID+":\n\n"+input.Body
+		_,e=tx.ExecContext(r.Context(),`INSERT INTO agent_messages(id,from_agent_id,to_agent_id,kind,body,assignment_id,run_id,workspace_id,artifact_ids_json,idempotency_key,created_at)
+			VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(from_agent_id,idempotency_key) DO NOTHING`,
+			copyID,fromAgentID,target.coordinatorID,input.Kind,oversightBody,input.AssignmentID,input.RunID,input.WorkspaceID,jsonBytes(input.ArtifactIDs),oversightKey,now)
+		if e!=nil{writeError(w,500,"internal_error","Could not persist coordinator oversight message.",true);return}
+		oversightCopies++
+	}
+	if err=tx.Commit();err!=nil{writeError(w,500,"internal_error","Could not commit durable Agent message.",true);return}
+	_=insertAssignmentEvent(s.db.DB,r.Context(),input.AssignmentID,input.RunID,"message:"+id,"agent.message","worker",workerID,map[string]any{"message_id":id,"to_agent_id":input.ToAgentID,"kind":input.Kind,"coordinator_oversight_copies":oversightCopies})
+	s.recordAudit("worker",workerID,"agent.message_sent",id,map[string]any{"from_agent_id":fromAgentID,"to_agent_id":input.ToAgentID,"kind":input.Kind,"coordinator_oversight_copies":oversightCopies})
+	writeJSON(w,201,map[string]any{"id":id,"from_agent_id":fromAgentID,"to_agent_id":input.ToAgentID,"kind":input.Kind,"coordinator_oversight_copies":oversightCopies,"created_at":now})
 }
 
 func (s *Server) listAgentMessages(w http.ResponseWriter,r *http.Request) {
