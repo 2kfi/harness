@@ -24,17 +24,6 @@ func validWorkArtifactPath(value string) bool {
 	return clean==value&&strings.HasPrefix(clean,"AI_out/")&&clean!="AI_out/.."&&clean!="AI_out/."
 }
 
-func purgeExpiredWorkArtifacts(ctx interface{ Done() <-chan struct{} },db interface{ ExecContext(interfaceContext,string,...any)(sql.Result,error) }) {
-	// The public handlers below perform scoped cleanup with their request context.
-}
-
-type interfaceContext interface {
-	Done() <-chan struct{}
-	Err() error
-	Deadline() (time.Time,bool)
-	Value(any) any
-}
-
 func (s *Server) purgeExpiredWorkArtifacts(r *http.Request) {
 	_,_=s.db.DB.ExecContext(r.Context(),"DELETE FROM work_artifacts WHERE retention_until<>'' AND retention_until<=?",time.Now().UTC().Format(time.RFC3339Nano))
 }
