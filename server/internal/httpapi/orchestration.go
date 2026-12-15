@@ -494,7 +494,11 @@ func (s *Server) startAssignmentRun(w http.ResponseWriter,r *http.Request){
 	workerID:=workerIDFromContext(r);assignmentID:=r.PathValue("id")
 	runID,err:=s.validateAssignmentLease(r.Context(),workerID,assignmentID,input.LeaseToken);if err!=nil{writeError(w,409,"lease_invalid","Assignment lease is invalid or expired.",false);return}
 	now:=time.Now().UTC().Format(time.RFC3339Nano)
-	if input.ComputerID!=""{var count int;if err=s.db.DB.QueryRowContext(r.Context(),"SELECT COUNT(*) FROM managed_computers WHERE id=? AND worker_id=? AND state='running'",input.ComputerID,workerID).Scan(&count);err!=nil||count!=1{writeError(w,403,"computer_not_authorized","The selected Computer is not registered as running on this Worker.",false);return}}
+	if input.ComputerID==""{writeError(w,400,"computer_required","An Assignment must start inside an explicitly registered managed Computer.",false);return}
+	var agentID string
+	if err=s.db.DB.QueryRowContext(r.Context(),"SELECT agent_id FROM work_runs WHERE id=? AND worker_id=?",runID,workerID).Scan(&agentID);err!=nil{writeError(w,404,"run_not_found","Active Assignment run was not found.",false);return}
+	var count int
+	if err=s.db.DB.QueryRowContext(r.Context(),"SELECT COUNT(*) FROM managed_computers WHERE id=? AND worker_id=? AND state='running' AND kind='ephemeral' AND assignment_id=? AND agent_id=?",input.ComputerID,workerID,assignmentID,agentID).Scan(&count);err!=nil||count!=1{writeError(w,403,"computer_not_authorized","The ephemeral Computer is not registered for this Assignment, Agent, and Worker.",false);return}
 	_,err=s.db.DB.ExecContext(r.Context(),"UPDATE work_assignments SET state='running',computer_id=CASE WHEN ?<>'' THEN ? ELSE computer_id END,updated_at=? WHERE id=? AND assigned_worker_id=?",input.ComputerID,input.ComputerID,now,assignmentID,workerID)
 	if err==nil{_,err=s.db.DB.ExecContext(r.Context(),"UPDATE work_runs SET state='running',local_run_id=?,computer_id=CASE WHEN ?<>'' THEN ? ELSE computer_id END,started_at=?,updated_at=? WHERE id=?",input.LocalRunID,input.ComputerID,input.ComputerID,now,now,runID)}
 	if err!=nil{writeError(w,500,"internal_error","Could not start Assignment run.",true);return}
