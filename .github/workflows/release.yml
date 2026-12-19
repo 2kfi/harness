@@ -74,7 +74,7 @@ jobs:
           HARNESS_HOME="$(mktemp -d)" release/harness-linux-x64 --version
           HARNESS_HOME="$(mktemp -d)" release/harness-worker-linux-x64 --version
           HARNESS_HOME="$(mktemp -d)" release/harness-worker-linux-x64 --help
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: node-binaries-${{ matrix.suffix }}
           path: release/*
@@ -154,7 +154,7 @@ jobs:
         if: matrix.suffix == 'linux-x64'
         working-directory: server
         run: ../release/harness-server-linux-x64 --version
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: server-binaries-${{ matrix.suffix }}
           path: release/*
