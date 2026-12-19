@@ -60,6 +60,11 @@ function redactSecrets(value:string,secrets:string[]):string {
   return secrets.reduce((result,secret)=>secret?result.split(secret).join("[REDACTED]"):result,value);
 }
 
+export function redactAssignmentFailureMessage(error:unknown,secrets:string[]):string {
+  const message=error instanceof Error?error.message:"Assignment execution failed.";
+  return redactSecrets(message,secrets).slice(0,1000);
+}
+
 function redactToolArguments(args:Record<string,unknown>,secrets:string[]):Record<string,unknown>{
   const visit=(value:unknown):unknown=>{
     if(typeof value==="string")return redactSecrets(value,secrets);
@@ -404,7 +409,6 @@ export async function startWorkerAssignmentAgent(options:WorkerAssignmentAgentOp
         if(controller.signal.aborted) throw controller.signal.reason??new Error("Assignment execution was cancelled.");
         await client.uploadArtifact(assignment.id,assignment.lease_token,artifact);
       }
-      for(let i=0;i<secretValues.length;i++) secretValues[i]="";
       await client.complete(assignment.id,assignment.lease_token,{
         text:result.text,
         tool_calls:result.toolCalls,
@@ -419,7 +423,7 @@ export async function startWorkerAssignmentAgent(options:WorkerAssignmentAgentOp
       }
     }catch(error){
       if(!(error instanceof AssignmentApprovalRequestedError)){
-        const message=error instanceof Error?error.message:"Assignment execution failed.";
+        const message=redactAssignmentFailureMessage(error,secretValues);
         const typedCode=error instanceof Error && "code" in error && typeof error.code==="string"
           ?error.code:undefined;
         const code=typedCode??(message.includes("model snapshot")?"MODEL_SNAPSHOT_MISMATCH":

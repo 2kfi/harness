@@ -117,12 +117,23 @@ func TestWorkAssignmentClaimLeaseEventAndArtifactLifecycle(t *testing.T) {
 		t.Fatalf("duplicate Worker event was not idempotent: count=%d err=%v",eventCount,err)
 	}
 
+	// Completion metadata is not an upload mechanism. A Worker cannot create a
+	// durable artifact record without uploading bytes through the verified endpoint.
 	response,payload=requestJSON(t,client,server.URL+"/v1/worker/assignments/"+assignmentID+"/complete",http.MethodPost,map[string]any{
 		"lease_token":leaseToken,
 		"result":map[string]any{"summary":"No critical issues found in the test fixture.","findings":0},
-		"artifacts":[]any{map[string]any{"name":"audit-report.md","media_type":"text/markdown","relative_path":"reports/audit-report.md","checksum_sha256":"abc123","size_bytes":512}},
+		"artifacts":[]any{map[string]any{"name":"audit-report.md","media_type":"text/markdown","relative_path":"AI_out/audit-report.md","checksum_sha256":strings.Repeat("0",64),"size_bytes":512}},
 	},nil,"",worker.credential)
-	if response.StatusCode!=http.StatusOK||payload["state"]!="succeeded" { t.Fatalf("complete Assignment: status=%d body=%v",response.StatusCode,payload) }
+	if response.StatusCode!=http.StatusConflict { t.Fatalf("phantom artifact metadata must be rejected: status=%d body=%v",response.StatusCode,payload) }
+	var phantomArtifacts int
+	if err:=db.DB.QueryRow("SELECT COUNT(*) FROM work_artifacts WHERE assignment_id=?",assignmentID).Scan(&phantomArtifacts);err!=nil||phantomArtifacts!=0 {
+		t.Fatalf("completion metadata must not create phantom artifact records: count=%d err=%v",phantomArtifacts,err)
+	}
+	response,payload=requestJSON(t,client,server.URL+"/v1/worker/assignments/"+assignmentID+"/complete",http.MethodPost,map[string]any{
+		"lease_token":leaseToken,
+		"result":map[string]any{"summary":"No critical issues found in the test fixture.","findings":0},
+	},nil,"",worker.credential)
+	if response.StatusCode!=http.StatusOK||payload["state"]!="succeeded" { t.Fatalf("complete Assignment after rejecting unverified metadata: status=%d body=%v",response.StatusCode,payload) }
 
 	response,payload=orchestrationAdminRequest(t,client,server.URL,admin,"/v1/admin/work-assignments",http.MethodGet,map[string]any{})
 	if response.StatusCode!=http.StatusOK { t.Fatalf("list Assignments: status=%d body=%v",response.StatusCode,payload) }

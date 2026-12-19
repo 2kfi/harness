@@ -1052,15 +1052,33 @@ func (s *Server) completeAssignment(w http.ResponseWriter,r *http.Request){
 	if decodeJSON(r,&input,64*1024)!=nil||len(input.Result)>64||len(input.Artifacts)>100{writeError(w,400,"invalid_completion","A bounded result and artifact list are required.",false);return}
 	workerID:=workerIDFromContext(r);assignmentID:=r.PathValue("id")
 	runID,err:=s.validateAssignmentLease(r.Context(),workerID,assignmentID,input.LeaseToken);if err!=nil{writeError(w,409,"lease_invalid","Assignment lease is invalid or expired.",false);return}
-	for _,artifact:=range input.Artifacts{clean:=path.Clean(artifact.RelativePath);if requireText(artifact.Name,200,"artifact.name")!=nil||artifact.MediaType==""||len(artifact.MediaType)>128||artifact.RelativePath==""||path.IsAbs(artifact.RelativePath)||clean=="."||clean==".."||strings.HasPrefix(clean,"../")||clean!=artifact.RelativePath||artifact.Size<0||artifact.Size>1<<40||len(artifact.Checksum)>128{writeError(w,400,"invalid_artifact","Artifact metadata must use a safe workspace-relative path and bounded metadata.",false);return}}
+	for _,artifact:=range input.Artifacts{
+		if requireText(artifact.Name,200,"artifact.name")!=nil||strings.ContainsAny(artifact.Name,"/\\\\\r\n\x00")||!validWorkArtifactPath(artifact.RelativePath)||artifact.MediaType==""||len(artifact.MediaType)>128||artifact.Size<0||artifact.Size>maxWorkArtifactBytes||len(artifact.Checksum)!=64{
+			writeError(w,400,"invalid_artifact","Artifact metadata must match a verified AI_out upload.",false);return
+		}
+	}
 	now:=time.Now().UTC().Format(time.RFC3339Nano);tx,err:=s.db.DB.BeginTx(r.Context(),nil);if err!=nil{writeError(w,500,"internal_error","Could not begin completion transaction.",true);return};defer tx.Rollback()
+	// Older clients may include artifact metadata in the completion request. Treat
+	// it as a consistency assertion only: the bytes must already exist in the
+	// artifact blob table and the metadata must belong to this exact Run/Worker.
+	// Artifact creation is exclusively performed by the checksum-verified upload API.
+	for _,artifact:=range input.Artifacts{
+		var uploaded int
+		err=tx.QueryRowContext(r.Context(),
+			"SELECT COUNT(*) FROM work_artifacts a "+
+			"JOIN work_artifact_blobs b ON b.artifact_id=a.id "+
+			"WHERE a.assignment_id=? AND a.run_id=? AND a.worker_id=? AND a.name=? "+
+			"AND a.media_type=? AND a.relative_path=? AND a.checksum_sha256=? "+
+			"AND a.size_bytes=? AND a.state='available'",
+			assignmentID,runID,workerID,artifact.Name,artifact.MediaType,artifact.RelativePath,strings.ToLower(artifact.Checksum),artifact.Size).Scan(&uploaded)
+		if err!=nil{writeError(w,500,"internal_error","Could not verify uploaded artifact metadata.",true);return}
+		if uploaded==0{writeError(w,409,"artifact_not_uploaded","Completion referenced an artifact that was not uploaded and verified for this Run.",false);return}
+	}
 	result,updateErr:=tx.ExecContext(r.Context(),"UPDATE work_assignments SET state='succeeded',lease_token_hash='',lease_expires_at='',result_json=?,updated_at=? WHERE id=? AND assigned_worker_id=? AND state IN ('claimed','running') AND lease_token_hash=? AND lease_expires_at>?",jsonBytes(input.Result),now,assignmentID,workerID,hashSecret(input.LeaseToken),now)
 	if updateErr!=nil{writeError(w,500,"internal_error","Could not complete Assignment.",true);return}
 	changed,_:=result.RowsAffected()
 	if changed!=1{writeError(w,409,"lease_invalid","Assignment has already transitioned or its lease is no longer active.",false);return}
 	if _,err=tx.ExecContext(r.Context(),"UPDATE work_runs SET state='completed',result_json=?,finished_at=?,updated_at=? WHERE id=?",jsonBytes(input.Result),now,now,runID);err!=nil{writeError(w,500,"internal_error","Could not complete run history.",true);return}
-	for _,artifact:=range input.Artifacts{id,_:=randomID("art");_,err=tx.ExecContext(r.Context(),`INSERT INTO work_artifacts(id,assignment_id,run_id,worker_id,name,media_type,relative_path,checksum_sha256,size_bytes,provenance_json,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
-		id,assignmentID,runID,workerID,artifact.Name,artifact.MediaType,artifact.RelativePath,artifact.Checksum,artifact.Size,jsonBytes(map[string]any{"worker_id":workerID,"run_id":runID}),now);if err!=nil{writeError(w,500,"internal_error","Could not record artifact metadata.",true);return}}
 	var artifactCount int
 	if err=tx.QueryRowContext(r.Context(),"SELECT COUNT(*) FROM work_artifacts WHERE assignment_id=?",assignmentID).Scan(&artifactCount);err!=nil{writeError(w,500,"internal_error","Could not count Assignment artifacts.",true);return}
 	_,_=tx.ExecContext(r.Context(),"UPDATE resource_reservations SET status='released',released_at=? WHERE assignment_id=? AND status='active'",now,assignmentID)

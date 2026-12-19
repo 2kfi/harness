@@ -7,10 +7,19 @@ import { collectAIOutArtifacts } from "../src/worker/artifact-collector.js";
 import type { HarnessConfig } from "../src/config.js";
 import { sanitizeToolCallsForHistory,type AgentRunResult } from "../src/agent/runtime.js";
 import type { ComputerRecord } from "../src/worker/computers/types.js";
-import { startWorkerAssignmentAgent } from "../src/worker/assignment-agent.js";
+import { redactAssignmentFailureMessage,startWorkerAssignmentAgent } from "../src/worker/assignment-agent.js";
 import type { ServerAssignment } from "../src/worker/assignment-client.js";
 
 const fakeCredential="fake-kaggle-token-never-log";
+
+test("Assignment failure messages redact resolved workload credentials before persistence",()=>{
+  const message=redactAssignmentFailureMessage(
+    new Error("Container initialization failed with credential "+fakeCredential),
+    [fakeCredential],
+  );
+  assert.equal(message,"Container initialization failed with credential [REDACTED]");
+  assert.ok(!message.includes(fakeCredential));
+});
 
 function assignment():ServerAssignment {
   return {
