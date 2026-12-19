@@ -1222,7 +1222,7 @@ export async function startClientTUI(api: WorkerApiClient, options: ClientTUIOpt
         startServerLogin();
         return;
       }
-      if (key.name === "r") {
+      if (key.name === "r" && !key.shift) {
         void refreshOperatorView();
         return;
       }
