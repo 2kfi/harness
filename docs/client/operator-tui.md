@@ -30,6 +30,8 @@ In an operator view, press `L` and enter your Server account credentials. The pa
 | L | Sign in to the Server |
 | A | Start Worker model assignment in Models; start approval flow in Approvals |
 | D | Start approval denial in Approvals |
+| C | In Activity, select a non-terminal Assignment and confirm cancellation |
+| Shift+R | In Activity, select a blocked Assignment and confirm requeue |
 | Y | Confirm an approval decision or Assignment submission |
 | N | Create an Assignment in Activity; cancel a staged action in selection/confirmation dialogs |
 | U | Sign out in Settings |
@@ -53,6 +55,6 @@ Missing telemetry is labelled unavailable, missing individual measurements remai
 
 ## Current integration dependencies
 
-The operator client consumes PR2/PR3 APIs already on the Harness 2.0 integration branch, and PR5 workforce APIs from `docs/protocol/workforce-orchestration-v1.md`. PR5 must be integrated before its screens can be validated against a live Server.
+The operator client consumes PR2/PR3 APIs and PR5 workforce APIs from `docs/protocol/workforce-orchestration-v1.md`. Agent, Team, Workspace, Assignment, Computer, Message, Approval, and Activity screens use Server-backed records. Activity supports administrator-only Assignment creation, cancellation of non-terminal Assignments, and requeueing of blocked Assignments. Both lifecycle actions require a second confirmation in the TUI; the Server remains authoritative for authorization, state transitions, audit history, and resource release.
 
 Computer lifecycle controls remain read-only because the current Computer API exposes listing and Worker registration, not administrative start/stop/reset/remove. Activity is refreshed from bounded HTTP snapshots because the Server does not yet expose resumable Activity SSE. Per-Agent conversation/session routing and Admin message replies/acknowledgements are not exposed by the current API. Team communication-policy metadata is visible but not editable in this TUI. Workspace read/write grant details and materialization actions remain limited to the fields and operations currently returned by the Server. No UI-only substitute is provided.
