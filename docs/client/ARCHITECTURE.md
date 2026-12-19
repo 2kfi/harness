@@ -85,6 +85,7 @@ Worker run recovery is unchanged: the client remembers the last run ID per Worke
 
 - Model assignment is shown only to authenticated administrator sessions. The TUI calls the existing Server model-assignment endpoint; the Server rechecks authorization and publishes desired state. The view distinguishes desired from applied profile revision.
 - Approval decisions are limited to administrator sessions and require an explicit confirmation. The Server records the human decision. Approval is not a Worker permission grant; the Worker rechecks local policy when executing the operation.
+- Assignment cancellation and blocked-Assignment requeue are administrator-only Activity actions. The TUI requires an explicit confirmation and calls the PR5 Server endpoints; the Server owns terminal transitions, audit records, and resource release.
 - Assignment creation is available from Activity to administrator sessions. The client creates a unique idempotency key per explicit submission; the Server validates the Agent/Team target, Workspace access and policy tier, and owns placement and execution. Protected policy work enters the Server approval flow.
 - The TUI never requests, displays, or stores provider credentials or Secret values.
 

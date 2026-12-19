@@ -183,6 +183,26 @@ export class ServerApiClient {
     return this.post<JsonObject>("/v1/admin/work-assignments", body, signal);
   }
 
+  async cancelWorkAssignment(assignmentId: string, signal?: AbortSignal): Promise<JsonObject> {
+    this.requireAdministrator();
+    if (!assignmentId.trim()) throw new Error("A Work Assignment ID is required.");
+    return this.post<JsonObject>(
+      "/v1/admin/work-assignments/" + encodeURIComponent(assignmentId) + "/cancel",
+      {},
+      signal,
+    );
+  }
+
+  async resumeBlockedAssignment(assignmentId: string, signal?: AbortSignal): Promise<JsonObject> {
+    this.requireAdministrator();
+    if (!assignmentId.trim()) throw new Error("A Work Assignment ID is required.");
+    return this.post<JsonObject>(
+      "/v1/admin/work-assignments/" + encodeURIComponent(assignmentId) + "/resume",
+      {},
+      signal,
+    );
+  }
+
   async decideApproval(
     approvalId: string,
     decision: "approve" | "deny",

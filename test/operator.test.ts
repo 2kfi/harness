@@ -86,7 +86,8 @@ test("operator view shows an explicit disconnected state without reusing cached 
   const page = await loadOperatorPage(api, "agents");
   assert.equal(page.status, "offline");
   assert.equal(page.rows.length, 1);
-  assert.match(page.notice ?? "", /PR5 owns the workforce endpoints/);
+  assert.match(page.notice ?? "", /Server|sign in|unreachable/i);
+  assert.doesNotMatch(page.notice ?? "", /PR5 owns the workforce endpoints/);
 });
 
 test("operator page layout wraps lines to narrow terminal widths", () => {
@@ -224,4 +225,64 @@ test("Approvals view resolves the related Worker, Node and Computer from real As
   assert.match(output, /Worker wrk_1/);
   assert.match(output, /Node node_1/);
   assert.match(output, /Computer Reviewer Computer/);
+});
+
+
+test("PR5 Agent, Team, Workspace, Assignment, Message and Activity views consume Server records", async () => {
+  const fetchImpl: typeof fetch = async input => {
+    const url = new URL(String(input));
+    if (url.pathname === "/v1/auth/login") {
+      return json({ user: { id: "usr_1", username: "admin", role: "administrator", csrf_token: "csrf" } },
+        { "set-cookie": "harness_server_session=operator-session; Path=/; HttpOnly" });
+    }
+    if (url.pathname === "/v1/admin/agents") {
+      return json({ agents: [{ id: "agt_1", name: "James", role: "Security Engineer", state: "active", kind: "permanent", home_node_id: "node_debnet" }] });
+    }
+    if (url.pathname === "/v1/admin/teams") {
+      return json({ teams: [{ id: "tem_1", name: "Security Team", purpose: "Review code", coordinator_agent_id: "agt_1", agent_ids: ["agt_1"], workspace_ids: ["wsp_1"] }] });
+    }
+    if (url.pathname === "/v1/admin/workspaces") {
+      return json({ workspaces: [{ id: "wsp_1", name: "llm-pico", description: "Security review", resources: [
+        { id: "res_1", kind: "git_repository", name: "llm-pico", source: "https://github.com/2kfi/llm-pico.git", revision: "main", access_mode: "read_write", materialization: "git_clone" },
+      ] }] });
+    }
+    if (url.pathname === "/v1/admin/work-assignments") {
+      return json({ assignments: [{
+        id: "asgn_1", title: "Audit llm-pico", agent_id: "agt_1", workspace_id: "wsp_1",
+        assigned_worker_id: "wrk_debnet", state: "running", policy_tier: "restricted",
+        attempt: 1, max_attempts: 2, placement_reason: "Best local resource match",
+      }] });
+    }
+    if (url.pathname === "/v1/admin/computers") {
+      return json({ computers: [{ id: "cmp_1", name: "James Task Computer", state: "running", kind: "ephemeral_task", agent_id: "agt_1" }] });
+    }
+    if (url.pathname === "/v1/admin/messages") {
+      return json({ messages: [{ id: "msg_1", from_agent_name: "James", to_agent_name: "Reviewer", kind: "help_request", body: "Please review the auth changes.", created_at: "2026-12-19T10:00:00Z" }] });
+    }
+    if (url.pathname === "/v1/admin/audit") {
+      return json({ events: [{ action: "assignment.created", actor_id: "operator", target: "asgn_1", created_at: "2026-12-19T10:00:00Z" }] });
+    }
+    if (url.pathname === "/v1/admin/activity") {
+      return json({ events: [{ type: "assignment.claimed", actor_id: "wrk_debnet", assignment_id: "asgn_1", created_at: "2026-12-19T10:01:00Z", payload: { placement_reason: "Best local resource match" } }] });
+    }
+    return json({ error: { code: "not_found", message: "unexpected route " + url.pathname } });
+  };
+  const api = new ServerApiClient({ baseUrl: "https://harness.example", fetchImpl });
+  await api.login("admin", "password");
+  const agents = await loadOperatorPage(api, "agents");
+  assert.match(agents.rows.join("\n"), /James/);
+  assert.match(agents.rows.join("\n"), /Audit llm-pico/);
+  const teams = await loadOperatorPage(api, "teams");
+  assert.match(teams.rows.join("\n"), /Security Team/);
+  assert.match(teams.rows.join("\n"), /James/);
+  const projects = await loadOperatorPage(api, "projects");
+  assert.match(projects.rows.join("\n"), /llm-pico/);
+  assert.match(projects.rows.join("\n"), /git_repository/);
+  const messages = await loadOperatorPage(api, "messages");
+  assert.match(messages.rows.join("\n"), /Please review the auth changes/);
+  const activity = await loadOperatorPage(api, "activity");
+  assert.match(activity.rows.join("\n"), /assignment.created/);
+  assert.match(activity.rows.join("\n"), /assignment.claimed/);
+  assert.match(activity.rows.join("\n"), /C to cancel/);
+  assert.match(activity.rows.join("\n"), /Shift\+R to resume/);
 });
