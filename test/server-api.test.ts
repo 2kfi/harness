@@ -186,3 +186,63 @@ test("Assignment creation validates target exclusivity and attempt bounds before
   assert.equal(postCount, 0);
 });
 
+
+
+test("Assignment cancel and resume actions use the authenticated, CSRF-protected admin API", async () => {
+  const calls: Array<{ path: string; method: string; cookie: string | null; csrf: string | null }> = [];
+  const fetchImpl: typeof fetch = async (input, init = {}) => {
+    const url = new URL(String(input));
+    const headers = new Headers(init.headers);
+    calls.push({
+      path: url.pathname,
+      method: init.method ?? "GET",
+      cookie: headers.get("cookie"),
+      csrf: headers.get("x-csrf-token"),
+    });
+    if (url.pathname === "/v1/auth/login") {
+      return response({
+        user: { id: "usr_1", username: "admin", role: "administrator", csrf_token: "csrf-life" },
+      }, 200, { "set-cookie": "harness_server_session=lifecycle-session; Path=/; HttpOnly" });
+    }
+    if (url.pathname.endsWith("/cancel")) return response({ id: "asgn_1", state: "cancelled" });
+    if (url.pathname.endsWith("/resume")) return response({ id: "asgn_2", state: "queued" });
+    return response({ error: { code: "not_found", message: "not found" } }, 404);
+  };
+  const api = new ServerApiClient({ baseUrl: "https://harness.example", fetchImpl });
+  await api.login("admin", "password");
+  assert.equal((await api.cancelWorkAssignment("asgn_1")).state, "cancelled");
+  assert.equal((await api.resumeBlockedAssignment("asgn_2")).state, "queued");
+  assert.deepEqual(calls.slice(1), [
+    {
+      path: "/v1/admin/work-assignments/asgn_1/cancel",
+      method: "POST",
+      cookie: "harness_server_session=lifecycle-session",
+      csrf: "csrf-life",
+    },
+    {
+      path: "/v1/admin/work-assignments/asgn_2/resume",
+      method: "POST",
+      cookie: "harness_server_session=lifecycle-session",
+      csrf: "csrf-life",
+    },
+  ]);
+});
+
+test("non-administrators cannot cancel or resume Assignments", async () => {
+  let calls = 0;
+  const fetchImpl: typeof fetch = async (input, init = {}) => {
+    calls++;
+    const url = new URL(String(input));
+    if (url.pathname === "/v1/auth/login") {
+      return response({
+        user: { id: "usr_2", username: "viewer", role: "operator", csrf_token: "csrf-viewer" },
+      }, 200, { "set-cookie": "harness_server_session=viewer-session; Path=/; HttpOnly" });
+    }
+    return response({ ok: true });
+  };
+  const api = new ServerApiClient({ baseUrl: "https://harness.example", fetchImpl });
+  await api.login("viewer", "password");
+  await assert.rejects(api.cancelWorkAssignment("asgn_1"), /administrator/);
+  await assert.rejects(api.resumeBlockedAssignment("asgn_1"), /administrator/);
+  assert.equal(calls, 1, "unauthorized lifecycle actions must be rejected before HTTP requests");
+});
