@@ -50,7 +50,9 @@ type OperatorAction =
   | { kind: "approval-confirm"; approval: JsonObject; decision: "approve" | "deny" }
   | { kind: "assignment-text"; field: "title" | "instructions"; value: string; draft: AssignmentDraft }
   | { kind: "assignment-select"; stage: "target" | "workspace" | "policy"; items: JsonObject[]; selected: number; draft: AssignmentDraft }
-  | { kind: "assignment-confirm"; draft: AssignmentDraft };
+  | { kind: "assignment-confirm"; draft: AssignmentDraft }
+  | { kind: "assignment-lifecycle-select"; action: "cancel" | "resume"; items: JsonObject[]; selected: number }
+  | { kind: "assignment-lifecycle-confirm"; action: "cancel" | "resume"; assignment: JsonObject };
 
 const SPIN = ["◐", "◓", "◑", "◒"];
 const HELP = [
@@ -69,7 +71,7 @@ const HELP = [
   "",
   "Enter sends · Ctrl+J inserts a newline · ↑/↓ prompt history · PgUp/PgDn scroll",
   "Ctrl+O navigation · 1–9, 0, - select view · L sign in to Server",
-  "Models: A assign model · Approvals: A approve / D deny · Activity: N new Assignment",
+  "Models: A assign model · Approvals: A/D decide · Activity: N create · C cancel · Shift+R resume",
 ];
 
 export async function startClientTUI(api: WorkerApiClient, options: ClientTUIOptions = {}): Promise<void> {
@@ -256,11 +258,24 @@ export async function startClientTUI(api: WorkerApiClient, options: ClientTUIOpt
         output.push("Policy: " + draft.policyTier + " · max attempts " + draft.maxAttempts);
         output.push("");
         output.push("Press Y to submit, or Esc/N to cancel.");
-      } else if (operatorAction.kind === "node-select" || operatorAction.kind === "model-worker" || operatorAction.kind === "model-profile" || operatorAction.kind === "approval-select" || operatorAction.kind === "assignment-select") {
+      } else if (operatorAction.kind === "assignment-lifecycle-confirm") {
+        const assignment = operatorAction.assignment;
+        output.push((operatorAction.action === "cancel" ? "CANCEL" : "RESUME") + " ASSIGNMENT?");
+        output.push("Title: " + safeActionText(stringField(assignment, "title") ?? "Untitled Assignment"));
+        output.push("ID: " + (stringField(assignment, "id") ?? "unknown"));
+        output.push("State: " + (stringField(assignment, "state") ?? "unknown"));
+        output.push("Worker: " + (stringField(assignment, "assigned_worker_id") ?? "unassigned"));
+        output.push("");
+        output.push(operatorAction.action === "cancel"
+          ? "This stops the current Assignment and records a cancellation. Press Y to confirm."
+          : "This requeues the blocked Assignment for Worker scheduling. Press Y to confirm.");
+        output.push("Esc/N cancels this dialog.");
+      } else if (operatorAction.kind === "node-select" || operatorAction.kind === "model-worker" || operatorAction.kind === "model-profile" || operatorAction.kind === "approval-select" || operatorAction.kind === "assignment-select" || operatorAction.kind === "assignment-lifecycle-select") {
         const title = operatorAction.kind === "node-select" ? "Choose a Node"
           : operatorAction.kind === "model-worker" ? "Choose the target Worker"
           : operatorAction.kind === "model-profile" ? "Choose the Model Profile to assign"
           : operatorAction.kind === "approval-select" ? "Choose the Approval request"
+          : operatorAction.kind === "assignment-lifecycle-select" ? "Choose the Assignment to " + operatorAction.action
           : operatorAction.stage === "target" ? "Choose an Agent or Team"
           : operatorAction.stage === "workspace" ? "Choose an optional Workspace"
           : "Choose the Assignment policy tier";
@@ -273,6 +288,8 @@ export async function startClientTUI(api: WorkerApiClient, options: ClientTUIOpt
           const id = stringField(item, "id") ?? (item["_none"] === true ? "optional" : "ID unavailable");
           const stateText = operatorAction.kind === "approval-select"
             ? " · " + (stringField(item, "operation") ?? "operation") + " · " + (stringField(item, "status") ?? "unknown")
+            : operatorAction.kind === "assignment-lifecycle-select"
+              ? " · " + (stringField(item, "state") ?? "unknown") + " · " + (stringField(item, "assigned_worker_id") ?? "unassigned")
             : operatorAction.kind === "node-select"
               ? " · " + (stringField(item, "status") ?? (item["online"] === true ? "online" : "offline"))
               : operatorAction.kind === "assignment-select" && operatorAction.stage === "target"
@@ -608,6 +625,54 @@ export async function startClientTUI(api: WorkerApiClient, options: ClientTUIOpt
     render();
   }
 
+  async function beginAssignmentLifecycleAction(action: "cancel" | "resume"): Promise<void> {
+    if (!serverApi) return;
+    try {
+      serverApi.requireAdministrator();
+      const assignments = await serverApi.list<JsonObject>("/v1/admin/work-assignments?limit=100", "assignments");
+      const candidates = assignments.filter(item => action === "cancel"
+        ? !["succeeded", "failed", "cancelled", "expired"].includes(String(item["state"] ?? ""))
+        : item["state"] === "blocked");
+      if (!candidates.length) {
+        operatorNotice = action === "cancel"
+          ? "No non-terminal Assignments are available to cancel."
+          : "No blocked Assignments are available to resume.";
+        render();
+        return;
+      }
+      operatorAction = { kind: "assignment-lifecycle-select", action, items: candidates, selected: 0 };
+      operatorNotice = "";
+    } catch (error) {
+      operatorNotice = errorMessage(error);
+    }
+    render();
+  }
+
+  async function applyAssignmentLifecycleAction(action: "cancel" | "resume", assignment: JsonObject): Promise<void> {
+    if (!serverApi) return;
+    const id = stringField(assignment, "id");
+    if (!id) {
+      operatorAction = undefined;
+      operatorNotice = "The selected Assignment has no stable ID.";
+      render();
+      return;
+    }
+    operatorAction = undefined;
+    try {
+      const result = action === "cancel"
+        ? await serverApi.cancelWorkAssignment(id)
+        : await serverApi.resumeBlockedAssignment(id);
+      const state = stringField(result, "state") ?? (action === "cancel" ? "cancelled" : "queued");
+      status = action === "cancel" ? "Assignment cancelled" : "Assignment resumed";
+      operatorNotice = "Assignment " + id + " is now " + state + ". The Server remains authoritative for scheduling.";
+      add("system", "Assignment " + id + " · " + state + " by the operator.");
+      await refreshOperatorView();
+    } catch (error) {
+      operatorNotice = errorMessage(error);
+    }
+    render();
+  }
+
   async function beginApprovalDecision(decision: "approve" | "deny"): Promise<void> {
     if (!serverApi) return;
     try {
@@ -687,6 +752,13 @@ export async function startClientTUI(api: WorkerApiClient, options: ClientTUIOpt
       if (!approval) { operatorNotice = "No approval is selected."; operatorAction = undefined; render(); return; }
       operatorAction = { kind: "approval-confirm", approval, decision: action.decision };
       render();
+      return;
+    }
+    if (action.kind === "assignment-lifecycle-select") {
+      const assignment = action.items[action.selected];
+      if (!assignment) { operatorNotice = "No Assignment is selected."; operatorAction = undefined; render(); return; }
+      operatorAction = { kind: "assignment-lifecycle-confirm", action: action.action, assignment };
+      render();
     }
   }
 
@@ -694,6 +766,10 @@ export async function startClientTUI(api: WorkerApiClient, options: ClientTUIOpt
     if (!operatorAction || !serverApi) return;
     if (operatorAction.kind === "assignment-confirm") {
       await submitAssignmentDraft(operatorAction.draft);
+      return;
+    }
+    if (operatorAction.kind === "assignment-lifecycle-confirm") {
+      await applyAssignmentLifecycleAction(operatorAction.action, operatorAction.assignment);
       return;
     }
     if (operatorAction.kind !== "approval-confirm") return;
@@ -720,7 +796,8 @@ export async function startClientTUI(api: WorkerApiClient, options: ClientTUIOpt
   function moveActionSelection(delta: number): void {
     if (!operatorAction) return;
     if (operatorAction.kind === "approval-confirm" || operatorAction.kind === "node-detail" ||
-      operatorAction.kind === "assignment-text" || operatorAction.kind === "assignment-confirm") return;
+      operatorAction.kind === "assignment-text" || operatorAction.kind === "assignment-confirm" ||
+      operatorAction.kind === "assignment-lifecycle-confirm") return;
     const total = operatorAction.items.length;
     const selected = (operatorAction.selected + delta + total) % total;
     operatorAction = { ...operatorAction, selected };
@@ -1179,6 +1256,12 @@ export async function startClientTUI(api: WorkerApiClient, options: ClientTUIOpt
         return;
       } else if (activeView === "activity" && key.name === "n") {
         void beginAssignmentCreation();
+        return;
+      } else if (activeView === "activity" && key.name === "c") {
+        void beginAssignmentLifecycleAction("cancel");
+        return;
+      } else if (activeView === "activity" && key.name === "r" && key.shift) {
+        void beginAssignmentLifecycleAction("resume");
         return;
       } else if (key.name === "?" ) {
         add("system", HELP.join("\n"));
