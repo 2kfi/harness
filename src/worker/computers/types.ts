@@ -22,6 +22,8 @@ export interface ComputerRecord {
   rootless: true;
   /** Variable names only; values are never persisted in Computer metadata. */
   requiredSecretEnvironmentKeys?: string[];
+  /** Stable persistent Agent Computer whose home is mounted read/write at /agent-home for task Computers. */
+  agentHomeComputerID?: string;
 }
 
 export interface CreateComputerInput {
@@ -31,6 +33,8 @@ export interface CreateComputerInput {
   resources?: Partial<ComputerResources>;
   /** One-run workload credentials. Accepted only for disposable task Computers. */
   secrets?: Record<string,string>;
+  /** Existing persistent Agent Computer ID; never accepts a host path. */
+  agentHomeComputerID?: string;
   /** No caller-supplied host path, mount, runtime option, or Docker argument is accepted. */
 }
 
@@ -50,6 +54,8 @@ export interface ComputerCommandResult {
 
 export interface ComputerCommandExecutor {
   runCommand(input: ComputerCommand): Promise<ComputerCommandResult>;
+  /** Optional fixed operation support for authorized secret-bearing task Computers. */
+  runWorkloadOperation?(input:ComputerWorkloadOperationInput):Promise<ComputerWorkloadOperationResult>;
 }
 
 export type ComputerWorkloadOperation = "kaggle_dataset_download" | "kaggle_competition_download";
@@ -85,6 +91,8 @@ export interface ContainerRuntime {
   stop(containerId: string, timeoutSeconds: number): Promise<void>;
   remove(containerId: string, force?: boolean): Promise<void>;
   inspect(containerId: string): Promise<{id:string;running:boolean;image:string}>;
+  /** Lists containers carrying the Harness managed label, including stopped containers. */
+  listManaged?():Promise<string[]>;
   exec(containerId: string,args: string[],options:{cwd:string;timeoutMs:number;signal?:AbortSignal}):Promise<ComputerCommandResult>;
 }
 

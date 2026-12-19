@@ -64,6 +64,10 @@ export class DockerCLIRuntime implements ContainerRuntime {
     return this.run(["create",...args],{timeoutMs:60000});
   }
   async start(containerId:string):Promise<void> { await this.run(["start",containerId],{timeoutMs:30000}); }
+  async listManaged():Promise<string[]> {
+    const raw=await this.run(["ps","--all","--filter","label=com.2kfi.harness.managed=true","--format","{{.Names}}"],{timeoutMs:15000});
+    return raw.split("\n").map(value=>value.trim()).filter(Boolean);
+  }
   async stop(containerId:string,timeoutSeconds:number):Promise<void> {
     await this.run(["stop","--time",String(timeoutSeconds),containerId],{timeoutMs:(timeoutSeconds+10)*1000});
   }
@@ -185,6 +189,59 @@ export class ManagedComputerManager implements ComputerManager,ComputerCommandEx
     if((this.options.requireRootless ?? true) && !info.rootless) {
       throw new ComputerRuntimeError("ROOTLESS_RUNTIME_REQUIRED","Managed computers require a rootless Docker daemon; no workload container will be started on a rootful daemon.");
     }
+
+    // A Worker process may have died while a task Computer still held workload
+    // credentials. Never resume an old task container after a process restart:
+    // tear it down and delete its task workspace before accepting new work.
+    // Persistent Agent Computers are identity storage and are reconciled, not purged.
+    const knownPersistentContainers=new Set<string>();
+    const files=await fs.readdir(this.metadataDirectory);
+    for(const file of files){
+      if(!file.endsWith(".json"))continue;
+      const id=file.slice(0,-5);
+      const record=await this.readRecord(id);
+      const containerName="harness-"+record.id;
+      if(record.kind==="persistent_agent")knownPersistentContainers.add(containerName);
+      if(record.kind==="ephemeral_task"){
+        try{await this.runtime.stop(containerName,5);}
+        catch(error){if(!isMissingContainer(error))throw new ComputerRuntimeError("COMPUTER_ORPHAN_CLEANUP_FAILED","Could not stop an orphaned disposable Computer; Worker startup is blocked.");}
+        try{await this.runtime.remove(containerName,true);}
+        catch(error){if(!isMissingContainer(error))throw new ComputerRuntimeError("COMPUTER_ORPHAN_CLEANUP_FAILED","Could not remove an orphaned disposable Computer; Worker startup is blocked.");}
+        this.activeSecretValues.delete(record.id);
+        try{
+          await fs.rm(this.metadataPath(record.id),{force:true});
+          await fs.rm(record.workspacePath,{recursive:true,force:true});
+        }catch{
+          throw new ComputerRuntimeError("COMPUTER_ORPHAN_CLEANUP_FAILED","Could not remove orphaned task metadata or workspace; Worker startup is blocked.");
+        }
+        continue;
+      }
+
+      try{
+        const runtimeState=await this.runtime.inspect(containerName);
+        record.state=runtimeState.running?"running":"stopped";
+      }catch(error){
+        if(!isMissingContainer(error))throw new ComputerRuntimeError("COMPUTER_RECONCILIATION_FAILED","Could not reconcile a persistent Agent Computer; Worker startup is blocked.");
+        record.state="stopped";
+      }
+      record.updatedAt=new Date().toISOString();
+      await this.writeRecord(record);
+    }
+
+    // Also remove labeled containers whose metadata record was never committed
+    // (for example, a process crash between docker create and writing metadata).
+    // Such containers cannot represent a durable Agent Computer and must not be
+    // left running outside the verified Computer registry.
+    if(this.runtime.listManaged){
+      let managedNames:string[];
+      try{managedNames=await this.runtime.listManaged();}
+      catch{throw new ComputerRuntimeError("COMPUTER_RECONCILIATION_FAILED","Could not inventory managed containers; Worker startup is blocked.");}
+      for(const name of managedNames){
+        if(!/^harness-cmp_[a-f0-9-]{16,40}$/.test(name)||knownPersistentContainers.has(name))continue;
+        try{await this.runtime.stop(name,5);}catch(error){if(!isMissingContainer(error))throw new ComputerRuntimeError("COMPUTER_ORPHAN_CLEANUP_FAILED","Could not stop an unregistered managed container; Worker startup is blocked.");}
+        try{await this.runtime.remove(name,true);}catch(error){if(!isMissingContainer(error))throw new ComputerRuntimeError("COMPUTER_ORPHAN_CLEANUP_FAILED","Could not remove an unregistered managed container; Worker startup is blocked.");}
+      }
+    }
   }
 
   private metadataPath(id:string):string {
@@ -220,7 +277,14 @@ export class ManagedComputerManager implements ComputerManager,ComputerCommandEx
       throw new ComputerRuntimeError("ROOTLESS_RUNTIME_REQUIRED","A rootless Docker runtime is required for managed computers.");
     }
     let envFile:string|undefined;
-    const secretEntries=Object.entries(secrets);
+    // Assignment policy and Computer metadata use the stable KAGGLE_TOKEN
+    // grant name. The official Kaggle CLI reads KAGGLE_API_TOKEN, so provide
+    // that compatibility alias only inside the protected env-file boundary.
+    const kaggleToken=secrets["KAGGLE_TOKEN"];
+    const runtimeSecrets=kaggleToken
+      ?{...secrets,KAGGLE_API_TOKEN:kaggleToken}
+      :secrets;
+    const secretEntries=Object.entries(runtimeSecrets).sort(([a],[b])=>a.localeCompare(b));
     if(secretEntries.length) {
       envFile=path.join(this.metadataDirectory,record.id+"-"+randomUUID()+".env");
       const contents=secretEntries.map(([key,value])=>key+"="+value).join("\n")+"\n";
@@ -247,6 +311,7 @@ export class ManagedComputerManager implements ComputerManager,ComputerCommandEx
       "--cpus",String(record.resources.cpuCores),
       "--tmpfs","/tmp:rw,nosuid,nodev,noexec,size=64m,mode=1777",
       "--mount","type=bind,src="+record.workspacePath+",dst=/workspace",
+      ...(record.agentHomeComputerID?[await this.persistentHomeMount(record.agentHomeComputerID)]:[]),
       "--mount","type=bind,src="+this.cachePath("pip")+",dst=/cache/pip",
       "--mount","type=bind,src="+this.cachePath("npm")+",dst=/cache/npm",
       "--mount","type=bind,src="+this.cachePath("go")+",dst=/cache/go",
@@ -262,7 +327,17 @@ export class ManagedComputerManager implements ComputerManager,ComputerCommandEx
     }
   }
 
+  private async persistentHomeMount(id:string):Promise<string> {
+    const home=await this.readRecord(id);
+    if(home.kind!=="persistent_agent"||home.state==="removed"||home.workspacePath!==this.homePath(id)) {
+      throw new ComputerRuntimeError("AGENT_HOME_INVALID","Task Computer persistent home must reference an existing persistent Agent Computer.");
+    }
+    return "type=bind,src="+home.workspacePath+",dst=/agent-home";
+  }
+
   async create(input:CreateComputerInput):Promise<ComputerRecord> {
+    if(input.agentHomeComputerID && input.kind!=="ephemeral_task") throw new ComputerRuntimeError("AGENT_HOME_SCOPE_INVALID","Only disposable task Computers may mount a persistent Agent home.");
+    if(input.agentHomeComputerID) await this.persistentHomeMount(input.agentHomeComputerID);
     if(!this.allowedImages.has(input.image)) throw new ComputerRuntimeError("COMPUTER_IMAGE_DENIED","Computer image is not in the operator-configured allowlist.");
     const info=await this.runtime.info();
     if(!info.available || (this.options.requireRootless ?? true)&&!info.rootless) throw new ComputerRuntimeError("ROOTLESS_RUNTIME_REQUIRED","A rootless Docker runtime is required for managed computers.");
@@ -276,8 +351,13 @@ export class ManagedComputerManager implements ComputerManager,ComputerCommandEx
     const record:ComputerRecord={
       id,name:safeName(input.name),kind:input.kind,state:"created",image:input.image,
       createdAt:now,updatedAt:now,workspacePath,resources,networkPolicy:"none",rootless:true,
-      ...(Object.keys(secrets).length?{requiredSecretEnvironmentKeys:Object.keys(secrets).sort()}:{})
+      ...(Object.keys(secrets).length?{requiredSecretEnvironmentKeys:Object.keys(secrets).sort()}:{}),
+      ...(input.agentHomeComputerID?{agentHomeComputerID:input.agentHomeComputerID}:{})
     };
+    // Persist identity and the canonical home path before creating the runtime
+    // object. A process crash between container creation and startup completion
+    // can then reconcile the same persistent Agent identity on next launch.
+    await this.writeRecord(record);
     try {
       const containerId=await this.createContainer(record,secrets);
       await this.runtime.start(containerId);
@@ -288,7 +368,17 @@ export class ManagedComputerManager implements ComputerManager,ComputerCommandEx
       return record;
     } catch(error) {
       this.activeSecretValues.delete(id);
-      await fs.rm(workspacePath,{recursive:true,force:true});
+      let cleanupFailed=false;
+      try{await this.runtime.stop("harness-"+id,5);}catch(cleanupError){if(!isMissingContainer(cleanupError))cleanupFailed=true;}
+      try{await this.runtime.remove("harness-"+id,true);}catch(cleanupError){if(!isMissingContainer(cleanupError))cleanupFailed=true;}
+      if(input.kind==="persistent_agent"||cleanupFailed){
+        record.state="failed";
+        record.updatedAt=new Date().toISOString();
+        await this.writeRecord(record).catch(()=>undefined);
+      }else{
+        await fs.rm(this.metadataPath(id),{force:true});
+        await fs.rm(workspacePath,{recursive:true,force:true});
+      }
       throw error;
     }
   }
@@ -307,24 +397,36 @@ export class ManagedComputerManager implements ComputerManager,ComputerCommandEx
     const record=await this.readRecord(id);
     const resolved=validateSecretEnvironment(secrets,record.kind);
     const required=record.requiredSecretEnvironmentKeys ?? [];
-    if(required.length && required.some(key=>!(key in resolved))) {
-      throw new ComputerRuntimeError("COMPUTER_SECRET_REFRESH_REQUIRED","This Computer requires its scoped workload secrets to be re-resolved before it can start.");
+    const suppliedNames=Object.keys(resolved).sort();
+    if(required.length && (required.some(key=>!(key in resolved))||
+      suppliedNames.length!==required.length||suppliedNames.some((key,index)=>key!==[...required].sort()[index]))) {
+      throw new ComputerRuntimeError("COMPUTER_SECRET_REFRESH_REQUIRED","This Computer requires its exact scoped workload secrets to be re-resolved before it can start.");
+    }
+    if(!required.length&&suppliedNames.length) {
+      throw new ComputerRuntimeError("COMPUTER_SECRET_SCOPE_INVALID","A Computer without an established Secret grant cannot receive credentials during start.");
     }
     if(required.length) {
       // Recreate secret-bearing task containers so rotated/revoked credentials
       // are never silently reused from an earlier container configuration.
-      try { await this.runtime.stop("harness-"+id,5); } catch { /* Removal below remains authoritative. */ }
+      try { await this.runtime.stop("harness-"+id,5); } catch(error) { if(!isMissingContainer(error)) throw error; }
       try { await this.runtime.remove("harness-"+id,true); } catch(error) { if(!isMissingContainer(error)) throw error; }
       const replacement=await this.createContainer(record,resolved);
       await this.runtime.start(replacement);
+      this.activeSecretValues.set(id,Object.values(resolved));
     } else {
-      try { await this.runtime.start("harness-"+id); }
-      catch {
-        const replacement=await this.createContainer(record);
-        await this.runtime.start(replacement);
+      let runtimeState:{id:string;running:boolean;image:string}|undefined;
+      try{runtimeState=await this.runtime.inspect("harness-"+id);}
+      catch(error){if(!isMissingContainer(error))throw error;}
+      if(!runtimeState?.running){
+        if(runtimeState){
+          await this.runtime.start("harness-"+id);
+        }else{
+          const replacement=await this.createContainer(record);
+          await this.runtime.start(replacement);
+        }
       }
+      this.activeSecretValues.delete(id);
     }
-    this.activeSecretValues.set(id,Object.values(resolved));
     record.state="running";record.updatedAt=new Date().toISOString();
     await this.writeRecord(record);
     return record;
@@ -352,6 +454,7 @@ export class ManagedComputerManager implements ComputerManager,ComputerCommandEx
     }
     try { await this.runtime.remove("harness-"+id,true); }
     catch(error) { if(!isMissingContainer(error)) throw error; }
+    record.requiredSecretEnvironmentKeys=Object.keys(resolved).sort();
     const newID=await this.createContainer(record,resolved);
     await this.runtime.start(newID);
     this.activeSecretValues.set(id,Object.values(resolved));

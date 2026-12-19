@@ -25,10 +25,37 @@ export interface AgentRuntimeEvent {
   data: Record<string, unknown>;
 }
 
+
+/**
+ * Redacts tool arguments before they enter durable conversation history.
+ * Execution still receives the original call so tools can apply scoped redaction
+ * at their own trust boundary.
+ */
+export function sanitizeToolCallsForHistory<T extends {function:{name:string;arguments:string}}>(
+  calls:T[],
+  sanitizer?: (operation:string,args:Record<string,unknown>)=>Record<string,unknown>,
+):T[] {
+  if(!sanitizer)return calls;
+  return calls.map(call=>{
+    try{
+      const parsed=parseArguments(call.function.arguments);
+      const safe=sanitizer(call.function.name,parsed);
+      return {...call,function:{...call.function,arguments:JSON.stringify(safe)}} as T;
+    }catch{
+      // Malformed arguments are not needed for replay; do not persist raw text.
+      return {...call,function:{...call.function,arguments:"{}"}} as T;
+    }
+  });
+}
+
 export interface AgentRunOptions {
   signal?: AbortSignal;
   clientInstructions?: string;
   onEvent?: (event: AgentRuntimeEvent) => void;
+  /** Worker-owned operation authorization; runs immediately before every tool invocation. */
+  authorizeOperation?:(operation:string,args:Record<string,unknown>)=>Promise<void>|void;
+  additionalTools?:RuntimeTool[];
+  sanitizeToolArguments?:(operation:string,args:Record<string,unknown>)=>Record<string,unknown>;
 }
 
 export class AgentRuntime {
@@ -70,6 +97,7 @@ export class AgentRuntime {
         ...(options.signal ? { signal: options.signal } : {}),
         ...(this.computerExecutor ? { computerExecutor: this.computerExecutor } : {}),
       }),
+      ...(options.additionalTools??[]),
       ...this.mcp.listTools(),
     ];
     if (this.config.agent.toolMode !== "native" && messages[0]?.role === "system") {
@@ -129,8 +157,9 @@ export class AgentRuntime {
       const calls = response.toolCalls.length ? response.toolCalls : textAction?.action === "tool"
         ? [{ id: `text_${randomUUID()}`, type: "function" as const, function: { name: textAction.name, arguments: JSON.stringify(textAction.arguments) } }]
         : [];
+      const historyCalls=sanitizeToolCallsForHistory(calls,options.sanitizeToolArguments);
       const assistantMessage: ChatMessage = calls.length
-        ? { role: "assistant", content: response.toolCalls.length ? response.content : null, tool_calls: calls }
+        ? { role: "assistant", content: response.toolCalls.length ? response.content : null, tool_calls: historyCalls }
         : { role: "assistant", content: textAction?.action === "final" ? textAction.answer : response.content };
       this.db.saveMessage(sessionId, assistantMessage);
       messages.push(assistantMessage);
@@ -154,8 +183,10 @@ export class AgentRuntime {
           const tool = toolMap.get(call.function.name);
           if (!tool) throw new Error(`Unknown tool: ${call.function.name}`);
           const args = parseArguments(call.function.arguments);
+          await options.authorizeOperation?.(call.function.name,args);
           output = await tool.execute(args);
-          output = recordToolOutput(this.db, sessionId, call.function.name, args, output, this.config.agent.maxToolOutputChars);
+          const recordedArgs=options.sanitizeToolArguments?.(call.function.name,args)??args;
+          output = recordToolOutput(this.db, sessionId, call.function.name, recordedArgs, output, this.config.agent.maxToolOutputChars);
           options.onEvent?.({ type: "tool.completed", data: { call_id: call.id, name: call.function.name, success: true, duration_ms: Date.now() - startedAt } });
         } catch (error) {
           if (options.signal?.aborted) throw error;
