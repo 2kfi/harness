@@ -104,6 +104,11 @@ export interface AssignmentDTO extends JsonObject {
   placement_reason?: string;
   attempt?: number;
   max_attempts?: number;
+  deadline_at?: string;
+  created_at?: string;
+  updated_at?: string;
+  last_error?: JsonObject;
+  result?: JsonObject | null;
 }
 export interface TeamDTO extends JsonObject {
   id: string;
@@ -283,9 +288,19 @@ export async function loadOperatorPage(api: ServerApiClient, view: OperatorView)
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     const code = error instanceof Error && "code" in error ? String((error as { code?: unknown }).code ?? "") : "";
-    if (/not found|404|not implemented|unsupported|not connected|sign in|unauthenticated/i.test(message) || code === "unauthenticated") {
+    const statusCode = error instanceof Error && "status" in error
+      ? Number((error as { status?: unknown }).status) : 0;
+    if (statusCode === 401 || code === "unauthenticated" || /sign in|unauthenticated/i.test(message)) {
       base.status = "offline";
-      base.notice = "This view's Server API is not available on the current integration branch. PR5 owns the workforce endpoints; this screen will populate when that contract is integrated.";
+      base.notice = "Sign in to the configured Harness Server to load this operator view.";
+      base.rows = [safe(message)];
+    } else if (statusCode === 404) {
+      base.status = "error";
+      base.notice = "The Server did not expose the requested resource. Check that the Server and Client are running compatible Harness 2.0 versions.";
+      base.rows = [safe(message)];
+    } else if (/not connected|network|fetch failed|timed out|ECONN|ENOTFOUND/i.test(message)) {
+      base.status = "offline";
+      base.notice = "Harness Server is unreachable. The local Worker chat remains independent.";
       base.rows = [safe(message)];
     } else {
       base.status = "error";
@@ -657,9 +672,13 @@ async function loadActivity(api: ServerApiClient, page: OperatorPage): Promise<v
     else if (Object.keys(details).length) page.rows.push("  " + summarizeObject(details));
   }
   if (!events.length) page.rows.push("No Activity events have been recorded.");
+  const cancelable = assignments.filter(item =>
+    !["succeeded", "failed", "cancelled", "expired"].includes(str(item, "state") ?? ""));
+  const blocked = assignments.filter(item => str(item, "state") === "blocked");
   page.rows.push(api.canAdminister
-    ? "Press N to create a durable Assignment; placement and execution remain Server/Worker-owned."
-    : "Assignment creation requires an authorized Server administrator.");
+    ? "Press N to create an Assignment · C to cancel a non-terminal Assignment · Shift+R to resume a blocked Assignment."
+    : "Assignment creation and lifecycle actions require an authorized Server administrator.");
+  page.rows.push("Lifecycle candidates in this snapshot: " + cancelable.length + " cancelable · " + blocked.length + " blocked.");
 }
 
 async function loadMessages(api: ServerApiClient, page: OperatorPage): Promise<void> {
