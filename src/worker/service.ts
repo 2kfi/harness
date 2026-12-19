@@ -14,6 +14,7 @@ import { loadSkills } from "../skills/loader.js";
 import { VERSION } from "../version.js";
 import { authenticateRequest, hasScope } from "./auth.js";
 import { startWorkerControlPlaneAgent, type WorkerControlPlaneAgent } from "./control-plane-agent.js";
+import { startWorkerAssignmentAgent, type WorkerAssignmentAgent } from "./assignment-agent.js";
 import { getWorkerControlPlaneIdentityPath, getWorkerModelAssignmentPath } from "./control-plane.js";
 import { HttpProviderSecretResolver } from "./secret-resolver.js";
 import { DockerCLIRuntime, ManagedComputerManager } from "./computers/manager.js";
@@ -32,7 +33,7 @@ const RUN_SUBMISSION_WINDOW_MS = 60_000;
 const TERMINAL_STATES = new Set<RunState>(["completed", "failed", "cancelled"]);
 
 type RuntimeRunner = Pick<AgentRuntime, "run"> & { modelProvenance?: ModelRunProvenance | undefined };
-export type WorkerRuntimeFactory = (signal?:AbortSignal) => RuntimeRunner | Promise<RuntimeRunner>;
+export type WorkerRuntimeFactory = (signal?:AbortSignal,computerExecutor?:ComputerCommandExecutor,workspaceRoot?:string) => RuntimeRunner | Promise<RuntimeRunner>;
 
 export interface WorkerServiceOptions {
   runtimeFactory?: WorkerRuntimeFactory;
@@ -133,7 +134,7 @@ export async function startWorkerService(
   const runSubmissionTimes = new Map<string, number[]>();
   let shuttingDown = false;
   const startedAt = new Date().toISOString();
-  const runtimeFactory:WorkerRuntimeFactory = options.runtimeFactory ?? (async (signal) => {
+  const runtimeFactory:WorkerRuntimeFactory = options.runtimeFactory ?? (async (signal, scopedComputerExecutor, workspaceRoot) => {
     let assignment:WorkerModelAssignment|undefined;
     try {
       const raw=await fs.readFile(getWorkerModelAssignmentPath(),"utf8");
@@ -147,10 +148,22 @@ export async function startWorkerService(
     } catch(error) {
       if((error as NodeJS.ErrnoException).code!=="ENOENT") throw error;
     }
-    if(!assignment) return new (requireAgentRuntime())(config,db,provider,mcp,computerExecutor);
+    const runtimeComputerExecutor=scopedComputerExecutor ?? computerExecutor;
+    const runtimeConfig:HarnessConfig=workspaceRoot?{
+      ...config,
+      paths:{
+        ...config.paths,
+        raw:path.join(workspaceRoot,"RAW"),
+        wiki:path.join(workspaceRoot,"wiki"),
+        aiOut:path.join(workspaceRoot,"AI_out"),
+        state:path.join(workspaceRoot,".harness-state"),
+        workspace:workspaceRoot,
+      },
+    }:config;
+    if(!assignment) return new (requireAgentRuntime())(runtimeConfig,db,provider,mcp,runtimeComputerExecutor);
     const assignedProvider=await createAssignedModelProvider(assignment,secretResolver,signal);
     const modelConfig:HarnessConfig={
-      ...config,
+      ...runtimeConfig,
       model:{
         ...config.model,
         name:assignment.provider_model_id,
@@ -163,7 +176,7 @@ export async function startWorkerService(
         reserveOutputTokens:Math.min(config.context.reserveOutputTokens,Math.max(1,assignment.output_limit_tokens)),
       },
     };
-    return new (requireAgentRuntime())(modelConfig,db,assignedProvider,mcp,computerExecutor);
+    return new (requireAgentRuntime())(modelConfig,db,assignedProvider,mcp,runtimeComputerExecutor);
   });
 
   const appendEvent = (runId: string, type: string, data: Record<string, unknown>) => {
@@ -621,11 +634,13 @@ export async function startWorkerService(
   // Consume the one-time enrollment token before either Worker API listener can
   // accept a run whose child processes would inherit the parent environment.
   let controlPlaneAgent: WorkerControlPlaneAgent | undefined;
+  let assignmentAgent: WorkerAssignmentAgent | undefined;
+  let activeAssignments=0;
   if (config.controlPlane?.enabled) {
     try {
       controlPlaneAgent = await startWorkerControlPlaneAgent(
         config,
-        ()=>activeRuns.size,
+        ()=>activeRuns.size+activeAssignments,
         Boolean(secretResolver?.validate),
         secretResolver?.validate ? async assignment => {
           if(!assignment.secret_ref_id) return;
@@ -658,6 +673,21 @@ export async function startWorkerService(
     throw error;
   }
 
+  if(config.controlPlane?.enabled && computerManager) {
+    try {
+      assignmentAgent=await startWorkerAssignmentAgent({
+        config,
+        computerManager,
+        runtimeFactory:(signal,executor,workspaceRoot)=>runtimeFactory(signal,executor,workspaceRoot),
+        onActiveChange:active=>{activeAssignments=active;},
+      });
+    } catch {
+      console.warn("[harness-worker] Assignment scheduler could not start; no Server Assignments will be claimed.");
+    }
+  } else if(config.controlPlane?.enabled) {
+    console.warn("[harness-worker] Managed Computer manager is unavailable; refusing to claim Server Assignments.");
+  }
+
   let closed = false;
   return {
     socketPath,
@@ -666,6 +696,7 @@ export async function startWorkerService(
       if (closed) return;
       closed = true;
       shuttingDown = true;
+      if (assignmentAgent) await assignmentAgent.close();
       if (controlPlaneAgent) await controlPlaneAgent.close();
       for (const controller of activeRuns.values()) controller.abort(new Error("Worker is shutting down."));
       // Let abort-aware model/shell work settle before the CLI closes SQLite and MCP.

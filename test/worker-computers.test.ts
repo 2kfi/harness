@@ -52,9 +52,10 @@ class FakeRuntime implements ContainerRuntime {
   }
   async inspect(id:string) {
     const value=this.containers.get(id);
-    if(!value) throw new Error("not found");
+    if(!value) throw new ComputerRuntimeError("COMPUTER_CONTAINER_NOT_FOUND","not found");
     return {id,running:value.running,image:value.image};
   }
+  async listManaged():Promise<string[]> { return [...this.containers.keys()]; }
   async exec(id:string,args:string[],options:{cwd:string;timeoutMs:number;signal?:AbortSignal}):Promise<ComputerCommandResult> {
     this.calls.push({method:"exec",args:[id,...args,options.cwd,options.timeoutMs]});
     return {stdout:this.execStdout,stderr:"",exitCode:0,truncated:false};
@@ -166,7 +167,7 @@ test("task Computer receives scoped secrets only through a fixed non-shell workl
     assert.ok(envIndex>=0,"Docker create must receive a private env-file path");
     assert.ok(!create.some(value=>value.includes("kaggle-secret-value")),"secret value must not appear in Docker CLI arguments");
     assert.equal(runtime.environmentFiles.length,1);
-    assert.equal(runtime.environmentFiles[0]!.contents,"KAGGLE_TOKEN=kaggle-secret-value\n");
+    assert.equal(runtime.environmentFiles[0]!.contents,"KAGGLE_API_TOKEN=kaggle-secret-value\nKAGGLE_TOKEN=kaggle-secret-value\n");
     assert.equal(runtime.environmentFiles[0]!.mode,0o600);
     await assert.rejects(()=>fs.stat(runtime.environmentFiles[0]!.path),{code:"ENOENT"});
     const metadata=await fs.readFile(path.join(root,"metadata",task.id+".json"),"utf8");
@@ -200,7 +201,7 @@ test("task Computer receives scoped secrets only through a fixed non-shell workl
     );
     await manager.start(task.id,{KAGGLE_TOKEN:"rotated-kaggle-secret"});
     assert.equal(runtime.environmentFiles.length,2);
-    assert.equal(runtime.environmentFiles[1]!.contents,"KAGGLE_TOKEN=rotated-kaggle-secret\n");
+    assert.equal(runtime.environmentFiles[1]!.contents,"KAGGLE_API_TOKEN=rotated-kaggle-secret\nKAGGLE_TOKEN=rotated-kaggle-secret\n");
     const refreshed=await manager.runWorkloadOperationIn(task.id,{
       operation:"kaggle_competition_download",resourceId:"playground-series-example",
     });
@@ -229,6 +230,148 @@ test("workload secrets are rejected for persistent Computers and unsafe environm
     );
     assert.equal(runtime.calls.filter(call=>call.method==="create").length,0);
   } finally {
+    await fs.rm(root,{recursive:true,force:true});
+  }
+});
+
+
+test("disposable task Computer mounts only the selected persistent Agent home",async()=>{
+  const root=await fs.mkdtemp(path.join(os.tmpdir(),"harness-computer-agent-home-"));
+  const runtime=new FakeRuntime();
+  try{
+    const manager=new ManagedComputerManager(runtime,{rootDirectory:root,allowedImages:["python:3.12-slim"]});
+    await manager.initialize();
+    const home=await manager.create({name:"James home",kind:"persistent_agent",image:"python:3.12-slim"});
+    const identity=path.join(home.workspacePath,"identity.json");
+    await fs.writeFile(identity,"james-stable-identity");
+    const task=await manager.create({
+      name:"James task",kind:"ephemeral_task",image:"python:3.12-slim",agentHomeComputerID:home.id,
+    });
+    const args=runtime.calls.filter(call=>call.method==="create").at(-1)!.args as string[];
+    assert.ok(args.includes("type=bind,src="+home.workspacePath+",dst=/agent-home"));
+    assert.equal(task.agentHomeComputerID,home.id);
+    await manager.remove(task.id);
+    assert.equal(await fs.readFile(identity,"utf8"),"james-stable-identity");
+    await assert.rejects(
+      ()=>manager.create({name:"invalid",kind:"persistent_agent",image:"python:3.12-slim",agentHomeComputerID:home.id}),
+      (error:unknown)=>error instanceof ComputerRuntimeError&&error.code==="AGENT_HOME_SCOPE_INVALID",
+    );
+  }finally{await fs.rm(root,{recursive:true,force:true});}
+});
+
+
+test("Worker restart removes orphaned secret-bearing task Computers but preserves persistent Agent identity and data",async()=>{
+  const root=await fs.mkdtemp(path.join(os.tmpdir(),"harness-computer-restart-reconcile-"));
+  const runtime=new FakeRuntime();
+  try{
+    const first=new ManagedComputerManager(runtime,{
+      rootDirectory:root,requireRootless:true,allowedImages:["python:3.12-slim"],
+    });
+    await first.initialize();
+    const persistent=await first.create({
+      name:"James persistent home",kind:"persistent_agent",image:"python:3.12-slim",
+    });
+    const identityFile=path.join(persistent.workspacePath,"identity.json");
+    await fs.writeFile(identityFile,"James durable identity");
+    const task=await first.create({
+      name:"crashed Kaggle task",kind:"ephemeral_task",image:"python:3.12-slim",
+      secrets:{KAGGLE_TOKEN:"fake-restart-kaggle-token"},
+    });
+    const taskWorkspace=task.workspacePath;
+    await fs.writeFile(path.join(taskWorkspace,"partial-output.txt"),"untrusted partial task output");
+    assert.equal(runtime.containers.get("harness-"+task.id)?.running,true);
+
+    // Constructing a new manager models a Worker process restart: its in-memory
+    // activeSecretValues map is empty, but Docker and on-disk Computer records remain.
+    const restarted=new ManagedComputerManager(runtime,{
+      rootDirectory:root,requireRootless:true,allowedImages:["python:3.12-slim"],
+    });
+    await restarted.initialize();
+
+    assert.equal(runtime.containers.has("harness-"+task.id),false,
+      "orphaned secret-bearing container must be removed before the Worker accepts new Assignments");
+    await assert.rejects(()=>fs.stat(taskWorkspace),{code:"ENOENT"});
+    await assert.rejects(()=>fs.stat(path.join(root,"metadata",task.id+".json")),{code:"ENOENT"});
+    const recovered=await restarted.list();
+    const recoveredPersistent=recovered.find(record=>record.id===persistent.id);
+    assert.ok(recoveredPersistent,"permanent Agent Computer record must survive task cleanup");
+    assert.equal(recoveredPersistent!.kind,"persistent_agent");
+    assert.equal(recoveredPersistent!.state,"running");
+    assert.equal(await fs.readFile(identityFile,"utf8"),"James durable identity");
+    assert.equal(runtime.containers.get("harness-"+persistent.id)?.running,true);
+  }finally{
+    await fs.rm(root,{recursive:true,force:true});
+  }
+});
+
+
+test("persistent Agent Computer metadata is durable before runtime start and recovers after a crash",async()=>{
+  const root=await fs.mkdtemp(path.join(os.tmpdir(),"harness-computer-persistent-crash-"));
+  const runtime=new FakeRuntime();
+  try{
+    const first=new ManagedComputerManager(runtime,{
+      rootDirectory:root,requireRootless:true,allowedImages:["python:3.12-slim"],
+    });
+    await first.initialize();
+    const originalStart=runtime.start.bind(runtime);
+    let failOnce=true;
+    runtime.start=async(id:string)=>{
+      if(failOnce){failOnce=false;throw new Error("simulated Worker crash during initial Computer start");}
+      return originalStart(id);
+    };
+    let failedID="";
+    await assert.rejects(async()=>{
+      try{
+        await first.create({name:"James home",kind:"persistent_agent",image:"python:3.12-slim"});
+      }catch(error){
+        const files=await fs.readdir(path.join(root,"metadata"));
+        failedID=files.find(file=>file.endsWith(".json"))?.slice(0,-5)??"";
+        throw error;
+      }
+    });
+    assert.match(failedID,/^cmp_[a-f0-9-]{16,40}$/);
+    const metadata=JSON.parse(await fs.readFile(path.join(root,"metadata",failedID+".json"),"utf8")) as {kind:string;state:string};
+    assert.equal(metadata.kind,"persistent_agent");
+    assert.equal(metadata.state,"failed");
+
+    const home=path.join(root,"homes",failedID);
+    const identityFile=path.join(home,"identity.json");
+    await fs.writeFile(identityFile,"permanent Agent identity");
+    const restarted=new ManagedComputerManager(runtime,{
+      rootDirectory:root,requireRootless:true,allowedImages:["python:3.12-slim"],
+    });
+    await restarted.initialize();
+    const record=(await restarted.list()).find(item=>item.id===failedID);
+    assert.ok(record,"persistent Computer identity must survive a failed runtime start");
+    assert.equal(record!.state,"stopped");
+    await restarted.start(failedID);
+    assert.equal((await restarted.inspect(failedID)).state,"running");
+    assert.equal(await fs.readFile(identityFile,"utf8"),"permanent Agent identity");
+  }finally{
+    await fs.rm(root,{recursive:true,force:true});
+  }
+});
+
+
+test("starting an already-running disposable Computer is idempotent and never duplicates its container",async()=>{
+  const root=await fs.mkdtemp(path.join(os.tmpdir(),"harness-computer-start-idempotent-"));
+  const runtime=new FakeRuntime();
+  try{
+    const manager=new ManagedComputerManager(runtime,{
+      rootDirectory:root,requireRootless:true,allowedImages:["python:3.12-slim"],
+    });
+    await manager.initialize();
+    const task=await manager.create({name:"single task",kind:"ephemeral_task",image:"python:3.12-slim"});
+    const createsBefore=runtime.calls.filter(call=>call.method==="create").length;
+    const startsBefore=runtime.calls.filter(call=>call.method==="start").length;
+    const started=await manager.start(task.id);
+    assert.equal(started.state,"running");
+    assert.equal(runtime.calls.filter(call=>call.method==="create").length,createsBefore,
+      "a running Computer must not be recreated under its existing Docker name");
+    assert.equal(runtime.calls.filter(call=>call.method==="start").length,startsBefore,
+      "a running Computer must not receive a duplicate start operation");
+    assert.equal((await manager.inspect(task.id)).state,"running");
+  }finally{
     await fs.rm(root,{recursive:true,force:true});
   }
 });
