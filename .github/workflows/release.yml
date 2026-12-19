@@ -43,7 +43,7 @@ jobs:
             suffix: windows-x64
             extension: ".exe"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.release_tag || github.ref }}
       - uses: actions/setup-node@v7
@@ -109,7 +109,7 @@ jobs:
             suffix: windows-x64
             extension: ".exe"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.release_tag || github.ref }}
       - uses: actions/setup-node@v7
