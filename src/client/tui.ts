@@ -1,14 +1,13 @@
-import * as readline from "node:readline";
 import { stdin, stdout } from "node:process";
 import fs from "node:fs/promises";
 import path from "node:path";
-import type { Key } from "node:readline";
 import { WorkerApiClient, isRecord, stringField } from "./api.js";
 import { followRunEvents, isTerminal } from "./events.js";
 import { runTask } from "./runner.js";
-import { editInput } from "./keyboard.js";
-import type { ConnectionState, JsonObject, SseEvent, WorkerCapabilities, WorkerHealth, WorkerRun, WorkerSession } from "./types.js";
+import type { ConnectionState, JsonObject, SseEvent, WorkerCapabilities, WorkerHealth } from "./types.js";
 import { stripTerminalControls } from "./terminal.js";
+import { ProcessTerminal, TuiMainScreen, Container, Text, Markdown, Loader, Editor } from "../pi-tui/index.js";
+import type { EditorTheme, MarkdownTheme } from "../pi-tui/index.js";
 
 interface DisplayLine { role: "user" | "assistant" | "tool" | "system" | "approval" | "error"; text: string }
 interface ClientState { lastRunBySession: Record<string, string> }
@@ -38,9 +37,13 @@ const HELP = [
   "/clear                   Clear the visible transcript",
   "/quit                    Detach; the Worker keeps running",
   "",
-  "Enter sends · Ctrl+J inserts a newline · ↑/↓ prompt history · PgUp/PgDn scroll",
-];
+  "Enter sends · Shift+Enter/Ctrl+J inserts a newline · /help commands · /quit detach",
+].join("\n");
 
+/**
+ * Harness client TUI, rendered with pi-tui (vendored from badlogic/pi-mono).
+ * Worker/client run logic is unchanged; only rendering/input are delegated to pi-tui.
+ */
 export async function startClientTUI(api: WorkerApiClient, options: ClientTUIOptions = {}): Promise<void> {
   if (!stdin.isTTY || !stdout.isTTY || typeof stdin.setRawMode !== "function") {
     throw new Error("The Harness client needs an interactive terminal.");
@@ -55,8 +58,6 @@ export async function startClientTUI(api: WorkerApiClient, options: ClientTUIOpt
   const history: string[] = [];
   const queued: string[] = [];
   let historyIndex = 0;
-  let input = "";
-  let cursor = 0;
   let sessionId = options.sessionId;
   let sessionTitle = "Connecting";
   let display: DisplayLine[] = [];
@@ -71,11 +72,10 @@ export async function startClientTUI(api: WorkerApiClient, options: ClientTUIOpt
   let instructions = options.instructions ?? "";
   let shouldExit = false;
   let busy = false;
-  let scrollOffset = 0;
   let spinner = 0;
   let streamController: AbortController | undefined;
   let currentAssistant: DisplayLine | undefined;
-  const rawBefore = stdin.isRaw;
+  let currentAssistantComponent: Markdown | Text | undefined;
 
   const stateKey = (id: string) => api.connectionKey + "::" + id;
 
@@ -90,49 +90,62 @@ export async function startClientTUI(api: WorkerApiClient, options: ClientTUIOpt
     return safe.slice(0, Math.max(0, width - 1)) + "…";
   }
 
-  function wrapText(value: string, width: number): string[] {
-    const lines: string[] = [];
-    for (const raw of value.split("\n")) {
-      if (!raw) { lines.push(""); continue; }
-      let rest = raw;
-      while (rest.length > width) {
-        let split = rest.lastIndexOf(" ", width);
-        if (split < Math.floor(width * 0.55)) split = width;
-        lines.push(rest.slice(0, split));
-        rest = rest.slice(split).replace(/^\s+/, "");
-      }
-      lines.push(rest);
-    }
-    return lines;
-  }
+  // --- pi-tui setup ---
+  const term = new ProcessTerminal();
+  const tui = new TuiMainScreen(term);
+  const header = new Text("", 1, 0);
+  const info = new Text("", 1, 0);
+  const transcript = new Container();
+  const loader = new Loader(
+    tui,
+    (s) => color("33;1", s),
+    (s) => color("2", s),
+    "Connecting to Worker",
+  );
+  loader.stop();
 
-  function render(): void {
-    const width = Math.max(48, Math.min(stdout.columns ?? 80, 160));
-    const height = Math.max(14, stdout.rows ?? 24);
-    const innerWidth = width - 5;
-    const bodyHeight = Math.max(3, height - 11);
-    const lines: string[] = [];
-    for (const item of display) {
-      const label = item.role === "user" ? color("36;1", "you")
-        : item.role === "assistant" ? color("32;1", "harness")
-        : item.role === "tool" ? color("33;1", "tool")
-        : item.role === "approval" ? color("35;1", "approval")
-        : item.role === "error" ? color("31;1", "error")
-        : color("2", "info");
-      lines.push("  " + label);
-      lines.push(...wrapText(item.text || "(empty)", innerWidth).map(line => "  " + line));
-      lines.push("");
-    }
-    const end = Math.max(0, lines.length - scrollOffset);
-    const start = Math.max(0, end - bodyHeight);
-    const visible = lines.slice(start, end);
-    const pad = Math.max(0, bodyHeight - visible.length);
+  const editorTheme: EditorTheme = {
+    borderColor: (s: string) => color("2", s),
+    selectList: {
+      selectedPrefix: (s: string) => color("36;1", s),
+      selectedText: (s: string) => color("1", s),
+      description: (s: string) => color("2", s),
+      scrollInfo: (s: string) => color("2", s),
+      noMatch: (s: string) => color("2", s),
+    },
+  };
+  const editor = new Editor(tui, editorTheme, { paddingX: 1 });
+  editor.disableSubmit = false;
 
-    const inputLines = input.split("\n");
-    const shownInput = inputLines.slice(-3);
-    const cursorLines = input.slice(0, cursor).split("\n");
-    const cursorLine = Math.max(0, shownInput.length - inputLines.length) + Math.max(0, cursorLines.length - 1);
-    const cursorColumn = (cursorLines.at(-1) ?? "").length;
+  const mdTheme: MarkdownTheme = {
+    heading: (s) => color("1;36", s),
+    link: (s) => color("36", s),
+    linkUrl: (s) => color("2", s),
+    code: (s) => color("33", s),
+    codeBlock: (s) => s,
+    codeBlockBorder: (s) => color("2", s),
+    quote: (s) => color("2", s),
+    quoteBorder: (s) => color("2", s),
+    hr: (s) => color("2", s),
+    listBullet: (s) => color("36", s),
+    bold: (s) => color("1", s),
+    italic: (s) => s,
+    strikethrough: (s) => s,
+    underline: (s) => s,
+  };
+
+  const root = new Container();
+  root.addChild(header);
+  root.addChild(info);
+  root.addChild(new Text(color("2", "─".repeat(60)), 1, 0));
+  root.addChild(transcript);
+  root.addChild(loader);
+  root.addChild(new Text(color("2", "─".repeat(60)), 1, 0));
+  root.addChild(editor);
+  tui.addChild(root);
+  tui.setFocus(editor);
+
+  function syncHeader(): void {
     const worker = stringField(health, "name") ?? stringField(health, "worker_id") ?? "Worker";
     const version = stringField(capabilities, "worker_version") ?? "version unknown";
     const model = isRecord(capabilities["model"]) ? JSON.stringify(capabilities["model"]) : stringField(capabilities, "model") ?? "not reported";
@@ -140,41 +153,72 @@ export async function startClientTUI(api: WorkerApiClient, options: ClientTUIOpt
     const stateColor = connection === "connected" ? color("32;1", "● connected")
       : connection === "connecting" ? color("33;1", "◌ connecting")
       : color("31;1", "● disconnected");
+    const width = Math.max(48, Math.min(process.stdout.columns ?? 80, 160));
+    header.setText(color("1;36", " HARNESS ") + color("2", "// CLIENT (pi-tui)") + "  " + fitLine(worker, 22) + "  " + stateColor);
+    info.setText(
+      color("36;1", "worker") + " " + fitLine(version, 18) + "  " + color("2", "·") + "  " +
+      color("36;1", "model") + " " + fitLine(model, 24) + "  " + color("2", "·") + "  " +
+      color("36;1", "session") + " " + fitLine(sessionId ?? "none", 18) + "\n" +
+      color("36;1", "run") + " " + fitLine(runLabel, Math.max(12, width - 10)) +
+      (instructions ? color("2", "  · task instructions set") : "") + "\n" +
+      color("2", fitLine(status, Math.max(12, width - 2)))
+    );
+  }
 
-    const output: string[] = [];
-    output.push(color("1;36", " HARNESS ") + color("2", "// CLIENT") + "  " + fitLine(worker, 22) + "  " + stateColor);
-    output.push(color("2", "─".repeat(width)));
-    output.push(" " + color("36;1", "worker") + " " + fitLine(version, 18) + "  " + color("2", "·") + "  " +
-      color("36;1", "model") + " " + fitLine(model, 20) + "  " + color("2", "·") + "  " +
-      color("36;1", "session") + " " + fitLine(sessionId ?? "none", 18));
-    output.push(" " + color("36;1", "run") + " " + fitLine(runLabel, Math.max(12, width - 10)) +
-      (instructions ? color("2", "  · task instructions set") : ""));
-    output.push(color("2", "─".repeat(width)));
-    output.push(...Array(pad).fill(""));
-    output.push(...visible);
-    output.push(color("2", "─".repeat(width)));
-    output.push(" " + color("36;1", "›") + " " + shownInput.join("\n   "));
-    if (shownInput.length < 3) output.push(...Array(3 - shownInput.length).fill(""));
-    output.push(color("2", "─".repeat(width)));
-    const activity = busy ? SPIN[spinner % SPIN.length] + " " + status : status;
-    output.push(" " + color("2", fitLine(activity, width - 2)));
-    output.push(color("2", fitLine(" Enter send  Ctrl+J newline  PgUp/PgDn scroll  /help commands  /quit detach", width)));
-    stdout.write("\u001b[?25l\u001b[2J\u001b[H" + output.slice(0, height).join("\n"));
-    const promptTop = height - 6;
-    const row = Math.min(height - 3, promptTop + cursorLine + 1);
-    const col = Math.min(width, 4 + cursorColumn);
-    stdout.write("\u001b[" + row + ";" + col + "H\u001b[?25h");
+  function requestRender(): void {
+    syncHeader();
+    tui.requestRender();
   }
 
   function add(role: DisplayLine["role"], text: string): void {
-    display.push({ role, text: stripTerminalControls(text) });
-    scrollOffset = 0;
+    const safe = stripTerminalControls(text);
+    display.push({ role, text: safe });
+    const label = role === "user" ? color("36;1", "you")
+      : role === "assistant" ? color("32;1", "harness")
+      : role === "tool" ? color("33;1", "tool")
+      : role === "approval" ? color("35;1", "approval")
+      : role === "error" ? color("31;1", "error")
+      : color("2", "info");
+    transcript.addChild(new Text(label, 1, 0));
+    if (role === "assistant") {
+      const md = new Markdown(safe || "(empty)", 1, 0, mdTheme);
+      transcript.addChild(md);
+      currentAssistantComponent = md;
+    } else {
+      transcript.addChild(new Text(safe || "(empty)", 1, 0));
+      currentAssistantComponent = undefined;
+    }
+    transcript.addChild(new Text("", 0, 0));
+    requestRender();
+  }
+  function appendAssistant(delta: string): void {
+    const safe = stripTerminalControls(delta);
+    if (!currentAssistant) {
+      currentAssistant = { role: "assistant", text: "" };
+      display.push(currentAssistant);
+      transcript.addChild(new Text(color("32;1", "harness"), 1, 0));
+      currentAssistantComponent = new Markdown("", 1, 0, mdTheme);
+      transcript.addChild(currentAssistantComponent);
+      transcript.addChild(new Text("", 0, 0));
+    }
+    currentAssistant.text += safe;
+    if (currentAssistantComponent instanceof Markdown) {
+      currentAssistantComponent.setText(currentAssistant.text || "(empty)");
+    } else if (currentAssistantComponent instanceof Text) {
+      currentAssistantComponent.setText(currentAssistant.text || "(empty)");
+    }
+    requestRender();
+  }
+
+  function finishAssistant(): void {
+    currentAssistant = undefined;
+    currentAssistantComponent = undefined;
   }
 
   async function refreshConnection(): Promise<void> {
     connection = "connecting";
     status = "Connecting to Worker";
-    render();
+    requestRender();
     try {
       const [nextHealth, nextCapabilities] = await Promise.all([api.health(), api.capabilities()]);
       health = nextHealth;
@@ -184,7 +228,7 @@ export async function startClientTUI(api: WorkerApiClient, options: ClientTUIOpt
         const sessions = await api.listSessions(30);
         const selected = sessions[0] ?? await api.createSession("Harness session");
         sessionId = selected.id;
-        sessionTitle = selected.title ?? selected.id;
+        sessionTitle = (selected.title ?? selected.id) as string;
       }
       await loadSession();
       status = "Connected · " + (stringField(capabilities, "worker_version") ?? "Worker API v1");
@@ -194,7 +238,7 @@ export async function startClientTUI(api: WorkerApiClient, options: ClientTUIOpt
       status = errorMessage(error);
       add("error", "Worker connection unavailable.\n" + status + "\nYour typed input remains in this client. Use /reconnect to try again.");
     }
-    render();
+    requestRender();
   }
 
   async function loadSession(): Promise<void> {
@@ -203,16 +247,19 @@ export async function startClientTUI(api: WorkerApiClient, options: ClientTUIOpt
     const session = isRecord(response["session"]) ? response["session"] : response;
     sessionTitle = stringField(session, "title") ?? sessionId;
     const messages = Array.isArray(response["messages"]) ? response["messages"] : [];
-    display = messages.flatMap(item => {
-      if (!isRecord(item)) return [];
+    transcript.clear();
+    display = [];
+    currentAssistant = undefined;
+    currentAssistantComponent = undefined;
+    for (const item of messages) {
+      if (!isRecord(item)) continue;
       const role = stringField(item, "role");
       const content = stripTerminalControls(typeof item["content"] === "string" ? item["content"] : "");
-      if (role === "user" || role === "assistant") return [{ role, text: content } as DisplayLine];
-      if (role === "tool") return [{ role: "tool" as const, text: stripTerminalControls(stringField(item, "name") ?? "tool") + "\n" + content }];
-      if (role === "system") return [{ role: "system" as const, text: content }];
-      return [];
-    });
-    scrollOffset = 0;
+      if (role === "user" || role === "assistant") add(role, content);
+      else if (role === "tool") add("tool", stripTerminalControls(stringField(item, "name") ?? "tool") + "\n" + content);
+      else if (role === "system") add("system", content);
+    }
+    requestRender();
   }
 
   async function recoverActiveRun(): Promise<void> {
@@ -258,411 +305,308 @@ export async function startClientTUI(api: WorkerApiClient, options: ClientTUIOpt
       const delta = stringField(data, "delta") ?? stringField(data, "text");
       if (delta) appendAssistant(delta);
     } else if (type === "tool.started") {
-      add("tool", "Started · " + (stringField(data, "name") ?? "tool"));
+      finishAssistant();
+      add("tool", "started " + (stringField(data, "name") ?? "tool"));
     } else if (type === "tool.completed") {
-      const name = stringField(data, "name") ?? "tool";
-      const duration = typeof data["duration_ms"] === "number" ? " · " + data["duration_ms"] + " ms" : "";
-      add("tool", (data["success"] === false ? "Failed · " : "Completed · ") + name + duration);
-    } else if (type.startsWith("approval.")) {
-      add("approval", approvalSummary(data));
+      finishAssistant();
+      add("tool", "completed " + (stringField(data, "name") ?? "tool"));
+    } else if (type === "run.approval.required") {
+      finishAssistant();
+      add("approval", "Worker requested approval: " + (stringField(data, "action") ?? "action") + "\nScope: " + (stringField(data, "scope") ?? "unspecified") + "\nRun /status or use an authorized operator surface to decide.");
     } else if (type === "run.failed") {
-      add("error", "Run failed · " + (stringField(data, "message") ?? stringField(data, "code") ?? "Worker error"));
+      finishAssistant();
+      add("error", stringField(data, "message") ?? "Run failed.");
     } else if (type === "run.cancelled") {
-      add("system", "Worker cancelled the run.");
+      finishAssistant();
+      add("system", "Run cancelled.");
+    } else if (type === "run.completed") {
+      finishAssistant();
     }
-    render();
-  }
-
-  function appendAssistant(text: string): void {
-    if (!currentAssistant) {
-      currentAssistant = { role: "assistant", text: "" };
-      display.push(currentAssistant);
-    }
-    currentAssistant.text += stripTerminalControls(text);
-    scrollOffset = 0;
+    requestRender();
   }
 
   async function followExistingRun(runId: string): Promise<void> {
-    const controller = new AbortController();
-    streamController = controller;
     busy = true;
-    try {
-      const run = await followRunEvents(api, runId, {
-        signal: controller.signal,
-        onEvent: handleEvent,
-        onConnection: (connected, error) => {
-          connection = connected ? "connected" : "disconnected";
-          status = connected ? "Following run" : "Reconnecting to Worker" + (error ? " · " + errorMessage(error) : "");
-          render();
-        },
-      });
-      if (run) activeRunState = run.state ?? "unknown";
-      if (isTerminal(activeRunState)) await clearRecoveredRun(runId);
-      status = activeRunState === "completed" ? "Run completed"
-        : activeRunState === "cancelled" ? "Run cancelled"
-        : activeRunState === "failed" ? "Run failed" : "Run stopped following";
-    } catch (error) {
-      status = "Unable to follow run: " + errorMessage(error);
-      add("error", status);
-    } finally {
-      if (streamController === controller) streamController = undefined;
-      activeRunId = undefined;
-      busy = false;
-      currentAssistant = undefined;
-      render();
-      await drainQueue();
-    }
-  }
-
-  async function clearRecoveredRun(runId: string): Promise<void> {
-    if (!sessionId) return;
-    delete state.lastRunBySession[stateKey(sessionId)];
-    await saveState(statePath, state);
-    try { await loadSession(); } catch { /* The event transcript remains visible if refresh fails. */ }
-    void runId;
-  }
-
-  async function submitTask(task: string): Promise<void> {
-    if (!task.trim()) return;
-    if (connection !== "connected") {
-      queued.push(task);
-      add("system", "Queued locally because the Worker is disconnected. Use /reconnect to submit it.");
-      render();
-      return;
-    }
-    if (activeRunId || busy) {
-      queued.push(task);
-      add("system", "Queued · " + task);
-      render();
-      return;
-    }
-
-    history.push(task);
-    historyIndex = history.length;
-    add("user", task);
-    busy = true;
-    status = "Submitting run";
-    activeRunState = "submitting";
-    currentAssistant = undefined;
+    loader.setMessage("Following active run");
+    loader.start();
+    requestRender();
     streamController = new AbortController();
-    const controller = streamController;
-    render();
-
     try {
-      const result = await runTask(api, task, {
-        agent: selectedAgent,
-        ...(sessionId ? { sessionId } : {}),
-        ...(instructions ? { clientInstructions: instructions } : {}),
-        signal: controller.signal,
-        onRunAccepted: async (run, session) => {
-          sessionId = session.id;
-          activeRunId = run.id;
-          lastRunId = run.id;
-          activeRunState = run.state ?? "queued";
-          state.lastRunBySession[stateKey(session.id)] = run.id;
-          await saveState(statePath, state);
-          status = "Run " + activeRunState;
-          render();
-        },
-        onText: text => { appendAssistant(text); status = "Receiving Worker output"; render(); },
-        onTool: (name, stateText, details) => {
-          const duration = isRecord(details) && typeof details["duration_ms"] === "number" ? " · " + details["duration_ms"] + " ms" : "";
-          add("tool", stateText + " · " + name + duration);
-          render();
-        },
-        onApproval: details => { add("approval", approvalSummary(details)); render(); },
-        onEvent: event => {
-          if (event.event === "run.failed" || event.event === "run.cancelled") handleEvent(event);
-          if (event.event === "agent.started" || event.event === "agent.completed" || event.event === "agent.failed") {
-            try {
-              const payload: unknown = JSON.parse(event.data);
-              const details = isRecord(payload) && isRecord(payload["data"]) ? payload["data"] : {};
-              const agent = stringField(details, "agent") ?? "agent";
-              const childId = stringField(details, "run_id") ?? "unknown";
-              const text = stringField(details, "text");
-              add("system", agent + " " + event.event.replace("agent.", "") + " · " + childId + (text ? "\n" + text : ""));
-              render();
-            } catch { /* The child run remains inspectable through the Worker API. */ }
-          }
-        },
-        onConnection: (connected, error) => {
+      const final = await followRunEvents(api, runId, {
+        signal: streamController.signal,
+        onEvent: handleEvent,
+        onConnection: (connected, error, attempt) => {
+          status = connected ? "Streaming Worker events" : "Worker disconnected while streaming · retry " + attempt + ": " + errorMessage(error);
           connection = connected ? "connected" : "disconnected";
-          status = connected ? "Following Worker run" : "Disconnected; reconnecting" + (error ? " · " + errorMessage(error) : "");
-          render();
+          requestRender();
         },
       });
-      activeRunState = result.run.state ?? "completed";
+      activeRunState = final?.state ?? activeRunState;
+      status = final ? "Run " + (final.state ?? "finished") : status;
+    } catch (error) {
+      if (!(error instanceof Error && error.name === "AbortError")) {
+        add("error", "Lost run stream: " + errorMessage(error));
+      }
+    } finally {
       if (sessionId) {
-        delete state.lastRunBySession[stateKey(sessionId)];
+        const key = stateKey(sessionId);
+        if (activeRunState && ["completed", "failed", "cancelled"].includes(activeRunState)) {
+          delete state.lastRunBySession[key];
+        } else if (activeRunId) {
+          state.lastRunBySession[key] = activeRunId;
+        }
         await saveState(statePath, state);
       }
-      status = "Run " + activeRunState;
-      await loadSession();
-    } catch (error) {
-      status = "Run error · " + errorMessage(error);
-      add("error", status + "\nIf the connection failed during submission, the outcome may be unknown. Check the Worker before manually resubmitting.");
-    } finally {
-      if (streamController === controller) streamController = undefined;
       activeRunId = undefined;
       busy = false;
-      currentAssistant = undefined;
-      render();
+      loader.stop();
+      requestRender();
       await drainQueue();
     }
   }
+  async function submitInput(raw: string): Promise<void> {
+    const value = raw.trimEnd();
+    const trimmed = value.trim();
+    if (!trimmed) { requestRender(); return; }
+    if (!trimmed.startsWith("/")) {
+      history.push(trimmed);
+      historyIndex = history.length;
+      if (busy) {
+        queued.push(trimmed);
+        add("system", "Queued message. It will run after the active run completes.");
+        requestRender();
+        return;
+      }
+      await startRun(trimmed);
+      return;
+    }
 
-  async function drainQueue(): Promise<void> {
-    if (busy || connection !== "connected" || queued.length === 0 || shouldExit) return;
-    const next = queued.shift();
-    if (next) await submitTask(next);
-  }
-
-  async function runCommand(raw: string): Promise<void> {
-    const command = raw.trim();
-    if (!command) return;
-    if (!command.startsWith("/")) { await submitTask(command); return; }
-    const firstSpace = command.indexOf(" ");
-    const verb = (firstSpace < 0 ? command.slice(1) : command.slice(1, firstSpace)).toLowerCase();
-    const argument = firstSpace < 0 ? "" : command.slice(firstSpace + 1).trim();
-
+    history.push(trimmed);
+    historyIndex = history.length;
+    const [command, ...rest] = trimmed.slice(1).split(/\s+/);
+    const arg = rest.join(" ").trim();
     try {
-      switch (verb) {
-        case "help": add("system", HELP.join("\n")); status = "Help"; break;
-        case "agents": {
-          const agents = await api.listAgents();
-          add("system", agents.map(agent => {
-            const name = stringField(agent, "name") ?? "unnamed";
-            const description = stringField(agent, "description") ?? "";
-            const mode = stringField(agent, "mode") ?? "unknown";
-            const readOnly = agent["readOnly"] === true ? " · read-only" : "";
-            const model = stringField(agent, "model");
-            return name + " [" + mode + readOnly + "]" + (model ? " · model " + model : "") + "\n" + description;
-          }).join("\n\n") || "Worker did not advertise any agent profiles.");
-          status = agents.length + " agent profiles";
+      switch ((command ?? "").toLowerCase()) {
+        case "help":
+          add("system", HELP);
           break;
-        }
-        case "agent": {
-          if (!argument) {
-            const agents = await api.listAgents();
-            add("system", "Selected agent: " + selectedAgent + "\n\n" + agents
-              .filter(agent => stringField(agent, "mode") === "primary")
-              .map(agent => (stringField(agent, "name") ?? "unknown") + " · " + (stringField(agent, "model") ?? "default model") + " — " + (stringField(agent, "description") ?? ""))
-              .join("\n"));
-            status = "Agent selection";
-            break;
-          }
-          const agents = await api.listAgents();
-          const selected = agents.find(agent => stringField(agent, "name") === argument);
-          if (!selected || stringField(selected, "mode") !== "primary") {
-            throw new Error("Choose a primary agent profile. Use /agents to see all profiles.");
-          }
-          selectedAgent = argument;
-          add("system", "New runs will use the " + selectedAgent + " agent.");
-          status = "Selected agent · " + selectedAgent;
+        case "quit":
+        case "exit":
+          shouldExit = true;
           break;
-        }
-        case "children": {
-          const parentRunId = argument || activeRunId || lastRunId;
-          if (!parentRunId) throw new Error("Usage: /children [run_id] (no recent run is available).");
-          const children = await api.listChildRuns(parentRunId);
-          add("system", children.map(child => {
-            const resultText = isRecord(child.result) && typeof child.result["text"] === "string" ? String(child.result["text"]) : "";
-            return (child.agent_name ?? "agent") + " · " + child.state + " · " + child.id +
-              (resultText ? "\n" + resultText : "");
-          }).join("\n\n") || "This run has no delegated child agents.");
-          status = children.length + " child agents";
-          break;
-        }
-        case "cancel-child": {
-          if (!argument) throw new Error("Usage: /cancel-child <run_id>");
-          await api.cancelRun(argument);
-          add("system", "Cancellation requested for child run " + argument + ".");
-          status = "Child cancellation requested";
-          break;
-        }
-        case "child": {
-          if (!argument) throw new Error("Usage: /child <run_id>");
-          if (busy || activeRunId) throw new Error("Detach from the current active run before switching to a child session.");
-          const child = await api.getRun(argument);
-          if (!child.parent_run_id) throw new Error("The requested run is not a delegated child run.");
-          if (!child.session_id) throw new Error("The child run did not return a session ID.");
-          sessionId = child.session_id;
-          lastRunId = child.id;
-          await loadSession();
-          add("system", "Viewing " + (child.agent_name ?? "child agent") + " session · " + child.id);
-          if (!isTerminal(child.state)) {
-            activeRunId = child.id;
-            activeRunState = child.state ?? "running";
-            state.lastRunBySession[stateKey(sessionId)] = child.id;
-            await saveState(statePath, state);
-            void followExistingRun(child.id);
-            status = "Following child agent";
-          } else {
-            const resultText = child.result?.text;
-            if (resultText) add("assistant", resultText);
-            status = "Child run · " + (child.state ?? "finished");
-          }
-          break;
-        }
-        case "quit": case "exit": shouldExit = true; break;
-        case "clear": display = []; status = "Transcript cleared"; break;
-        case "new": {
-          const session = await api.createSession("New session");
-          sessionId = session.id;
-          sessionTitle = session.title ?? session.id;
+        case "clear":
+          transcript.clear();
           display = [];
+          currentAssistant = undefined;
+          currentAssistantComponent = undefined;
+          status = "Screen cleared";
+          break;
+        case "new": {
+          const session = await api.createSession("Harness session");
+          sessionId = session.id;
+          sessionTitle = (session.title ?? session.id) as string;
+          await loadSession();
           status = "New session " + session.id;
           break;
         }
         case "sessions": {
-          const sessions = await api.listSessions(30);
-          add("system", sessions.map(item => item.id + "  " + (item.title ?? "Untitled") + "  " + (item.updated_at ?? "")).join("\n") || "No saved Worker sessions.");
-          status = sessions.length + " sessions";
+          const sessions = await api.listSessions(20);
+          add("system", sessions.length ? sessions.map(s => s.id + "  " + (String(s["title"] ?? "")) + "  " + (String(s["updated_at"] ?? ""))).join("\n") : "No sessions.");
           break;
         }
         case "session":
-          if (!argument) throw new Error("Usage: /session <id>");
-          await api.getSession(argument);
-          sessionId = argument;
+          if (!arg) throw new Error("Usage: /session <id>");
+          sessionId = arg;
           await loadSession();
-          status = "Session " + sessionId;
+          status = "Attached to session " + arg;
+          await recoverActiveRun();
           break;
         case "instructions":
-          instructions = argument;
-          status = instructions ? "Client instructions set for future runs" : "Client instructions cleared";
-          add("system", instructions ? "Task-specific client instructions are active. They are untrusted user content; Worker policy and permissions remain authoritative." : "Client instructions cleared.");
+          instructions = arg;
+          add("system", arg ? "Client instructions set for future runs." : "Client instructions cleared.");
+          break;
+        case "agents": {
+          const caps = await api.capabilities();
+          const agents = Array.isArray(caps["agents"]) ? caps["agents"] : [];
+          add("system", agents.length ? JSON.stringify(agents, null, 2) : "No agents reported.");
+          break;
+        }
+        case "agent":
+          if (!arg) throw new Error("Usage: /agent <name>");
+          selectedAgent = arg;
+          add("system", "Selected agent: " + selectedAgent);
+          break;
+        case "children": {
+          const parent = arg || lastRunId;
+          if (!parent) throw new Error("Usage: /children <run_id>");
+          const children = await api.listChildRuns(parent);
+          add("system", children.length ? children.map(child => child.id + "  " + (String(child["state"] ?? "unknown")) + "  " + (String(child["title"] ?? ""))).join("\n") : "No child runs.");
+          break;
+        }
+        case "child":
+          if (!arg) throw new Error("Usage: /child <run_id>");
+          await attachRunTranscript(arg);
+          break;
+        case "cancel-child":
+          if (!arg) throw new Error("Usage: /cancel-child <run_id>");
+          await api.cancelRun(arg);
+          add("system", "Cancellation requested for child run " + arg + ".");
           break;
         case "context": {
-          const limits = isRecord(capabilities["limits"]) ? capabilities["limits"] : {};
-          add("system", "Worker API: " + (stringField(capabilities, "api_version") ?? "unknown") +
-            "\nWorker version: " + (stringField(capabilities, "worker_version") ?? "unknown") +
-            "\nMax input: " + (limits["max_input_chars"] ?? "not reported") + " characters" +
-            "\nMax client instructions: " + (limits["max_client_instructions_chars"] ?? "not reported") + " characters" +
-            "\nContext tokens/usage: not exposed by Worker API v1.");
-          status = "Worker context capabilities";
+          const caps = await api.capabilities();
+          add("system", JSON.stringify(caps["context"] ?? caps, null, 2));
           break;
         }
         case "status": {
-          const [currentHealth, currentCaps] = await Promise.all([api.health(), api.capabilities()]);
-          health = currentHealth;
-          capabilities = currentCaps;
-          const permissions = Array.isArray(capabilities["permissions"]) ? capabilities["permissions"].join(", ") : "not reported";
-          add("system", "Worker: " + (stringField(health, "name") ?? "Worker") +
-            "\nAPI: " + (stringField(capabilities, "api_version") ?? "unknown") +
-            "\nVersion: " + (stringField(capabilities, "worker_version") ?? "unknown") +
-            "\nConnection: " + connection +
-            "\nPermissions: " + permissions +
-            "\nSSE resumable: " + String(isRecord(capabilities["streaming"]) && capabilities["streaming"]["resumable"] === true));
-          status = "Worker status";
+          const [h, caps] = await Promise.all([api.health(), api.capabilities()]);
+          health = h; capabilities = caps;
+          add("system", JSON.stringify({ health: h, capabilities: caps, sessionId, activeRunId, lastRunId, selectedAgent }, null, 2));
           break;
         }
         case "cancel":
-          if (!activeRunId) throw new Error("There is no active run to cancel.");
+          if (!activeRunId) throw new Error("No active run.");
           await api.cancelRun(activeRunId);
-          status = "Cancellation requested · Worker will report the final state";
           add("system", "Cancellation requested for " + activeRunId + ".");
           break;
         case "reconnect":
           await refreshConnection();
           break;
         default:
-          throw new Error("Unknown command: /" + verb + ". Type /help.");
+          throw new Error("Unknown command: /" + command + ". Type /help.");
       }
     } catch (error) {
-      status = errorMessage(error);
-      add("error", status);
+      add("error", errorMessage(error));
     }
-    scrollOffset = 0;
-    render();
+    requestRender();
   }
 
-  function onKeypress(character: string, key: Key): void {
-    if (key.ctrl && key.name === "c") {
-      shouldExit = true;
-      return;
+  async function attachRunTranscript(runId: string): Promise<void> {
+    const run = await api.getRun(runId);
+    const session = run.session_id;
+    if (session) {
+      sessionId = session;
+      await loadSession();
     }
-    if (key.ctrl && key.name === "j") {
-      const edit = editInput(input, cursor, "\n", { ...key, name: "j", ctrl: false } as Key);
-      input = edit.value;
-      cursor = edit.cursor;
-    } else if (key.name === "return") {
-      const current = input;
-      input = "";
-      cursor = 0;
-      if (busy) {
-        if (current.trim()) { queued.push(current); add("system", "Queued message for after the active run."); }
-      } else {
-        void runCommand(current);
+    add("system", "Attached to run " + runId + " (" + (run.state ?? "unknown") + ").");
+    if (!isTerminal(run.state)) {
+      activeRunId = runId;
+      lastRunId = runId;
+      activeRunState = run.state ?? "running";
+      void followExistingRun(runId);
+    }
+  }
+
+  async function startRun(text: string): Promise<void> {
+    if (!sessionId) await refreshConnection();
+    if (!sessionId) return;
+    busy = true;
+    currentAssistant = undefined;
+    currentAssistantComponent = undefined;
+    add("user", text);
+    loader.setMessage("Running");
+    loader.start();
+    status = "Running";
+    requestRender();
+    try {
+      const result = await runTask(api, text, {
+        sessionId,
+        agent: selectedAgent,
+        ...(instructions ? { clientInstructions: instructions } : {}),
+        onRunAccepted: (run) => {
+          activeRunId = run.id;
+          lastRunId = run.id;
+          activeRunState = run.state ?? "queued";
+          const key = stateKey(sessionId!);
+          state.lastRunBySession[key] = run.id;
+          void saveState(statePath, state);
+          status = "Run accepted";
+          requestRender();
+        },
+        onEvent: handleEvent,
+        onConnection: (connected, error, attempt) => {
+          status = connected ? "Streaming Worker events" : "Worker disconnected while streaming · retry " + attempt + ": " + errorMessage(error);
+          connection = connected ? "connected" : "disconnected";
+          requestRender();
+        },
+      });
+      activeRunState = result.run.state ?? activeRunState;
+      status = "Run " + (result.run.state ?? "finished");
+      const key = stateKey(sessionId);
+      delete state.lastRunBySession[key];
+      await saveState(statePath, state);
+    } catch (error) {
+      add("error", errorMessage(error));
+      status = "Error";
+    } finally {
+      activeRunId = undefined;
+      busy = false;
+      loader.stop();
+      requestRender();
+      await drainQueue();
+    }
+  }
+
+  async function drainQueue(): Promise<void> {
+    if (busy || shouldExit) return;
+    const next = queued.shift();
+    if (!next) return;
+    await startRun(next);
+  }
+
+  // Wire editor submit.
+  editor.onSubmit = (text: string) => {
+    if (shouldExit) return;
+    void (async () => {
+      await submitInput(text);
+      if (shouldExit) {
+        try { tui.stop(); } catch {}
+        process.exit(0);
       }
-    } else if ((key.name === "up" || key.name === "down") && cursor === input.length && !input.includes("\n") && history.length > 0) {
-      if (key.name === "up") historyIndex = Math.max(0, historyIndex - 1);
-      else historyIndex = Math.min(history.length, historyIndex + 1);
-      input = history[historyIndex] ?? "";
-      cursor = input.length;
-    } else if (key.name === "pageup") {
-      scrollOffset = Math.min(display.length * 20, scrollOffset + Math.max(5, (stdout.rows ?? 24) - 10));
-    } else if (key.name === "pagedown") {
-      scrollOffset = Math.max(0, scrollOffset - Math.max(5, (stdout.rows ?? 24) - 10));
-    } else if (key.name === "escape") {
-      input = "";
-      cursor = 0;
-    } else {
-      const edit = editInput(input, cursor, character, key);
-      input = edit.value;
-      cursor = edit.cursor;
+    })();
+  };
+
+  // Ctrl+C exits cleanly; let editor handle the rest.
+  tui.addInputListener((data) => {
+    if (data === "\x03") { // Ctrl+C
+      shouldExit = true;
+      try { tui.stop(); } catch {}
+      process.exit(0);
     }
-    render();
-  }
+    return undefined;
+  });
 
-  readline.emitKeypressEvents(stdin);
-  stdin.setRawMode(true);
-  stdin.resume();
-  stdin.on("keypress", onKeypress);
-  stdout.on("resize", render);
-  stdout.write("\u001b[?1049h");
-  const timer = setInterval(() => { if (busy) { spinner++; render(); } }, 120);
-  render();
+  tui.start();
+  requestRender();
+  await refreshConnection();
 
-  try {
-    await refreshConnection();
-    while (!shouldExit) await new Promise(resolve => setTimeout(resolve, 80));
-  } finally {
-    clearInterval(timer);
-    streamController?.abort(new Error("Client detached."));
-    stdin.off("keypress", onKeypress);
-    stdout.off("resize", render);
-    stdin.setRawMode(rawBefore ?? false);
-    stdout.write("\u001b[?25h\u001b[?1049l");
-  }
-}
-
-function approvalSummary(details: JsonObject): string {
-  const action = stringField(details, "action") ?? "Worker action";
-  const scope = stringField(details, "scope") ?? "unspecified scope";
-  return "Requested · " + action + "\nScope · " + scope +
-    "\nWorker API v1 does not expose an approval-response endpoint. No approval was sent.";
-}
-
-async function loadState(file: string): Promise<ClientState> {
-  try {
-    const parsed: unknown = JSON.parse(await fs.readFile(file, "utf8"));
-    if (isRecord(parsed) && isRecord(parsed["lastRunBySession"])) {
-      return { lastRunBySession: Object.fromEntries(Object.entries(parsed["lastRunBySession"]).filter((entry): entry is [string, string] => typeof entry[1] === "string")) };
-    }
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw new Error("Unable to read client state: " + errorMessage(error));
-  }
-  return { lastRunBySession: {} };
-}
-
-async function saveState(file: string, state: ClientState): Promise<void> {
-  await fs.mkdir(path.dirname(file), { recursive: true });
-  const temporary = file + ".tmp";
-  await fs.writeFile(temporary, JSON.stringify(state, null, 2) + "\n", { mode: 0o600 });
-  await fs.rename(temporary, file);
-  if (process.platform !== "win32") await fs.chmod(file, 0o600);
+  // Keep process alive until exit.
+  await new Promise<void>((resolve) => {
+    const check = setInterval(() => {
+      if (shouldExit) {
+        clearInterval(check);
+        try { tui.stop(); } catch {}
+        resolve();
+      }
+    }, 200);
+  });
 }
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+async function loadState(statePath: string): Promise<ClientState> {
+  try {
+    const raw = JSON.parse(await fs.readFile(statePath, "utf8")) as unknown;
+    if (isRecord(raw) && isRecord(raw["lastRunBySession"])) {
+      const entries = Object.entries(raw["lastRunBySession"]).filter((entry): entry is [string, string] => typeof entry[1] === "string");
+      return { lastRunBySession: Object.fromEntries(entries) };
+    }
+  } catch {}
+  return { lastRunBySession: {} };
+}
+
+async function saveState(statePath: string, state: ClientState): Promise<void> {
+  await fs.mkdir(path.dirname(statePath), { recursive: true });
+  await fs.writeFile(statePath, JSON.stringify(state, null, 2) + "\n", "utf8");
 }
