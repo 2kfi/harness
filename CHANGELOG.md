@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.2 — Fix packaged CLI startup
+
+- Fixed pkg-packaged ESM binary startup failure (`A dynamic import callback was not specified`) by using static imports in the CLI entrypoint.
+
 ## 0.3.1 — Small-model platform upgrades
 
 - Added adaptive runtime safeguards: repeated tool-call loop detection, failed-round budgets, and per-run metrics.

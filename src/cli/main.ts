@@ -10,6 +10,26 @@ import { stripTerminalControls } from "../client/terminal.js";
 
 import { VERSION } from "../version.js";
 
+import { resolveWorkerOptions } from "../client/config.js";
+import { WorkerApiClient } from "../client/api.js";
+import { startClientTUI } from "../client/tui.js";
+import { runTask } from "../client/runner.js";
+import { openDatabase } from "../db.js";
+import { OpenAICompatibleProvider } from "../providers/openai-compatible.js";
+import { EmbeddingsProvider } from "../providers/embeddings.js";
+import { estimateTokens, messageTokens, messageText } from "../utils/tokens.js";
+import { AgentRuntime } from "../agent/runtime.js";
+import { createClientCredential, revokeClientCredential, DEFAULT_CLIENT_SCOPES, PAPERCLIP_SCOPES, ADMIN_SCOPES } from "../worker/auth.js";
+import { startWorkerService } from "../worker/service.js";
+import { MCPClientHub } from "../mcp/client.js";
+import { startMCPServer } from "../mcp/server.js";
+import { indexKnowledge } from "../knowledge/indexer.js";
+import { searchKnowledge } from "../knowledge/search.js";
+import { approveProposal, listProposals } from "../knowledge/proposals.js";
+import { loadSkills } from "../skills/loader.js";
+import { HarnessEvolution } from "../evolution/engine.js";
+import { startTUI } from "../tui.js";
+
 export async function main(argv: string[] = process.argv.slice(2)): Promise<void> {
   const command = argv[0] ?? "tui";
   const args = argv.slice(1);
@@ -31,9 +51,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
   }
 
   if (["tui", "chat", "client"].includes(command)) {
-    const resolved = (await import("../client/config.js")).resolveWorkerOptions(home, args);
-    const { WorkerApiClient } = await import("../client/api.js");
-    const { startClientTUI } = await import("../client/tui.js");
+    const resolved = resolveWorkerOptions(home, args);
     const selectedSession = argValue(args, "--session");
     await startClientTUI(new WorkerApiClient(resolved), {
       ...(selectedSession ? { sessionId: selectedSession } : {}),
@@ -44,17 +62,15 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
   if (command === "run") {
     const task = positionalArgs(args, ["--session", "--instructions", "--agent"]).join(" ").trim();
     if (!task) throw new Error('Usage: harness run "your task" [--agent build|plan|general] [--session ID] [--instructions TEXT]');
-    const resolved = (await import("../client/config.js")).resolveWorkerOptions(home, args);
-    const { WorkerApiClient } = await import("../client/api.js");
-    const { runTask } = await import("../client/runner.js");
+    const resolved = resolveWorkerOptions(home, args);
     const result = await runTask(new WorkerApiClient(resolved), task, {
       ...(argValue(args, "--session") ? { sessionId: argValue(args, "--session")! } : {}),
       ...(argValue(args, "--agent") ? { agent: argValue(args, "--agent")! } : {}),
       ...(argValue(args, "--instructions") ? { clientInstructions: argValue(args, "--instructions")! } : {}),
       onRunAccepted: run => console.error("[worker run " + stripTerminalControls(run.id) + " accepted]"),
       onText: text => stdout.write(stripTerminalControls(text)),
-      onTool: (name, state) => console.error("\\n[tool " + stripTerminalControls(name) + " · " + stripTerminalControls(state) + "]"),
-      onApproval: details => console.error("\\n[approval required · " + stripTerminalControls(typeof details["action"] === "string" ? details["action"] : "Worker action") + " · " + stripTerminalControls(typeof details["scope"] === "string" ? details["scope"] : "unspecified scope") + "]"),
+      onTool: (name, state) => console.error("\n[tool " + stripTerminalControls(name) + " · " + stripTerminalControls(state) + "]"),
+      onApproval: details => console.error("\n[approval required · " + stripTerminalControls(typeof details["action"] === "string" ? details["action"] : "Worker action") + " · " + stripTerminalControls(typeof details["scope"] === "string" ? details["scope"] : "unspecified scope") + "]"),
       onConnection: (connected, error, attempt) => { if (!connected) console.error("[worker disconnected · retry " + attempt + "] " + stripTerminalControls(error instanceof Error ? error.message : String(error))); },
     });
     console.log("\n\n[run " + stripTerminalControls(result.run.id) + " · " + (stripTerminalControls(result.run.state ?? "unknown")) + " · session " + stripTerminalControls(result.session.id) + "]");
@@ -64,41 +80,8 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
   await initWorkspace(home, true);
   const config = loadConfig(home);
 
-  // Defer Worker execution dependencies until after command dispatch. The API
-  // Client can return before loading the DB, providers, agent loop, or MCP hub.
-  const { openDatabase } = await import("../db.js");
+  // Static imports keep the pkg-packaged ESM binary working (pkg cannot resolve dynamic import callbacks).
   const db = await openDatabase(config.paths.state);
-  const [
-    { OpenAICompatibleProvider },
-    { EmbeddingsProvider },
-    { estimateTokens, messageTokens, messageText },
-    { AgentRuntime },
-    { createClientCredential, revokeClientCredential, DEFAULT_CLIENT_SCOPES, PAPERCLIP_SCOPES, ADMIN_SCOPES },
-    { startWorkerService },
-    { MCPClientHub },
-    { startMCPServer },
-    { indexKnowledge },
-    { searchKnowledge },
-    { approveProposal, listProposals },
-    { loadSkills },
-    { HarnessEvolution },
-    { startTUI },
-  ] = await Promise.all([
-    import("../providers/openai-compatible.js"),
-    import("../providers/embeddings.js"),
-    import("../utils/tokens.js"),
-    import("../agent/runtime.js"),
-    import("../worker/auth.js"),
-    import("../worker/service.js"),
-    import("../mcp/client.js"),
-    import("../mcp/server.js"),
-    import("../knowledge/indexer.js"),
-    import("../knowledge/search.js"),
-    import("../knowledge/proposals.js"),
-    import("../skills/loader.js"),
-    import("../evolution/engine.js"),
-    import("../tui.js"),
-  ]);
 
   const provider = new OpenAICompatibleProvider(config.model.baseUrl, config.model.apiKey, config.model.name, config.model.temperature, config.model.maxOutputTokens);
   const mcp = new MCPClientHub();
