@@ -136,6 +136,7 @@ export async function startWorkerService(
     depth = 0,
     allowedToolGroups?: readonly AgentToolGroup[],
     parentSignal?: AbortSignal,
+    inputContent?: import("../types.js").MessageContent,
   ): Promise<void> => {
     const controller = new AbortController();
     const abortFromParent = () => controller.abort(parentSignal?.reason ?? new Error("Parent agent was cancelled."));
@@ -179,6 +180,7 @@ export async function startWorkerService(
         },
         onEvent: event => appendEvent(runId, event.type, redactEventData(event.data, config)),
       };
+      if (inputContent) runOptions.inputContent = inputContent;
       const result: AgentRunResult = await runtime.run(input, sessionId, runOptions);
       if (timedOut) throw new Error("Run deadline exceeded.");
       if (controller.signal.aborted) throw controller.signal.reason ?? new Error("Run cancelled.");
@@ -187,6 +189,14 @@ export async function startWorkerService(
         tool_calls: result.toolCalls,
         ...(result.promptTokens !== undefined ? { prompt_tokens: result.promptTokens } : {}),
         ...(result.completionTokens !== undefined ? { completion_tokens: result.completionTokens } : {}),
+        ...(result.metrics ? { metrics: {
+          model: result.metrics.model,
+          route: result.metrics.route,
+          duration_ms: result.metrics.durationMs,
+          tool_failures: result.metrics.toolFailures,
+          repeated_tool_calls: result.metrics.repeatedToolCalls,
+          retrieval_hits: result.metrics.retrievalHits,
+        } } : {}),
       };
       db.transitionWorkerRun(runId, "completed", { finishedAt: new Date().toISOString(), result: resultPayload, error: null });
       if (parentRunId) appendEvent(parentRunId, "agent.completed", { run_id: runId, parent_run_id: parentRunId, agent: agentName, text: resultPayload["text"] });
@@ -194,6 +204,7 @@ export async function startWorkerService(
         run_id: runId, tool_calls: result.toolCalls,
         ...(result.promptTokens !== undefined ? { prompt_tokens: result.promptTokens } : {}),
         ...(result.completionTokens !== undefined ? { completion_tokens: result.completionTokens } : {}),
+        ...(result.metrics ? { model: result.metrics.model, duration_ms: result.metrics.durationMs } : {}),
       });
     } catch (error) {
       const finishedAt = new Date().toISOString();
@@ -399,7 +410,7 @@ export async function startWorkerService(
           worker_version: options.workerVersion ?? VERSION,
           transports: ["unix", "http"],
           streaming: { protocol: "sse", durable: true, resumable: true, provider_chunks: false },
-          features: ["sessions", "runs", "run_cancellation", "run_timeouts", "idempotency", "sse_resume", "sqlite_event_history", "mcp_tools", "mcp_inventory", "local_skills", "skill_inventory", "context_compaction", "agent_profiles", "agent_delegation", "child_runs", "background_agents", "agent_tool_permissions", "agent_model_profiles"],
+          features: ["sessions", "runs", "run_cancellation", "run_timeouts", "idempotency", "sse_resume", "sqlite_event_history", "mcp_tools", "mcp_inventory", "local_skills", "skill_inventory", "context_compaction", "agent_profiles", "agent_delegation", "child_runs", "background_agents", "agent_tool_permissions", "agent_model_profiles", "model_routing", "multimodal_input", "run_metrics", "retrieval_rerank", "query_transform"],
           permissions: [...principal.scopes],
           limits: {
             max_input_chars: MAX_INPUT_CHARS,
@@ -485,8 +496,10 @@ export async function startWorkerService(
         if (shuttingDown) throw new ApiFailure(503, "WORKER_SHUTTING_DOWN", "The Worker is shutting down; retry against the Worker after it restarts.", true);
         const body = await readBody(req);
         const input = typeof body["input"] === "string" ? body["input"] : "";
+        const inputContent = parseInputContent(body["content"]);
+        const inputText = input || contentText(inputContent);
         const clientInstructions = typeof body["client_instructions"] === "string" ? body["client_instructions"] : undefined;
-        if (!input.trim() || input.length > MAX_INPUT_CHARS) throw new ApiFailure(400, "INVALID_INPUT", "input must contain 1 to 100000 characters.");
+        if (!inputText.trim() || inputText.length > MAX_INPUT_CHARS) throw new ApiFailure(400, "INVALID_INPUT", "input must contain 1 to 100000 characters.");
         if (clientInstructions !== undefined && clientInstructions.length > MAX_CLIENT_INSTRUCTIONS_CHARS) {
           throw new ApiFailure(400, "INVALID_CLIENT_INSTRUCTIONS", "client_instructions cannot exceed 20000 characters.");
         }
@@ -503,7 +516,7 @@ export async function startWorkerService(
           throw new ApiFailure(400, "INVALID_IDEMPOTENCY_KEY", "Idempotency-Key must be between 1 and 128 characters.");
         }
         const requestHash = createHash("sha256").update(JSON.stringify([
-          requestedSession ?? null, input, clientInstructions ?? null, timeoutMs, requestedAgent,
+          requestedSession ?? null, inputText, clientInstructions ?? null, timeoutMs, requestedAgent, inputContent ? "[multimodal]" : null,
         ])).digest("hex");
         if (idempotencyKey) {
           const previous = db.findWorkerRunByIdempotency(principal.id, idempotencyKey);
@@ -522,7 +535,7 @@ export async function startWorkerService(
           sessionId = session.id;
         } else {
           sessionId = randomUUID();
-          db.createSession(sessionId, input.slice(0, 90), principal.id);
+          db.createSession(sessionId, inputText.slice(0, 90), principal.id);
         }
         const runId = randomUUID();
         const timeoutAt = new Date(Date.now() + timeoutMs).toISOString();
@@ -543,7 +556,7 @@ export async function startWorkerService(
         }
         appendEvent(runId, "run.accepted", { run_id: runId, session_id: sessionId });
         recordRunSubmission(principal.id);
-        const task = executeRun(runId, sessionId, principal.id, input, clientInstructions, timeoutMs, requestedAgent, undefined, 0, rootProfile.allowedToolGroups);
+        const task = executeRun(runId, sessionId, principal.id, inputText, clientInstructions, timeoutMs, requestedAgent, undefined, 0, rootProfile.allowedToolGroups, undefined, inputContent ?? undefined);
         activeRunTasks.add(task);
         void task.finally(() => activeRunTasks.delete(task)).catch(() => undefined);
         const created = db.getWorkerRun(runId)!;
@@ -681,6 +694,43 @@ function redactSecrets(value: string, config: HarnessConfig): string {
   result = result.replace(/Bearer\s+[A-Za-z0-9._~-]{8,}/gi, "Bearer [REDACTED]");
   result = result.replace(/((?:api[_-]?key|token|secret|password)\s*[:=]\s*)[^\s,;]+/gi, "$1[REDACTED]");
   return result;
+}
+
+function parseInputContent(value: unknown): import("../types.js").MessageContent | undefined {
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value)) throw new ApiFailure(400, "INVALID_INPUT", "content must be an array of message parts when provided.");
+  if (value.length === 0 || value.length > 16) throw new ApiFailure(400, "INVALID_INPUT", "content must contain 1 to 16 parts.");
+  const parts: import("../types.js").MessageContentPart[] = [];
+  let total = 0;
+  for (const part of value) {
+    if (!part || typeof part !== "object" || Array.isArray(part)) throw new ApiFailure(400, "INVALID_INPUT", "Each content part must be an object.");
+    const p = part as Record<string, unknown>;
+    if (p["type"] === "text" && typeof p["text"] === "string") {
+      total += p["text"].length;
+      if (p["text"].length > MAX_INPUT_CHARS) throw new ApiFailure(400, "INVALID_INPUT", "Text content part is too large.");
+      parts.push({ type: "text", text: p["text"] });
+    } else if (p["type"] === "image_url" && p["image_url"] && typeof p["image_url"] === "object") {
+      const img = p["image_url"] as Record<string, unknown>;
+      const url = typeof img["url"] === "string" ? img["url"] : "";
+      if (!url || url.length > 2_000_000) throw new ApiFailure(400, "INVALID_INPUT", "image_url.url is required and must be bounded.");
+      // Allow data URLs and http(s) URLs only; no file: or other schemes.
+      if (!/^(data:image\/[a-z0-9.+-]+;base64,|https?:\/\/)/i.test(url)) {
+        throw new ApiFailure(400, "INVALID_INPUT", "image_url.url must be a data:image/*;base64 URL or an http(s) URL.");
+      }
+      const detail = img["detail"] === "low" || img["detail"] === "high" || img["detail"] === "auto" ? img["detail"] : undefined;
+      parts.push({ type: "image_url", image_url: { url, ...(detail ? { detail } : {}) } });
+    } else {
+      throw new ApiFailure(400, "INVALID_INPUT", "Unsupported content part type. Use text or image_url.");
+    }
+  }
+  if (total > MAX_INPUT_CHARS) throw new ApiFailure(400, "INVALID_INPUT", "Combined text content is too large.");
+  return parts;
+}
+
+function contentText(content: import("../types.js").MessageContent | undefined): string {
+  if (!content) return "";
+  if (typeof content === "string") return content;
+  return content.map(part => part.type === "text" ? part.text : "[image]").join("\n");
 }
 
 function redactEventData(data: Record<string, unknown>, config: HarnessConfig): Record<string, unknown> {

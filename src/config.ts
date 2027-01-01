@@ -2,6 +2,19 @@ import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
 
+export interface ModelRouteConfig {
+  baseUrl?: string;
+  model: string;
+  apiKey?: string;
+  temperature?: number;
+  maxOutputTokens?: number;
+  maxContextTokens?: number;
+  supportsVision?: boolean;
+  supportsTools?: boolean;
+  latencyMsHint?: number;
+  costWeight?: number;
+}
+
 export interface HarnessConfig {
   model: {
     baseUrl: string;
@@ -18,7 +31,27 @@ export interface HarnessConfig {
     recentMessages: number;
     compactAtRatio: number;
   };
-  agent: { maxToolRounds: number; maxToolOutputChars: number; allowShell: boolean; toolMode: "auto" | "native" | "json"; models?: Record<string, string> };
+  agent: {
+    maxToolRounds: number;
+    maxToolOutputChars: number;
+    allowShell: boolean;
+    toolMode: "auto" | "native" | "json";
+    models?: Record<string, string>;
+    maxRepeatedToolCalls?: number;
+    maxFailedToolRounds?: number;
+    stream?: boolean;
+  };
+  routing?: {
+    enabled?: boolean;
+    routes?: Record<string, ModelRouteConfig>;
+    default?: string;
+  };
+  retrieval?: {
+    rerank?: boolean;
+    queryTransform?: boolean;
+    maxCandidates?: number;
+  };
+  metrics?: { enabled?: boolean };
   paths: { raw: string; wiki: string; aiOut: string; state: string; workspace: string };
   mcp: { servers: Record<string, MCPServerConfig> };
   worker: {
@@ -77,7 +110,13 @@ export function defaultConfig(root = getHarnessHome()): HarnessConfig {
       allowShell: bool(process.env["HARNESS_ALLOW_SHELL"], false),
       toolMode: process.env["HARNESS_TOOL_MODE"] === "json" || process.env["HARNESS_TOOL_MODE"] === "native" ? process.env["HARNESS_TOOL_MODE"] : "auto",
       models: {},
+      maxRepeatedToolCalls: 2,
+      maxFailedToolRounds: 3,
+      stream: bool(process.env["HARNESS_STREAM"], false),
     },
+    routing: { enabled: bool(process.env["HARNESS_ROUTING"], false), routes: {}, default: "" },
+    retrieval: { rerank: bool(process.env["HARNESS_RETRIEVAL_RERANK"], false), queryTransform: bool(process.env["HARNESS_QUERY_TRANSFORM"], true), maxCandidates: number(process.env["HARNESS_RETRIEVAL_CANDIDATES"], 24) },
+    metrics: { enabled: bool(process.env["HARNESS_METRICS"], true) },
     paths: {
       raw: path.join(root, "RAW"),
       wiki: path.join(root, "wiki"),
@@ -113,6 +152,23 @@ export function loadConfig(root = getHarnessHome()): HarnessConfig {
   const agentModels = Object.fromEntries(Object.entries(user.agent?.models ?? {})
     .filter(([name, model]) => /^[a-z][a-z0-9_-]{0,31}$/i.test(name) && typeof model === "string" && Boolean(model.trim()) && model.length <= 128)
     .map(([name, model]) => [name, model.trim()]));
+  const routes = Object.fromEntries(Object.entries(user.routing?.routes ?? {})
+    .filter(([name, route]) => /^[a-z][a-z0-9_-]{0,31}$/i.test(name) && route && typeof route === "object" && typeof (route as ModelRouteConfig).model === "string" && String((route as ModelRouteConfig).model).trim())
+    .map(([name, route]) => {
+      const r = route as ModelRouteConfig;
+      return [name, {
+        model: r.model.trim(),
+        ...(typeof r.baseUrl === "string" && r.baseUrl.trim() ? { baseUrl: r.baseUrl.trim() } : {}),
+        ...(typeof r.apiKey === "string" ? { apiKey: r.apiKey } : {}),
+        ...(typeof r.temperature === "number" ? { temperature: r.temperature } : {}),
+        ...(typeof r.maxOutputTokens === "number" ? { maxOutputTokens: r.maxOutputTokens } : {}),
+        ...(typeof r.maxContextTokens === "number" ? { maxContextTokens: r.maxContextTokens } : {}),
+        ...(typeof r.supportsVision === "boolean" ? { supportsVision: r.supportsVision } : {}),
+        ...(typeof r.supportsTools === "boolean" ? { supportsTools: r.supportsTools } : {}),
+        ...(typeof r.latencyMsHint === "number" ? { latencyMsHint: r.latencyMsHint } : {}),
+        ...(typeof r.costWeight === "number" ? { costWeight: r.costWeight } : {}),
+      } satisfies ModelRouteConfig];
+    }));
   return {
     ...base,
     ...user,
@@ -120,6 +176,9 @@ export function loadConfig(root = getHarnessHome()): HarnessConfig {
     embeddings: { ...base.embeddings, ...user.embeddings },
     context: { ...base.context, ...user.context },
     agent: { ...base.agent, ...user.agent, models: { ...base.agent.models, ...agentModels } },
+    routing: { ...base.routing, ...user.routing, routes: { ...(base.routing?.routes ?? {}), ...routes } },
+    retrieval: { ...base.retrieval, ...user.retrieval },
+    metrics: { ...base.metrics, ...user.metrics },
     paths: {
       raw: relativeOrAbsolute(user.paths?.raw, base.paths.raw),
       wiki: relativeOrAbsolute(user.paths?.wiki, base.paths.wiki),

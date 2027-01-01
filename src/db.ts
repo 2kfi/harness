@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { ensureDir } from "./utils/fs.js";
-import type { ChatMessage, SearchResult, KnowledgeFilters } from "./types.js";
+import type { ChatMessage, MessageContent, SearchResult, KnowledgeFilters } from "./types.js";
 
 export class HarnessDB {
   readonly raw: DatabaseSync;
@@ -185,9 +185,12 @@ export class HarnessDB {
 
   saveMessage(sessionId: string, message: ChatMessage): number {
     const now = new Date().toISOString();
+    const content = typeof message.content === "string" || message.content === null
+      ? message.content
+      : JSON.stringify(message.content);
     const result = this.raw.prepare(`INSERT INTO messages(session_id,role,content,name,tool_call_id,tool_calls,created_at)
       VALUES(?,?,?,?,?,?,?)`).run(
-      sessionId, message.role, message.content, message.name ?? null, message.tool_call_id ?? null,
+      sessionId, message.role, content, message.name ?? null, message.tool_call_id ?? null,
       message.tool_calls ? JSON.stringify(message.tool_calls) : null, now,
     );
     this.raw.prepare("UPDATE sessions SET updated_at=? WHERE id=?").run(now, sessionId);
@@ -200,7 +203,7 @@ export class HarnessDB {
       id: Number(row["id"]),
       message: {
         role: row["role"] as ChatMessage["role"],
-        content: row["content"] === null ? null : String(row["content"]),
+        content: parseStoredContent(row["content"]),
         ...(row["name"] ? { name: String(row["name"]) } : {}),
         ...(row["tool_call_id"] ? { tool_call_id: String(row["tool_call_id"]) } : {}),
         ...(row["tool_calls"] ? { tool_calls: JSON.parse(String(row["tool_calls"])) as NonNullable<ChatMessage["tool_calls"]> } : {}),
@@ -388,4 +391,18 @@ function safeMetadata(value: string): Record<string, string> {
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
     return Object.fromEntries(Object.entries(parsed).filter((entry): entry is [string, string] => typeof entry[1] === "string"));
   } catch { return {}; }
+}
+
+function parseStoredContent(value: unknown): MessageContent {
+  if (value === null || value === undefined) return null;
+  const text = String(value);
+  if (!text.startsWith("[")) return text;
+  try {
+    const parsed: unknown = JSON.parse(text);
+    if (!Array.isArray(parsed)) return text;
+    const parts = parsed.filter((part): part is { type: string } => !!part && typeof part === "object" && "type" in (part as Record<string, unknown>));
+    const valid = parts.every(part => (part.type === "text" && typeof (part as { text?: unknown }).text === "string")
+      || (part.type === "image_url" && typeof (part as { image_url?: { url?: unknown } }).image_url?.url === "string"));
+    return valid ? (parsed as MessageContent) : text;
+  } catch { return text; }
 }

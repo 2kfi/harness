@@ -4,7 +4,7 @@ import type { HarnessConfig } from "../config.js";
 import type { HarnessDB } from "../db.js";
 import type { OpenAICompatibleProvider } from "../providers/openai-compatible.js";
 import type { ChatMessage, SearchResult } from "../types.js";
-import { estimateTokens, messageTokens, clipText } from "../utils/tokens.js";
+import { estimateTokens, messageTokens, clipText, messageText } from "../utils/tokens.js";
 import { searchKnowledge } from "../knowledge/search.js";
 import type { Skill } from "../skills/loader.js";
 import type { EmbeddingsProvider } from "../providers/embeddings.js";
@@ -87,7 +87,11 @@ export class ContextManager {
       try { queryEmbedding = (await this.embeddings.embed([task]))?.[0]; }
       catch (error) { process.stderr.write(`[retrieval] Semantic search unavailable; using FTS5: ${error instanceof Error ? error.message : String(error)}\n`); }
     }
-    const references = searchKnowledge(this.db, task, 7, false, queryEmbedding);
+    const references = searchKnowledge(this.db, task, 7, false, queryEmbedding, {}, {
+      rerank: this.config.retrieval?.rerank === true,
+      queryTransform: this.config.retrieval?.queryTransform !== false,
+      maxCandidates: this.config.retrieval?.maxCandidates ?? 24,
+    });
     const memories = this.db.searchMemories(task, 5);
     const inputBudget = Math.max(512, this.config.context.maxTokens - this.config.context.reserveOutputTokens);
     const activeHarness = clipText(await this.loadActiveHarness(), Math.min(1000, Math.floor(inputBudget * 0.14)));
@@ -127,12 +131,12 @@ export class ContextManager {
         result.splice(1, nextUser);
         continue;
       }
-      const toolMessage = result.find((message, index) => index > 0 && message.role === "tool" && (message.content?.length ?? 0) > 500);
-      if (toolMessage) {
+      const toolMessage = result.find((message, index) => index > 0 && message.role === "tool" && typeof message.content === "string" && message.content.length > 500);
+      if (toolMessage && typeof toolMessage.content === "string") {
         const excess = messageTokens(result) - budget;
-        const currentLength = toolMessage.content?.length ?? 0;
+        const currentLength = toolMessage.content.length;
         const target = Math.max(420, currentLength - Math.max(400, excess * 3.2));
-        toolMessage.content = clipText(toolMessage.content ?? "", target);
+        toolMessage.content = clipText(toolMessage.content, target);
         continue;
       }
       const olderAssistant = result.findIndex((message, index) => index > 1 && index < result.length - 1 && message.role === "assistant" && !message.tool_calls);
@@ -144,10 +148,15 @@ export class ContextManager {
           if (result[index]?.role === "user") { newestUser = index; break; }
         }
         if (newestUser > 1) { result.splice(1, newestUser - 1); continue; }
-        const current = firstBody.content ?? "";
-        const excess = messageTokens(result) - budget;
-        const target = Math.max(0, current.length - Math.ceil(excess * 2.6));
-        firstBody.content = current.slice(0, target);
+        if (typeof firstBody.content === "string") {
+          const current = firstBody.content;
+          const excess = messageTokens(result) - budget;
+          const target = Math.max(0, current.length - Math.ceil(excess * 2.6));
+          firstBody.content = current.slice(0, target);
+        } else {
+          // Multimodal content is not safely truncatable here; drop it to preserve budget.
+          result.splice(1, 1);
+        }
       } else if (result.length > 2) { result.splice(1, 1); }
       else break;
     }
@@ -156,11 +165,15 @@ export class ContextManager {
       // request, and discard older context rather than silently exceed the model limit.
       const latestUser = [...result].reverse().find(message => message.role === "user");
       const systemTokens = Math.max(32, Math.floor((budget - 20) * 0.40));
-      result[0].content = (result[0].content ?? "").slice(0, Math.floor(systemTokens * 2.4));
+      const sys = typeof result[0].content === "string" ? result[0].content : messageText(result[0].content);
+      result[0].content = sys.slice(0, Math.floor(systemTokens * 2.4));
       const systemCost = messageTokens([result[0]]);
       const userChars = Math.max(0, Math.floor((budget - systemCost - 6) * 2.4));
       result.splice(1);
-      if (latestUser) result.push({ ...latestUser, content: (latestUser.content ?? "").slice(0, userChars) });
+      if (latestUser) {
+        const content = typeof latestUser.content === "string" ? latestUser.content.slice(0, userChars) : latestUser.content;
+        result.push({ ...latestUser, content });
+      }
     }
     // If a history slice begins halfway through an old tool round, advance to the next user message.
     while (result.length > 2 && result[1]?.role !== "user") result.splice(1, 1);
@@ -181,7 +194,7 @@ function serializeForSummary(message: ChatMessage): string {
   const toolCalls = message.tool_calls?.length
     ? `\nTool calls: ${message.tool_calls.map(call => `${call.function.name}(${call.function.arguments})`).join("; ")}`
     : "";
-  return `${header}: ${clipText(message.content ?? "", 1500)}${toolCalls}`;
+  return `${header}: ${clipText(messageText(message.content), 1500)}${toolCalls}`;
 }
 
 function fallbackSummary(messages: ChatMessage[]): string {
