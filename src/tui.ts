@@ -5,6 +5,7 @@ import type { HarnessConfig } from "./config.js";
 import type { HarnessDB } from "./db.js";
 import type { OpenAICompatibleProvider } from "./providers/openai-compatible.js";
 import type { ChatMessage } from "./types.js";
+import { messageText } from "./utils/tokens.js";
 import { AgentRuntime } from "./agent/runtime.js";
 import { MCPClientHub } from "./mcp/client.js";
 import { indexKnowledge } from "./knowledge/indexer.js";
@@ -301,10 +302,10 @@ export async function startTUI(
 }
 
 function displayMessage(message: ChatMessage): DisplayLine | undefined {
-  if (message.role === "tool") return { role: "tool", text: (message.name ?? "tool") + "\n" + (message.content ?? "") };
+  if (message.role === "tool") return { role: "tool", text: (message.name ?? "tool") + "\n" + messageText(message.content) };
   if (message.role === "assistant" && message.tool_calls?.length) {
     return { role: "tool", text: "Calling " + message.tool_calls.map(call => call.function.name).join(", ") };
   }
   if (message.role === "system") return undefined;
-  return { role: message.role, text: message.content ?? "" };
+  return { role: message.role, text: messageText(message.content) };
 }

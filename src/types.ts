@@ -6,9 +6,17 @@ export interface ToolCall {
   function: { name: string; arguments: string };
 }
 
+export interface TextContentPart { type: "text"; text: string }
+export interface ImageContentPart {
+  type: "image_url";
+  image_url: { url: string; detail?: "auto" | "low" | "high" };
+}
+export type MessageContentPart = TextContentPart | ImageContentPart;
+export type MessageContent = string | null | MessageContentPart[];
+
 export interface ChatMessage {
   role: MessageRole;
-  content: string | null;
+  content: MessageContent;
   name?: string;
   tool_call_id?: string;
   tool_calls?: ToolCall[];
@@ -30,6 +38,7 @@ export interface ChatRequest {
   tool_choice?: "auto" | "none";
   temperature?: number;
   max_tokens?: number;
+  stream?: boolean;
 }
 
 export interface ChatResponse {
@@ -37,6 +46,9 @@ export interface ChatResponse {
   toolCalls: ToolCall[];
   finishReason: string | null;
   usage?: { promptTokens?: number; completionTokens?: number; totalTokens?: number };
+  model?: string;
+  latencyMs?: number;
+  timeToFirstTokenMs?: number;
 }
 
 export interface KnowledgeFilters {

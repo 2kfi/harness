@@ -160,8 +160,44 @@ The runtime includes:
 - MCP client support for stdio and Streamable HTTP.
 - A small MCP server exposing knowledge and memory operations.
 - An evidence-based harness improvement loop with explicit human adoption.
+- Adaptive reasoning safeguards: repeated tool-call loop detection, failed-round budgets, and per-run metrics.
+- Optional task-aware model routing (separate models for execution/planning/summarization/vision via config).
+- Multimodal message support (text + image_url parts) with vision-route selection when configured.
+- Improved hybrid retrieval with optional query transformation and lightweight reranking (no extra model required).
 
 Tool calling reliability still depends on the model and its serving template. The JSON mode is a fallback protocol, not a guarantee that every small model will call tools correctly.
+
+### Advanced configuration (optional)
+
+All features remain backward compatible; defaults keep the existing single-model local behavior.
+
+```json
+{
+  "agent": {
+    "maxToolRounds": 8,
+    "maxRepeatedToolCalls": 2,
+    "maxFailedToolRounds": 3,
+    "stream": false,
+    "models": { "build": "qwen3.5:0.8b", "plan": "qwen3.5:0.8b" }
+  },
+  "routing": {
+    "enabled": true,
+    "default": "local",
+    "routes": {
+      "local": { "model": "qwen3.5:0.8b", "baseUrl": "http://127.0.0.1:11434/v1", "supportsTools": true },
+      "vision": { "model": "llava:7b", "baseUrl": "http://127.0.0.1:11434/v1", "supportsVision": true }
+    }
+  },
+  "retrieval": { "queryTransform": true, "rerank": true, "maxCandidates": 24 },
+  "metrics": { "enabled": true }
+}
+```
+
+Notes:
+- `routing.routes` selects OpenAI-compatible models per purpose; image inputs pick a `supportsVision` route when available.
+- `maxRepeatedToolCalls` / `maxFailedToolRounds` prevent stuck loops and wasted calls on small models.
+- Retrieval reranking/query transform are lightweight and local (no extra model). Embeddings remain optional.
+- Multimodal inputs are accepted through the Worker API `content` array (`text` / `image_url` parts) and passed through to vision-capable providers.
 
 ## Safety defaults
 
@@ -240,7 +276,7 @@ To publish a release, update `package.json` and `src/version.ts` to the same ver
 
 ## Current limitations
 
-This is a small CLI/runtime, not a full IDE. Streaming output, graphical file editing, subagents, OS-level command sandboxing, exact tokenizers for every model family, reranking, and comprehensive language documentation are not included yet. The initial wiki seeds compact starter references; add authoritative material to RAW and curate the parts you need in wiki.
+This is a small CLI/runtime, not a full IDE. Graphical file editing, OS-level command sandboxing, exact tokenizers for every model family, and comprehensive language documentation are not included. Retrieval reranking/query-transform are lightweight local heuristics (not cross-encoder models). Streaming is supported for plain-text model responses when enabled; tool-call streaming is not implemented. Multimodal support is limited to image inputs passed to configured vision-capable providers. The initial wiki seeds compact starter references; add authoritative material to RAW and curate the parts you need in wiki.
 
 The token estimator is a conservative heuristic, not a promise of exact provider token counts. Configure the context window to match the chosen model and leave sufficient output reserve.
 

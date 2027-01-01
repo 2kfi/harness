@@ -105,11 +105,16 @@ Requires runs:write. Request:
     {
       "session_id": "optional-existing-session-id",
       "input": "Inspect the repository and explain the failure.",
+      "content": [
+        { "type": "text", "text": "Describe this image" },
+        { "type": "image_url", "image_url": { "url": "data:image/png;base64,..." } }
+      ],
       "client_instructions": "Prefer concise explanations.",
       "timeout_ms": 180000
     }
 
-- input is required (1–100,000 characters).
+- input is required (1–100,000 characters) unless `content` provides the text.
+- `content` is optional and supports multimodal OpenAI-compatible parts (`text`, `image_url`). Image URLs must be `data:image/*;base64,...` or `https://...`.
 - session_id is optional. When omitted, the Worker creates a session owned by the credential that submitted the run.
 - client_instructions is optional (maximum 20,000 characters) and is appended as untrusted user content.
 - timeout_ms is optional; default 180,000, minimum 1,000, maximum 600,000.

@@ -71,7 +71,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
   const [
     { OpenAICompatibleProvider },
     { EmbeddingsProvider },
-    { estimateTokens, messageTokens },
+    { estimateTokens, messageTokens, messageText },
     { AgentRuntime },
     { createClientCredential, revokeClientCredential, DEFAULT_CLIENT_SCOPES, PAPERCLIP_SCOPES, ADMIN_SCOPES },
     { startWorkerService },
@@ -215,7 +215,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
           "\nOutput reserve: " + config.context.reserveOutputTokens +
           "\nEffective input budget: " + (config.context.maxTokens - config.context.reserveOutputTokens) +
           "\nLatest durable summary: " + (summary ? summary.content.length + " chars through message #" + summary.through_message_id : "none") +
-          "\nLatest user message: " + (lastUser ? "#" + lastUser.id + ", " + estimateTokens(lastUser.message.content ?? "") + " estimated tokens" : "none"),
+          "\nLatest user message: " + (lastUser ? "#" + lastUser.id + ", " + estimateTokens(messageText(lastUser.message.content)) + " estimated tokens" : "none"),
         );
         return;
       }

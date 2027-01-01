@@ -43,6 +43,15 @@ export interface WorkerSession {
   message_count: number;
 }
 
+export interface WorkerRunMetrics {
+  model?: string;
+  route?: string;
+  duration_ms?: number;
+  tool_failures?: number;
+  repeated_tool_calls?: number;
+  retrieval_hits?: number;
+}
+
 export interface WorkerRun {
   id: string;
   session_id: string;
@@ -52,7 +61,7 @@ export interface WorkerRun {
   started_at: string | null;
   finished_at: string | null;
   timeout_at: string | null;
-  result: { text: string; tool_calls: number; prompt_tokens?: number; completion_tokens?: number } | null;
+  result: { text: string; tool_calls: number; prompt_tokens?: number; completion_tokens?: number; metrics?: WorkerRunMetrics } | null;
   error: { code: string; message: string; retryable: boolean } | null;
   parent_run_id?: string | null;
   agent_name?: string;
@@ -74,6 +83,10 @@ export interface CreateSessionRequest {
 export interface CreateRunRequest {
   session_id?: string;
   input: string;
+  content?: Array<
+    | { type: "text"; text: string }
+    | { type: "image_url"; image_url: { url: string; detail?: "auto" | "low" | "high" } }
+  >;
   agent?: string;
   client_instructions?: string;
   timeout_ms?: number;
