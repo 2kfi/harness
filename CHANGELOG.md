@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.1 — Small-model platform upgrades
+
+- Added adaptive runtime safeguards: repeated tool-call loop detection, failed-round budgets, and per-run metrics.
+- Added deterministic task-aware model routing with configurable routes and vision-route selection.
+- Improved hybrid retrieval with optional query transform, lightweight local rerank, and near-duplicate dedupe (trust boundaries preserved).
+- Added OpenAI-compatible multimodal message support (`text` + `image_url`) across runtime, DB, and Worker API.
+- Added optional streaming for plain-text model responses.
+
 ## 0.3.0 — Separate Client, Worker, and Server binaries
 
 - Publish the Worker API as a standalone `harness-worker` executable while preserving `harness` as the Client/TUI executable.
