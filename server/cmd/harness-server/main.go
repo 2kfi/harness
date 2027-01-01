@@ -7,9 +7,11 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -25,6 +27,8 @@ var version = "dev"
 func main() {
 	showVersion := flag.Bool("version", false, "Print version and exit")
 	configPath := flag.String("config", "", "Path to JSON server configuration file")
+	host := flag.String("host", "", "Listen host (overrides listen_address host)")
+	port := flag.Int("port", 0, "Listen port (overrides listen_address port)")
 	flag.Parse()
 	if *showVersion {
 		fmt.Println(version)
@@ -33,6 +37,16 @@ func main() {
 
 	cfg, err := config.Load(*configPath)
 	if err != nil { slog.Error("load configuration", "error", err); os.Exit(1) }
+	if *host != "" || *port != 0 {
+		h, p, err := splitListenAddress(cfg.ListenAddress)
+		if err != nil { slog.Error("parse listen address", "error", err); os.Exit(1) }
+		if strings.TrimSpace(*host) != "" { h = strings.TrimSpace(*host) }
+		if *port != 0 {
+			if *port < 1 || *port > 65535 { slog.Error("invalid port", "port", *port); os.Exit(1) }
+			p = *port
+		}
+		cfg.ListenAddress = net.JoinHostPort(h, strconv.Itoa(p))
+	}
 	if err := os.MkdirAll(cfg.DataDir, 0700); err != nil { slog.Error("create data directory", "error", err); os.Exit(1) }
 	if err := os.Chmod(cfg.DataDir, 0700); err != nil { slog.Error("secure data directory", "error", err); os.Exit(1) }
 
@@ -68,6 +82,20 @@ func main() {
 		slog.Error("HTTP server stopped", "error", err)
 		os.Exit(1)
 	}
+}
+
+func splitListenAddress(address string) (string, int, error) {
+	host, portStr, err := net.SplitHostPort(strings.TrimSpace(address))
+	if err != nil {
+		// Allow bare ":8787" or "127.0.0.1:8787" forms; also tolerate host-only.
+		return "", 0, fmt.Errorf("invalid listen address %q: %w", address, err)
+	}
+	if host == "" { host = "127.0.0.1" }
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 1 || port > 65535 {
+		return "", 0, fmt.Errorf("invalid listen port in %q", address)
+	}
+	return host, port, nil
 }
 
 func bootstrapAdministrator(db *store.Store, username, password string) error {

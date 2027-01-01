@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.3 — Host/port CLI overrides
+
+- Added `--host` and `--port` flags to `harness-server`.
+- Added `--host` and `--port` flags to `harness-worker` / `harness worker start`.
+
 ## 0.3.2 — Fix packaged CLI startup
 
 - Fixed pkg-packaged ESM binary startup failure (`A dynamic import callback was not specified`) by using static imports in the CLI entrypoint.

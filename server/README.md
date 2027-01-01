@@ -30,7 +30,7 @@ CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o ./dist/harness-server ./cmd
 
 The SQLite driver is pure Go; `CGO_ENABLED=0` avoids a dependency on system SQLite headers or a C toolchain.
 
-The default listener is `127.0.0.1:8787`. The default data directory is `~/.harness-server`. The embedded administration UI is at http://127.0.0.1:8787/ui/.
+The default listener is `127.0.0.1:8787` (override with `--host`/`--port`, `SERVER_LISTEN`, or config). The default data directory is `~/.harness-server`. The embedded administration UI is at http://127.0.0.1:8787/ui/.
 
 ### First administrator
 

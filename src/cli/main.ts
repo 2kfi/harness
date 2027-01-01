@@ -111,6 +111,14 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
           return;
         }
         if (args[0] === "start") {
+          const host = argValue(args, "--host");
+          const portRaw = argValue(args, "--port");
+          if (host) config.worker.httpHost = host.trim();
+          if (portRaw !== undefined) {
+            const port = Number(portRaw);
+            if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("Invalid --port: must be an integer between 1 and 65535.");
+            config.worker.httpPort = port;
+          }
           await mcp.connectConfigured(config.mcp.servers);
           const service = await startWorkerService(config, db, provider, mcp);
           console.log("Worker API listening at " + service.httpAddress);
@@ -127,7 +135,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
           }
           return;
         }
-        throw new Error("Usage: harness worker <start|token create|token revoke> ...");
+        throw new Error("Usage: harness worker start [--host HOST] [--port PORT] | harness worker token create <tui|paperclip|admin> [label] | harness worker token revoke <credential-id>");
       }
       case "tui":
       case "chat":
@@ -362,7 +370,7 @@ function help(): void {
     "  harness memory add|search ...      Persistent notes\n" +
     "  harness skills                     List SKILL.md files\n" +
     "  harness mcp server|list            MCP server or configured clients\n" +
-    "  harness worker start               Start the headless Worker API\n" +
+    "  harness worker start [--host H] [--port P]  Start the headless Worker API\n" +
     "  harness worker token create <tui|paperclip|admin> [label]  Create a scoped bearer credential\n" +
     "  harness worker token revoke <id>   Revoke a bearer credential\n" +
     "  harness evolve <task>              Propose → Probe → Compose improvement\n\n" +

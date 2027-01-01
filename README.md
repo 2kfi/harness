@@ -227,8 +227,8 @@ harness mcp list                   Show configured MCP servers
 harness evolve "task"              Propose → Probe → Compose
 harness evolve list                List improvement candidates
 harness evolve adopt <id>          Explicitly adopt a reviewed candidate
-harness-worker                     Start the standalone headless Worker
-harness-server --version           Show the standalone Server version
+harness-worker [--host H --port P] Start the standalone headless Worker
+harness-server [--host H --port P] Start the standalone Server control plane
 ```
 
 ## Optional Server control plane
@@ -247,7 +247,7 @@ harness-server
 
 The Server stores its data under `~/.harness-server` by default. On first launch, set `SERVER_ADMIN_USERNAME` and `SERVER_ADMIN_PASSWORD` (minimum 12 characters) to bootstrap the initial administrator. The default listener is `127.0.0.1:8787`; the embedded admin UI is available at `/ui/`.
 
-The Worker and Client share the TypeScript runtime but ship as separate executables. Start `harness-worker` on the machine that executes agent runs, then start `harness` on the operator's terminal. The Server is independent and never proxies execution.
+The Worker and Client share the TypeScript runtime but ship as separate executables. Start `harness-worker` on the machine that executes agent runs (optional `--host`/`--port` override the configured listen address), then start `harness` on the operator's terminal. The Server is independent and never proxies execution (`harness-server --host 0.0.0.0 --port 8787`).
 
 See [Server deployment, configuration, API, and security documentation](server/README.md) before exposing it beyond localhost.
 
