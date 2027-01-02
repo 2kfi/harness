@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.4.0 — Pi TUI integration and platform QOL
+
+- Vendored pi-mono TUI (`packages/tui`, MIT) into `src/pi-tui/` with attribution and rewired the Worker client TUI to pi-tui components.
+- Fixed `harness run` client flag parsing leak and added fail-fast missing/unknown flag validation.
+- Added strict numeric config parsing/range checks (TS) and strict server env bool/int parsing with key-named errors.
+- Improved Worker observability: `x-request-id` on responses, structured internal-error logs, additive health fields, richer startup log/token hint.
+- Improved Server QOL: `-h/--help`, version in startup/health, early listen-address validation.
+- Aligned help/README with actual client TUI commands and documented `doctor/config` and client/worker flags.
+
 ## 0.3.3 — Host/port CLI overrides
 
 - Added `--host` and `--port` flags to `harness-server`.
