@@ -388,18 +388,33 @@ export async function startWorkerService(
     if (!res.destroyed) res.end();
   };
 
+  const logInternalFailure = (fields: Record<string, unknown>): void => {
+    console.error(JSON.stringify({ level: "error", component: "worker", ...fields }));
+  };
+
   const handle = async (req: IncomingMessage, res: ServerResponse, transport: "unix" | "http"): Promise<void> => {
     const requestId = randomUUID();
+    res.setHeader("x-request-id", requestId);
+    const method = req.method ?? "GET";
+    const pathname = (() => { try { return new URL(req.url ?? "/", "http://worker.local").pathname; } catch { return "/"; } })();
+    let principalId = "anonymous";
     try {
       const principal = authenticateRequest(req.headers, config.paths.state, transport);
       if (!principal) throw new ApiFailure(401, "UNAUTHENTICATED", "A valid scoped bearer credential is required.");
+      principalId = principal.id;
       const url = new URL(req.url ?? "/", "http://worker.local");
-      const pathname = url.pathname;
-      const method = req.method ?? "GET";
+      // pathname/method already computed above
 
       if (method === "GET" && pathname === "/v1/health") {
         requireScope(principal, "capabilities:read");
-        sendJson(res, 200, { status: "ok", api_version: WORKER_API_VERSION, started_at: startedAt, server_time: new Date().toISOString() });
+        sendJson(res, 200, {
+          status: "ok",
+          api_version: WORKER_API_VERSION,
+          worker_version: options.workerVersion ?? VERSION,
+          active_runs: activeRuns.size,
+          started_at: startedAt,
+          server_time: new Date().toISOString(),
+        });
         return;
       }
 
@@ -617,13 +632,20 @@ export async function startWorkerService(
       throw new ApiFailure(404, "NOT_FOUND", "The requested Worker API resource does not exist.");
     } catch (error) {
       if (res.headersSent) {
+        const message = safeError(error);
+        logInternalFailure({ request_id: requestId, method, path: pathname, transport, principal: principalId, code: "INTERNAL_ERROR", message });
         if (!res.destroyed) res.end();
         return;
       }
       if (error instanceof ApiFailure) {
+        if (error.status >= 500) {
+          logInternalFailure({ request_id: requestId, method, path: pathname, transport, principal: principalId, code: error.code, message: redactSecrets(error.message, config) });
+        }
         fail(res, error.status, error.code, error.message, error.retryable, requestId);
       } else {
-        fail(res, 500, "INTERNAL_ERROR", redactSecrets(error instanceof Error ? error.message : String(error), config), true, requestId);
+        const message = safeError(error);
+        logInternalFailure({ request_id: requestId, method, path: pathname, transport, principal: principalId, code: "INTERNAL_ERROR", message });
+        fail(res, 500, "INTERNAL_ERROR", message, true, requestId);
       }
     }
   };

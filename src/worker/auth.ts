@@ -83,6 +83,10 @@ export function revokeClientCredential(stateDir: string, id: string): boolean {
   return true;
 }
 
+export function hasActiveClientCredentials(stateDir: string): boolean {
+  return readStore(stateDir).credentials.some(item => !item.revoked_at);
+}
+
 export function authenticateRequest(
   headers: IncomingHttpHeaders,
   stateDir: string,

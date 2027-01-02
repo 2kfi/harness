@@ -64,3 +64,30 @@ func quote(value string) string {
 	encoded, _ := json.Marshal(value)
 	return string(encoded)
 }
+
+func TestLoadRejectsMalformedBoolEnv(t *testing.T) {
+	clearConfigEnv(t)
+	t.Setenv("SERVER_TRUST_PROXY", "definitely")
+	_, err := Load("")
+	if err == nil || err.Error() != "SERVER_TRUST_PROXY must be a boolean (true/false/1/0)" {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestLoadRejectsMalformedIntEnv(t *testing.T) {
+	clearConfigEnv(t)
+	t.Setenv("SERVER_SESSION_TTL_HOURS", "12h")
+	_, err := Load("")
+	if err == nil || err.Error() != "SERVER_SESSION_TTL_HOURS must be an integer" {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestLoadRejectsInvalidListenAddress(t *testing.T) {
+	clearConfigEnv(t)
+	t.Setenv("SERVER_LISTEN", "not-a-hostport")
+	_, err := Load("")
+	if err == nil || err.Error() != "listen_address must be a valid host:port" {
+		t.Fatalf("err = %v", err)
+	}
+}

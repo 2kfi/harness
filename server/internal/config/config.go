@@ -3,6 +3,7 @@ package config
 import (
 	"encoding/json"
 	"errors"
+	"net"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -80,12 +81,31 @@ func Load(configPath string) (Config, error) {
 	}
 	cfg.AdminUsername = strings.TrimSpace(os.Getenv("SERVER_ADMIN_USERNAME"))
 	cfg.AdminPassword = os.Getenv("SERVER_ADMIN_PASSWORD")
-	cfg.TrustProxy = envBool("SERVER_TRUST_PROXY", cfg.TrustProxy)
-	cfg.SessionTTLHours = envInt("SERVER_SESSION_TTL_HOURS", cfg.SessionTTLHours)
-	cfg.EnrollmentTTLMinute = envInt("SERVER_ENROLLMENT_TTL_MINUTES", cfg.EnrollmentTTLMinute)
-	cfg.WorkerOfflineSecs = envInt("SERVER_WORKER_OFFLINE_SECONDS", cfg.WorkerOfflineSecs)
+	var err error
+	if cfg.TrustProxy, err = envBool("SERVER_TRUST_PROXY", cfg.TrustProxy); err != nil {
+		return Config{}, err
+	}
+	if cfg.SessionTTLHours, err = envInt("SERVER_SESSION_TTL_HOURS", cfg.SessionTTLHours); err != nil {
+		return Config{}, err
+	}
+	if cfg.EnrollmentTTLMinute, err = envInt("SERVER_ENROLLMENT_TTL_MINUTES", cfg.EnrollmentTTLMinute); err != nil {
+		return Config{}, err
+	}
+	if cfg.WorkerOfflineSecs, err = envInt("SERVER_WORKER_OFFLINE_SECONDS", cfg.WorkerOfflineSecs); err != nil {
+		return Config{}, err
+	}
 	if cfg.ListenAddress == "" || cfg.DataDir == "" {
 		return Config{}, errors.New("listen address and data directory are required")
+	}
+	if _, _, err := net.SplitHostPort(cfg.ListenAddress); err != nil {
+		return Config{}, errors.New("listen_address must be a valid host:port")
+	} else {
+		host, portStr, _ := net.SplitHostPort(cfg.ListenAddress)
+		port, err := strconv.Atoi(portStr)
+		if err != nil || port < 1 || port > 65535 {
+			return Config{}, errors.New("listen_address port must be between 1 and 65535")
+		}
+		_ = host
 	}
 	cfg.DataDir = expandHome(cfg.DataDir)
 	if !databaseConfigured || strings.TrimSpace(cfg.DatabasePath) == "" {
@@ -116,24 +136,31 @@ func Load(configPath string) (Config, error) {
 	return cfg, nil
 }
 
-func envBool(key string, fallback bool) bool {
+func envBool(key string, fallback bool) (bool, error) {
 	value, ok := os.LookupEnv(key)
-	if !ok {
-		return fallback
+	if !ok || strings.TrimSpace(value) == "" {
+		return fallback, nil
 	}
-	return strings.EqualFold(strings.TrimSpace(value), "true") || strings.TrimSpace(value) == "1"
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "true", "1":
+		return true, nil
+	case "false", "0":
+		return false, nil
+	default:
+		return false, errors.New(key + " must be a boolean (true/false/1/0)")
+	}
 }
 
-func envInt(key string, fallback int) int {
+func envInt(key string, fallback int) (int, error) {
 	value, ok := os.LookupEnv(key)
-	if !ok {
-		return fallback
+	if !ok || strings.TrimSpace(value) == "" {
+		return fallback, nil
 	}
 	parsed, err := strconv.Atoi(strings.TrimSpace(value))
 	if err != nil {
-		return fallback
+		return 0, errors.New(key + " must be an integer")
 	}
-	return parsed
+	return parsed, nil
 }
 
 func expandHome(value string) string {

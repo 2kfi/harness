@@ -32,6 +32,7 @@ type Server struct {
 	dummyHash string
 	loginMu   sync.Mutex
 	loginHits map[string][]time.Time
+	version   string
 }
 
 type User struct {
@@ -45,7 +46,7 @@ type contextKey string
 
 const userContextKey contextKey = "harness-user"
 
-func New(db *store.Store, cfg config.Config) (*Server, error) {
+func New(db *store.Store, cfg config.Config, version ...string) (*Server, error) {
 	if err := createPrivateDir(cfg.KnowledgeDir); err != nil {
 		return nil, err
 	}
@@ -53,9 +54,14 @@ func New(db *store.Store, cfg config.Config) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
+	v := "dev"
+	if len(version) > 0 && strings.TrimSpace(version[0]) != "" {
+		v = strings.TrimSpace(version[0])
+	}
 	s := &Server{
 		db: db, cfg: cfg, mux: http.NewServeMux(), dummyHash: dummy,
 		loginHits: make(map[string][]time.Time),
+		version:   v,
 	}
 	s.routes()
 	return s, nil
@@ -164,7 +170,7 @@ func isLoopbackHost(hostport string) bool {
 }
 
 func (s *Server) health(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "service": "harness-server", "api_version": "v1"})
+	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "service": "harness-server", "api_version": "v1", "version": s.version})
 }
 
 func (s *Server) ready(w http.ResponseWriter, r *http.Request) {

@@ -29,6 +29,11 @@ func main() {
 	configPath := flag.String("config", "", "Path to JSON server configuration file")
 	host := flag.String("host", "", "Listen host (overrides listen_address host)")
 	port := flag.Int("port", 0, "Listen port (overrides listen_address port)")
+	flag.Usage = func() {
+		fmt.Fprintf(os.Stderr, "Harness Server %s\n\nUsage:\n  harness-server [--config PATH] [--host HOST] [--port PORT]\n  harness-server --version\n  harness-server --help\n\nOptions:\n", version)
+		flag.PrintDefaults()
+		fmt.Fprintln(os.Stderr, "\nEnvironment: SERVER_CONFIG, SERVER_LISTEN, SERVER_DATA_DIR, SERVER_DATABASE, SERVER_KNOWLEDGE_DIR, SERVER_ADMIN_USERNAME, SERVER_ADMIN_PASSWORD, SERVER_TRUST_PROXY, SERVER_SESSION_TTL_HOURS, SERVER_ENROLLMENT_TTL_MINUTES, SERVER_WORKER_OFFLINE_SECONDS")
+	}
 	flag.Parse()
 	if *showVersion {
 		fmt.Println(version)
@@ -58,7 +63,7 @@ func main() {
 		slog.Error("administrator bootstrap failed", "error", err)
 		os.Exit(1)
 	}
-	api, err := httpapi.New(db, cfg)
+	api, err := httpapi.New(db, cfg, version)
 	if err != nil { slog.Error("initialize server", "error", err); os.Exit(1) }
 
 	server := &http.Server{
@@ -77,7 +82,7 @@ func main() {
 		defer cancel()
 		if err := server.Shutdown(shutdown); err != nil { slog.Error("graceful shutdown", "error", err) }
 	}()
-	slog.Info("Harness Server listening", "address", cfg.ListenAddress, "database", cfg.DatabasePath, "data_dir", cfg.DataDir)
+	slog.Info("Harness Server listening", "version", version, "address", cfg.ListenAddress, "database", cfg.DatabasePath, "data_dir", cfg.DataDir)
 	if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 		slog.Error("HTTP server stopped", "error", err)
 		os.Exit(1)

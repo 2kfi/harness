@@ -19,7 +19,7 @@ import { OpenAICompatibleProvider } from "../providers/openai-compatible.js";
 import { EmbeddingsProvider } from "../providers/embeddings.js";
 import { estimateTokens, messageTokens, messageText } from "../utils/tokens.js";
 import { AgentRuntime } from "../agent/runtime.js";
-import { createClientCredential, revokeClientCredential, DEFAULT_CLIENT_SCOPES, PAPERCLIP_SCOPES, ADMIN_SCOPES } from "../worker/auth.js";
+import { createClientCredential, hasActiveClientCredentials, revokeClientCredential, DEFAULT_CLIENT_SCOPES, PAPERCLIP_SCOPES, ADMIN_SCOPES } from "../worker/auth.js";
 import { startWorkerService } from "../worker/service.js";
 import { MCPClientHub } from "../mcp/client.js";
 import { startMCPServer } from "../mcp/server.js";
@@ -121,8 +121,16 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
           }
           await mcp.connectConfigured(config.mcp.servers);
           const service = await startWorkerService(config, db, provider, mcp);
-          console.log("Worker API listening at " + service.httpAddress);
-          console.log("Worker Unix socket: " + service.socketPath);
+          const listenHost = config.worker.httpHost;
+          const loopback = listenHost === "localhost" || listenHost === "::1" || listenHost === "127.0.0.1" || listenHost.startsWith("127.");
+          const tls = !loopback && Boolean(config.worker.tlsCertFile && config.worker.tlsKeyFile);
+          console.log("Harness Worker " + VERSION);
+          console.log("Listen: " + service.httpAddress + " (" + (tls ? "tls" : "plain") + ", " + (loopback ? "loopback" : "remote") + ")");
+          console.log("Health: " + service.httpAddress + "/v1/health");
+          console.log("Unix socket: " + service.socketPath);
+          if (!hasActiveClientCredentials(config.paths.state)) {
+            console.log("No worker credentials found. Create one: harness worker token create tui");
+          }
           console.log("Press Ctrl+C to stop.");
           try {
             await new Promise<void>(resolve => {
