@@ -20,24 +20,25 @@ export interface ClientTUIOptions {
 const SPIN = ["◐", "◓", "◑", "◒"];
 const HELP = [
   "/help                    Show commands and keyboard shortcuts",
+  "/new                     Create a new Worker session",
+  "/sessions                List recent sessions",
+  "/use <id>                Attach to a saved session",
   "/agents                  List agent profiles advertised by the Worker",
-  "/agent <name>            Select build or plan for the next run",
+  "/agent <name>            Select the agent for the next run",
+  "/runs                    Show active/last run for this session",
+  "/run <task>              Submit a task to the Worker",
   "/children [run_id]       List child agents for a parent run",
   "/child <run_id>          Attach the transcript view to a child agent",
   "/cancel-child <run_id>   Cancel a delegated child run",
-  "/new                     Create a new Worker session",
-  "/sessions                List recent sessions",
-  "/session <id>            Attach to a session",
-  "/instructions <text>     Add untrusted, task-specific client instructions",
-  "/instructions            Clear client instructions",
+  "/instructions <text>     Set task-specific client instructions (or clear with no text)",
   "/context                 Inspect Worker context capabilities",
   "/status                  Show Worker identity, version, scopes and status",
   "/cancel                  Request cancellation of the active run",
   "/reconnect               Reconnect and refresh the Worker",
   "/clear                   Clear the visible transcript",
-  "/quit                    Detach; the Worker keeps running",
+  "/exit                    Detach; the Worker keeps running",
   "",
-  "Enter sends · Shift+Enter/Ctrl+J inserts a newline · /help commands · /quit detach",
+  "Enter sends · Shift+Enter/Ctrl+J inserts a newline · /help commands · /exit detach",
 ].join("\n");
 
 /**
@@ -415,7 +416,8 @@ export async function startClientTUI(api: WorkerApiClient, options: ClientTUIOpt
           break;
         }
         case "session":
-          if (!arg) throw new Error("Usage: /session <id>");
+        case "use":
+          if (!arg) throw new Error("Usage: /use <id>");
           sessionId = arg;
           await loadSession();
           status = "Attached to session " + arg;
@@ -435,6 +437,20 @@ export async function startClientTUI(api: WorkerApiClient, options: ClientTUIOpt
           if (!arg) throw new Error("Usage: /agent <name>");
           selectedAgent = arg;
           add("system", "Selected agent: " + selectedAgent);
+          break;
+        case "runs": {
+          const lines = [activeRunId ? `active\t${activeRunId}\t${activeRunState}` : "", lastRunId ? `last\t${lastRunId}` : ""].filter(Boolean);
+          add("system", lines.length ? lines.join("\n") : "No known runs for this client session.");
+          break;
+        }
+        case "run":
+          if (!arg) throw new Error("Usage: /run <task>");
+          if (busy) {
+            queued.push(arg);
+            add("system", "Queued message. It will run after the active run completes.");
+          } else {
+            await startRun(arg);
+          }
           break;
         case "children": {
           const parent = arg || lastRunId;

@@ -51,6 +51,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
   }
 
   if (["tui", "chat", "client"].includes(command)) {
+    validateArgs(args, ["--session", "--url", "--worker-url", "--socket", "--worker-socket", "--token-env"]);
     const resolved = resolveWorkerOptions(home, args);
     const selectedSession = argValue(args, "--session");
     await startClientTUI(new WorkerApiClient(resolved), {
@@ -60,20 +61,28 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
     return;
   }
   if (command === "run") {
-    const task = positionalArgs(args, ["--session", "--instructions", "--agent"]).join(" ").trim();
-    if (!task) throw new Error('Usage: harness run "your task" [--agent build|plan|general] [--session ID] [--instructions TEXT]');
+    const valueFlags = ["--session", "--instructions", "--agent", "--url", "--worker-url", "--socket", "--worker-socket", "--token-env"];
+    const booleanFlags = ["--json"];
+    validateArgs(args, valueFlags, booleanFlags);
+    const task = positionalArgs(args, valueFlags, booleanFlags).join(" ").trim();
+    if (!task) throw new Error('Usage: harness run "your task" [--agent build|plan|general] [--session ID] [--instructions TEXT] [--url URL | --socket PATH] [--token-env NAME] [--json]');
     const resolved = resolveWorkerOptions(home, args);
+    const json = hasFlag(args, "--json");
     const result = await runTask(new WorkerApiClient(resolved), task, {
       ...(argValue(args, "--session") ? { sessionId: argValue(args, "--session")! } : {}),
       ...(argValue(args, "--agent") ? { agent: argValue(args, "--agent")! } : {}),
       ...(argValue(args, "--instructions") ? { clientInstructions: argValue(args, "--instructions")! } : {}),
-      onRunAccepted: run => console.error("[worker run " + stripTerminalControls(run.id) + " accepted]"),
-      onText: text => stdout.write(stripTerminalControls(text)),
-      onTool: (name, state) => console.error("\n[tool " + stripTerminalControls(name) + " · " + stripTerminalControls(state) + "]"),
-      onApproval: details => console.error("\n[approval required · " + stripTerminalControls(typeof details["action"] === "string" ? details["action"] : "Worker action") + " · " + stripTerminalControls(typeof details["scope"] === "string" ? details["scope"] : "unspecified scope") + "]"),
-      onConnection: (connected, error, attempt) => { if (!connected) console.error("[worker disconnected · retry " + attempt + "] " + stripTerminalControls(error instanceof Error ? error.message : String(error))); },
+      onRunAccepted: run => { if (!json) console.error("[worker run " + stripTerminalControls(run.id) + " accepted]"); },
+      onText: text => { if (!json) stdout.write(stripTerminalControls(text)); },
+      onTool: (name, state) => { if (!json) console.error("\n[tool " + stripTerminalControls(name) + " · " + stripTerminalControls(state) + "]"); },
+      onApproval: details => { if (!json) console.error("\n[approval required · " + stripTerminalControls(typeof details["action"] === "string" ? details["action"] : "Worker action") + " · " + stripTerminalControls(typeof details["scope"] === "string" ? details["scope"] : "unspecified scope") + "]"); },
+      onConnection: (connected, error, attempt) => { if (!json && !connected) console.error("[worker disconnected · retry " + attempt + "] " + stripTerminalControls(error instanceof Error ? error.message : String(error))); },
     });
-    console.log("\n\n[run " + stripTerminalControls(result.run.id) + " · " + (stripTerminalControls(result.run.state ?? "unknown")) + " · session " + stripTerminalControls(result.session.id) + "]");
+    if (json) {
+      console.log(JSON.stringify({ session: result.session, run: result.run }, null, 2));
+    } else {
+      console.log("\n\n[run " + stripTerminalControls(result.run.id) + " · " + (stripTerminalControls(result.run.state ?? "unknown")) + " · session " + stripTerminalControls(result.session.id) + "]");
+    }
     return;
   }
 
@@ -111,6 +120,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
           return;
         }
         if (args[0] === "start") {
+          validateArgs(args.slice(1), ["--host", "--port"]);
           const host = argValue(args, "--host");
           const portRaw = argValue(args, "--port");
           if (host) config.worker.httpHost = host.trim();
@@ -171,6 +181,35 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
         );
         return;
       }
+      case "config": {
+        const configPath = await (async () => {
+          for (const name of ["config.json", "harness.config.json"]) {
+            try { await fs.access(path.join(home, name)); return path.join(home, name); } catch {}
+          }
+          return "(none; defaults)";
+        })();
+        const redacted = {
+          ...config,
+          model: { ...config.model, apiKey: config.model.apiKey ? "***" : "" },
+          embeddings: { ...config.embeddings, apiKey: config.embeddings.apiKey ? "***" : "" },
+        };
+        console.log("Home: " + home + "\nConfig: " + configPath + "\n" + JSON.stringify(redacted, null, 2));
+        return;
+      }
+      case "doctor": {
+        const checks: string[] = [];
+        const ok = (msg: string) => checks.push("ok  " + msg);
+        const bad = (msg: string) => checks.push("ERR " + msg);
+        ok("Home: " + home);
+        try { loadConfig(home); ok("Config parses"); } catch (e) { bad("Config: " + (e instanceof Error ? e.message : String(e))); }
+        for (const p of [config.paths.raw, config.paths.wiki, config.paths.aiOut, config.paths.state, config.paths.workspace]) {
+          try { await fs.access(p); ok("Exists: " + p); } catch { bad("Missing: " + p + " (run `harness init`)"); }
+        }
+        try { db.raw.prepare("SELECT 1").get(); ok("SQLite state database opens"); } catch (e) { bad("SQLite: " + (e instanceof Error ? e.message : String(e))); }
+        console.log(checks.join("\n"));
+        if (checks.some(c => c.startsWith("ERR "))) process.exitCode = 1;
+        return;
+      }
       case "index": {
         const result = await indexKnowledge(config, db, embeddings);
         console.log("Indexed " + result.files + " files into " + result.chunks + " chunks. Embedded " + result.embeddedChunks + ". Skipped " + result.skipped + ".");
@@ -178,6 +217,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
       }
       case "search": {
         const filterFlags = ["--language", "--version", "--topic", "--type"];
+        validateArgs(args, filterFlags, ["--include-unverified"]);
         const query = args.filter((arg, index) => arg !== "--include-unverified" && !filterFlags.includes(arg) && !filterFlags.includes(args[index - 1] ?? "")).join(" ").trim();
         if (!query) throw new Error("Usage: harness search <query> [--language rust] [--version stable] [--topic loops]");
         const filters = Object.fromEntries(filterFlags.map(flag => [flag.slice(2), argValue(args, flag)]).filter((entry): entry is [string, string] => Boolean(entry[1]))) as import("../types.js").KnowledgeFilters;
@@ -190,8 +230,9 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
         return;
       }
       case "run": {
+        validateArgs(args, ["--session"]);
         const task = positionalArgs(args, ["--session"]).join(" ").trim();
-        if (!task) throw new Error('Usage: harness run "your task"');
+        if (!task) throw new Error('Usage: harness run "your task" [--session ID]');
         await mcp.connectConfigured(config.mcp.servers);
         const result = await new AgentRuntime(config, db, provider, mcp).run(task, argValue(args, "--session"));
         console.log(result.text);
@@ -346,18 +387,44 @@ async function initWorkspace(root: string, seed = true): Promise<void> {
 
 function argValue(args: string[], flag: string): string | undefined {
   const index = args.indexOf(flag);
-  return index >= 0 ? args[index + 1] : undefined;
+  if (index < 0) return undefined;
+  const value = args[index + 1];
+  if (value === undefined || value.startsWith("--")) throw new Error(`Missing value for ${flag}.`);
+  return value;
 }
 
-function positionalArgs(args: string[], valueFlags: string[]): string[] {
+function hasFlag(args: string[], flag: string): boolean {
+  return args.includes(flag);
+}
+
+function positionalArgs(args: string[], valueFlags: string[], booleanFlags: string[] = []): string[] {
   const result: string[] = [];
   for (let index = 0; index < args.length; index++) {
     const arg = args[index]!;
-    if (valueFlags.includes(arg)) { index++; continue; }
-    if (arg.startsWith("--")) continue;
+    if (valueFlags.includes(arg)) {
+      if (args[index + 1] === undefined || args[index + 1]!.startsWith("--")) throw new Error(`Missing value for ${arg}.`);
+      index++;
+      continue;
+    }
+    if (booleanFlags.includes(arg)) continue;
+    if (arg.startsWith("--")) throw new Error(`Unknown flag: ${arg}`);
     result.push(arg);
   }
   return result;
+}
+
+function validateArgs(args: string[], valueFlags: string[], booleanFlags: string[] = []): void {
+  const allowed = new Set([...valueFlags, ...booleanFlags]);
+  for (let index = 0; index < args.length; index++) {
+    const arg = args[index]!;
+    if (!arg.startsWith("--")) continue;
+    if (!allowed.has(arg)) throw new Error(`Unknown flag: ${arg}`);
+    if (valueFlags.includes(arg)) {
+      const value = args[index + 1];
+      if (value === undefined || value.startsWith("--")) throw new Error(`Missing value for ${arg}.`);
+      index++;
+    }
+  }
 }
 
 function help(): void {
@@ -365,11 +432,14 @@ function help(): void {
     "Harness " + VERSION + " — a local-first agent runtime for small models\n\n" +
     "Usage:\n" +
     "  harness                            Open the Worker-connected TUI\n" +
-    "  harness client [--socket PATH | --url URL]  Connect to a Worker\n" +
+    "  harness client [--socket PATH | --url URL] [--token-env NAME] [--session ID]  Connect to a Worker\n" +
     "  harness setup                      Configure model and context\n" +
     "  harness init [directory]           Initialize a Harness home\n" +
-    "  harness run <task>                 Submit one task to the Worker\n" +
+    "  harness run \"<task>\" [--agent A] [--session ID] [--instructions TEXT] [--url URL | --socket PATH] [--token-env NAME] [--json]\n" +
+    "                                     Submit one task to the Worker\n" +
     "  harness status                     Show runtime status\n" +
+    "  harness doctor                     Check home, config, and local state\n" +
+    "  harness config                     Show resolved config (secrets redacted)\n" +
     "  harness index                      Index local knowledge\n" +
     "  harness search <query>             Search references\n" +
     "  harness sessions                   List recent sessions\n" +

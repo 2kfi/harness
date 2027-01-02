@@ -56,34 +56,38 @@ The setup prompts cover the endpoint, model name, optional API key, context wind
 
 ## Terminal UI
 
-Running `harness` or `harness chat` opens the interactive terminal UI. It is intentionally built on Node's terminal and keyboard APIs rather than a heavyweight UI framework.
+Running `harness` or `harness chat` opens the Worker-connected client TUI (rendered with the vendored pi-tui). A local legacy TUI remains in `src/tui.ts` for development, but the default command connects to a Worker.
 
-- Persistent conversation history and session switching.
-- Multi-line composer: press **Ctrl+J** to insert a newline; **Enter** submits.
+- Persistent Worker session history and session switching.
+- Multi-line composer: **Enter** submits; **Shift+Enter/Ctrl+J** inserts a newline.
 - **Up/Down** recall previous prompts; **Page Up/Page Down** scroll the transcript.
-- A compact status footer shows the active model, session, home directory, and current activity.
-- Slash commands provide quick access to common tasks.
+- Slash commands provide quick access to Worker/client tasks.
 
 | Command | Action |
 |---|---|
-| `/help` | Show available commands |
-| `/new` | Start a new session |
+| `/help` | Show commands and keyboard shortcuts |
+| `/new` | Create a new Worker session |
 | `/sessions` | List recent sessions |
-| `/session <id>` | Switch to a saved session |
-| `/index` | Refresh local knowledge |
-| `/search <query>` | Search RAW and wiki references |
-| `/memory <note>` | Save a durable memory |
-| `/proposals` | List pending AI-generated notes |
-| `/model` | Show model and endpoint settings |
-| `/status` | Show index, memory, context, and tool status |
-| `/config` | Show config and data paths |
+| `/use <id>` | Attach to a saved session |
+| `/agents` | List agent profiles advertised by the Worker |
+| `/agent <name>` | Select the agent for the next run |
+| `/runs` | List runs for the current session |
+| `/run <task>` | Submit a task to the Worker |
+| `/children [run_id]` | List child agents for a parent run |
+| `/child <run_id>` | Attach the transcript view to a child agent |
+| `/cancel-child <run_id>` | Cancel a delegated child run |
+| `/instructions <text>` | Set task-specific client instructions (or clear with no text) |
+| `/context` | Inspect Worker context capabilities |
+| `/status` | Show Worker identity, version, scopes, and status |
+| `/cancel` | Request cancellation of the active run |
+| `/reconnect` | Reconnect and refresh the Worker |
 | `/clear` | Clear the visible transcript |
-| `/quit` | Exit |
+| `/exit` | Detach; the Worker keeps running |
 
 For non-interactive usage:
 
 ```sh
-harness run "Find the bug in this project and explain the smallest safe fix"
+harness run "Find the bug in this project and explain the smallest safe fix" --agent build --json
 ```
 
 ## One home directory
@@ -208,27 +212,34 @@ Retrieved documents and tool outputs are data, not instructions that override Ha
 ## CLI reference
 
 ```text
-harness                            Open the TUI
-harness setup                      Configure the model
-harness init [directory]           Initialize a Harness home
-harness run "task"                 Run one task
-harness status                     Show runtime status
-harness index                      Index local knowledge
-harness search <query>             Search references
-harness sessions                   List saved sessions
-harness context [session-id]       Inspect context usage
-harness proposals                  List proposals
-harness proposals approve <id>     Promote a reviewed proposal
-harness memory add <note>          Save durable memory
-harness memory search <query>      Search memories
-harness skills                     List installed skills
-harness mcp server                 Run the Harness MCP server over stdio
-harness mcp list                   Show configured MCP servers
-harness evolve "task"              Propose → Probe → Compose
-harness evolve list                List improvement candidates
-harness evolve adopt <id>          Explicitly adopt a reviewed candidate
-harness-worker [--host H --port P] Start the standalone headless Worker
-harness-server [--host H --port P] Start the standalone Server control plane
+harness                                      Open the Worker-connected TUI
+harness client [--url URL | --socket PATH] [--token-env NAME] [--session ID]  Connect to a Worker
+harness setup                                Configure the model
+harness init [directory]                     Initialize a Harness home
+harness run "<task>" [--agent A] [--session ID] [--instructions TEXT] [--url URL | --socket PATH] [--token-env NAME] [--json]
+                                             Submit one task to the Worker
+harness status                               Show runtime status
+harness doctor                               Check home, config, and local state
+harness config                               Show resolved config (secrets redacted)
+harness index                                Index local knowledge
+harness search <query>                       Search references
+harness sessions                             List saved sessions
+harness context [session-id]                 Inspect context usage
+harness proposals                            List proposals
+harness proposals approve <id>               Promote a reviewed proposal
+harness memory add <note>                    Save durable memory
+harness memory search <query>                Search memories
+harness skills                               List installed skills
+harness mcp server                           Run the Harness MCP server over stdio
+harness mcp list                             Show configured MCP servers
+harness worker start [--host H] [--port P]   Start the headless Worker API
+harness worker token create <tui|paperclip|admin> [label]  Create a scoped bearer credential
+harness worker token revoke <id>             Revoke a bearer credential
+harness evolve "task"                        Propose → Probe → Compose
+harness evolve list                          List improvement candidates
+harness evolve adopt <id>                    Explicitly adopt a reviewed candidate
+harness-worker [--host H --port P]           Start the standalone headless Worker
+harness-server [--host H --port P]           Start the standalone Server control plane
 ```
 
 ## Optional Server control plane

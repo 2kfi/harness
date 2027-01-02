@@ -75,7 +75,57 @@ export interface MCPServerConfig {
 }
 
 const bool = (value: string | undefined, fallback: boolean) => value === undefined ? fallback : value.toLowerCase() === "true";
-const number = (value: string | undefined, fallback: number) => value === undefined ? fallback : Number.isFinite(Number(value)) ? Number(value) : fallback;
+
+function parseNumber(name: string, value: string | undefined, fallback: number): number {
+  if (value === undefined || value.trim() === "") return fallback;
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed)) throw new Error(`Invalid ${name}: expected a number.`);
+  return parsed;
+}
+
+function parseInteger(name: string, value: string | undefined, fallback: number, min: number, max = Number.MAX_SAFE_INTEGER): number {
+  const parsed = parseNumber(name, value, fallback);
+  if (!Number.isInteger(parsed) || parsed < min || parsed > max) {
+    throw new Error(`Invalid ${name}: expected an integer between ${min} and ${max === Number.MAX_SAFE_INTEGER ? "MAX_SAFE_INTEGER" : max}.`);
+  }
+  return parsed;
+}
+
+function expectFiniteNumber(name: string, value: unknown): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) throw new Error(`Invalid ${name}: expected a finite number.`);
+  return value;
+}
+
+function expectInteger(name: string, value: unknown, min: number, max = Number.MAX_SAFE_INTEGER): number {
+  const parsed = expectFiniteNumber(name, value);
+  if (!Number.isInteger(parsed) || parsed < min || parsed > max) {
+    throw new Error(`Invalid ${name}: expected an integer between ${min} and ${max === Number.MAX_SAFE_INTEGER ? "MAX_SAFE_INTEGER" : max}.`);
+  }
+  return parsed;
+}
+
+function validateConfig(config: HarnessConfig): HarnessConfig {
+  expectInteger("config.context.maxTokens", config.context.maxTokens, 256);
+  expectInteger("config.context.reserveOutputTokens", config.context.reserveOutputTokens, 0);
+  expectInteger("config.context.retrievalTokens", config.context.retrievalTokens, 0);
+  expectInteger("config.context.recentMessages", config.context.recentMessages, 0);
+  expectFiniteNumber("config.context.compactAtRatio", config.context.compactAtRatio);
+  if (config.context.compactAtRatio <= 0 || config.context.compactAtRatio > 1) {
+    throw new Error("Invalid config.context.compactAtRatio: expected a number > 0 and <= 1.");
+  }
+  expectInteger("config.agent.maxToolRounds", config.agent.maxToolRounds, 0);
+  expectInteger("config.agent.maxToolOutputChars", config.agent.maxToolOutputChars, 1);
+  expectInteger("config.agent.maxRepeatedToolCalls", config.agent.maxRepeatedToolCalls ?? 2, 0);
+  expectInteger("config.agent.maxFailedToolRounds", config.agent.maxFailedToolRounds ?? 3, 0);
+  expectInteger("config.model.maxOutputTokens", config.model.maxOutputTokens, 1);
+  expectFiniteNumber("config.model.temperature", config.model.temperature);
+  expectInteger("config.worker.httpPort", config.worker.httpPort, 1, 65535);
+  expectInteger("config.retrieval.maxCandidates", config.retrieval?.maxCandidates ?? 24, 1);
+  if (config.context.reserveOutputTokens >= config.context.maxTokens) {
+    throw new Error("Invalid config: context.reserveOutputTokens must be less than context.maxTokens.");
+  }
+  return config;
+}
 
 /** The single default home for configuration, data, sessions, logs, and skills. */
 export function getHarnessHome(): string {
@@ -89,8 +139,8 @@ export function defaultConfig(root = getHarnessHome()): HarnessConfig {
       baseUrl: process.env["HARNESS_BASE_URL"] ?? "http://127.0.0.1:11434/v1",
       name: process.env["HARNESS_MODEL"] ?? "qwen3.5:0.8b",
       apiKey: process.env["HARNESS_API_KEY"] ?? "",
-      temperature: number(process.env["HARNESS_TEMPERATURE"], 0.2),
-      maxOutputTokens: number(process.env["HARNESS_MAX_OUTPUT_TOKENS"], 1024),
+      temperature: parseNumber("HARNESS_TEMPERATURE", process.env["HARNESS_TEMPERATURE"], 0.2),
+      maxOutputTokens: parseInteger("HARNESS_MAX_OUTPUT_TOKENS", process.env["HARNESS_MAX_OUTPUT_TOKENS"], 1024, 1),
     },
     embeddings: {
       baseUrl: process.env["HARNESS_EMBEDDING_BASE_URL"] ?? "",
@@ -98,7 +148,7 @@ export function defaultConfig(root = getHarnessHome()): HarnessConfig {
       apiKey: process.env["HARNESS_EMBEDDING_API_KEY"] ?? "",
     },
     context: {
-      maxTokens: number(process.env["HARNESS_CONTEXT_TOKENS"], 8192),
+      maxTokens: parseInteger("HARNESS_CONTEXT_TOKENS", process.env["HARNESS_CONTEXT_TOKENS"], 8192, 256),
       reserveOutputTokens: 1024,
       retrievalTokens: 1600,
       recentMessages: 10,
@@ -115,7 +165,7 @@ export function defaultConfig(root = getHarnessHome()): HarnessConfig {
       stream: bool(process.env["HARNESS_STREAM"], false),
     },
     routing: { enabled: bool(process.env["HARNESS_ROUTING"], false), routes: {}, default: "" },
-    retrieval: { rerank: bool(process.env["HARNESS_RETRIEVAL_RERANK"], false), queryTransform: bool(process.env["HARNESS_QUERY_TRANSFORM"], true), maxCandidates: number(process.env["HARNESS_RETRIEVAL_CANDIDATES"], 24) },
+    retrieval: { rerank: bool(process.env["HARNESS_RETRIEVAL_RERANK"], false), queryTransform: bool(process.env["HARNESS_QUERY_TRANSFORM"], true), maxCandidates: parseInteger("HARNESS_RETRIEVAL_CANDIDATES", process.env["HARNESS_RETRIEVAL_CANDIDATES"], 24, 1) },
     metrics: { enabled: bool(process.env["HARNESS_METRICS"], true) },
     paths: {
       raw: path.join(root, "RAW"),
@@ -127,7 +177,7 @@ export function defaultConfig(root = getHarnessHome()): HarnessConfig {
     mcp: { servers: {} },
     worker: {
       httpHost: process.env["HARNESS_WORKER_HOST"] ?? "127.0.0.1",
-      httpPort: number(process.env["HARNESS_WORKER_PORT"], 4070),
+      httpPort: parseInteger("HARNESS_WORKER_PORT", process.env["HARNESS_WORKER_PORT"], 4070, 1, 65535),
       socketPath: path.join(root, "state", "worker.sock"),
       allowRemote: bool(process.env["HARNESS_WORKER_ALLOW_REMOTE"], false),
       tlsCertFile: process.env["HARNESS_WORKER_TLS_CERT"] ? path.resolve(root, process.env["HARNESS_WORKER_TLS_CERT"]) : "",
@@ -169,7 +219,7 @@ export function loadConfig(root = getHarnessHome()): HarnessConfig {
         ...(typeof r.costWeight === "number" ? { costWeight: r.costWeight } : {}),
       } satisfies ModelRouteConfig];
     }));
-  return {
+  return validateConfig({
     ...base,
     ...user,
     model: { ...base.model, ...user.model },
@@ -194,7 +244,7 @@ export function loadConfig(root = getHarnessHome()): HarnessConfig {
       tlsCertFile: relativeOrAbsolute(user.worker?.tlsCertFile, base.worker.tlsCertFile),
       tlsKeyFile: relativeOrAbsolute(user.worker?.tlsKeyFile, base.worker.tlsKeyFile),
     },
-  };
+  });
 }
 
 /** Save paths relative to the Harness home to keep config portable. */
